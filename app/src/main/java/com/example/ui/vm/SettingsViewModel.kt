@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -71,7 +70,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val availableVoices: StateFlow<List<VoiceOption>> = speechController.availableVoices
-    val ttsReady: StateFlow<Boolean> = speechController.ttsReady
+    val audioApiReady: StateFlow<Boolean> = speechController.audioApiReady
+
+    private val _isVerifyingModels = MutableStateFlow(false)
+    val isVerifyingModels: StateFlow<Boolean> = _isVerifyingModels.asStateFlow()
+
+    private val _verifyProgress = MutableStateFlow<String?>(null)
+    val verifyProgress: StateFlow<String?> = _verifyProgress.asStateFlow()
 
     private val _backupSummary = MutableStateFlow<BackupSummary?>(null)
     val backupSummary: StateFlow<BackupSummary?> = _backupSummary.asStateFlow()
@@ -155,7 +160,93 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     updatedAt = System.currentTimeMillis()
                 )
             )
-            _settingsToast.value = "Saved provider \"$name\". Key encrypted in Android Keystore."
+            _settingsToast.value = "Saved \"$name\". Discovering & verifying free models..."
+            val effectiveKey = apiKeyPlaintext.trim().ifBlank { vault.readSecret(alias).orEmpty() }
+            runAutoVerify(
+                providerId = id,
+                baseUrl = baseUrl.trim(),
+                protocol = protocol,
+                apiKey = effectiveKey,
+                fallbackChatModel = modelId.trim()
+            )
+        }
+    }
+
+    fun reVerifyAllModels() {
+        viewModelScope.launch(crashGuard) {
+            val active = dao.getAllProvidersOnce().let { list ->
+                list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+            } ?: run {
+                _settingsToast.value = "Add an AI Provider API key first."
+                return@launch
+            }
+            val key = if (active.keyAlias.isNotBlank()) vault.readSecret(active.keyAlias).orEmpty() else ""
+            runAutoVerify(
+                providerId = active.id,
+                baseUrl = active.baseUrl,
+                protocol = active.protocol,
+                apiKey = key,
+                fallbackChatModel = active.modelId
+            )
+        }
+    }
+
+    private suspend fun runAutoVerify(
+        providerId: String,
+        baseUrl: String,
+        protocol: String,
+        apiKey: String?,
+        fallbackChatModel: String
+    ) {
+        if (_isVerifyingModels.value) return
+        _isVerifyingModels.value = true
+        _verifyProgress.value = "Discovering & verifying free models..."
+        try {
+            val report = aiClient.autoDiscoverAndVerifyModels(
+                baseUrl = baseUrl,
+                protocol = protocol,
+                apiKey = apiKey,
+                fallbackChatModel = fallbackChatModel,
+                localOnly = settings.value.localOnly,
+                onProgress = { msg -> _verifyProgress.value = msg }
+            )
+            settingsStore.update { cur ->
+                cur.copy(
+                    chatModelId = report.chat.modelId.ifBlank { cur.chatModelId.ifBlank { fallbackChatModel } },
+                    voiceLiveModelId = report.voice.modelId.ifBlank { cur.voiceLiveModelId },
+                    imageModelId = report.image.modelId.ifBlank { cur.imageModelId },
+                    videoModelId = report.video.modelId.ifBlank { cur.videoModelId },
+                    chatModelVerified = report.chat.verified,
+                    voiceModelVerified = report.voice.verified,
+                    imageModelVerified = report.image.verified,
+                    videoModelVerified = report.video.verified,
+                    chatModelFree = report.chat.isFree,
+                    voiceModelFree = report.voice.isFree,
+                    imageModelFree = report.image.isFree,
+                    videoModelFree = report.video.isFree,
+                    discoveredModelsCsv = report.discoveredModels.take(80).joinToString(","),
+                    lastModelVerifyAt = System.currentTimeMillis()
+                )
+            }
+            if (report.chat.verified && report.chat.modelId.isNotBlank()) {
+                val existing = dao.getAllProvidersOnce().firstOrNull { it.id == providerId }
+                if (existing != null) {
+                    dao.upsertProvider(
+                        existing.copy(
+                            modelId = report.chat.modelId,
+                            isFreeModel = report.chat.isFree,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+            speechController.setAudioApiReady(report.voice.verified)
+            if (report.voice.verified) {
+                speechController.clearVoiceFallbackBanner()
+            }
+            _settingsToast.value = report.message
+        } finally {
+            _isVerifyingModels.value = false
         }
     }
 
@@ -201,14 +292,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun previewVoice(voice: VoiceOption) {
         val s = settings.value
         val activeProv = providers.value.firstOrNull { it.isDefault } ?: providers.value.firstOrNull()
+        val effectiveProv = activeProv?.copy(modelId = s.voiceLiveModelId.ifBlank { activeProv.modelId })
         val key = activeProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
         speechController.speak(
             text = "JARVIS 2.0 voice check. System ready.",
             voiceId = voice.id,
             rate = s.speechRate,
-            pitch = s.speechPitch,
-            languageTag = voice.locale,
-            activeProvider = activeProv,
+            activeProvider = effectiveProv,
             apiKey = key
         )
     }
@@ -353,7 +443,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             } == true
         }.getOrDefault(false)
-        val speechAvail = SpeechRecognizer.isRecognitionAvailable(context)
+        val hasVoiceApi = providers.value.isNotEmpty() && !s.localOnly
         val activeProviders = providers.value
 
         return listOf(
@@ -405,12 +495,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 actionKey = "battery"
             ),
             CapabilityStatusItem(
-                title = "Microphone & Voice Reactor",
-                detail = if (!speechAvail) "No Android SpeechRecognizer service available" else if (hasMicPerm) "AudioRecord & SpeechRecognizer granted" else "Tap Grant to allow voice input",
+                title = "Microphone & AI Voice API",
+                detail = when {
+                    !hasMicPerm -> "Tap Grant to allow 16kHz AudioRecord capture"
+                    !hasVoiceApi -> "Mic granted — add an AI Provider API key for 100% AI Voice"
+                    s.voiceModelVerified -> "Mic & Verified AI Voice model (${s.voiceLiveModelId}) ready"
+                    else -> "Mic granted — run Auto-Verify in AI Providers"
+                },
                 state = when {
-                    !speechAvail -> CapabilityState.UNSUPPORTED
-                    hasMicPerm -> CapabilityState.READY
-                    else -> CapabilityState.PERMISSION_NEEDED
+                    !hasMicPerm -> CapabilityState.PERMISSION_NEEDED
+                    !hasVoiceApi -> CapabilityState.SETUP_REQUIRED
+                    else -> CapabilityState.READY
                 },
                 actionKey = "mic"
             ),

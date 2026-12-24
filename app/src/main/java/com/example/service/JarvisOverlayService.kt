@@ -18,13 +18,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Optional toggleable Floating Mini-Overlay HUD (requires SYSTEM_ALERT_WINDOW).
- * Displays live automation step status, 1-tap STOP, and optional Confirm button for sensitive actions.
+ * Toggleable Floating Neon Cyan Mini-Orb HUD (requires SYSTEM_ALERT_WINDOW).
+ * Coordinates seamlessly with JarvisSessionService for background Voice-to-Voice,
+ * live automation steps, 1-tap STOP, and sensitive-action Confirm inside other apps.
  */
 class JarvisOverlayService : Service() {
 
     private var windowManager: WindowManager? = null
     private var rootView: LinearLayout? = null
+    private var orbDot: View? = null
     private var statusText: TextView? = null
     private var confirmBtn: Button? = null
 
@@ -52,6 +54,16 @@ class JarvisOverlayService : Service() {
                 val showConfirm = intent.getBooleanExtra(EXTRA_SHOW_CONFIRM, false)
                 statusText?.text = message
                 confirmBtn?.visibility = if (showConfirm) View.VISIBLE else View.GONE
+                val dotColor = when {
+                    message.contains("error", ignoreCase = true) -> "#FF899B"
+                    message.contains("speaking", ignoreCase = true) -> "#43E5BA"
+                    else -> "#32DFF5"
+                }
+                orbDot?.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(dotColor))
+                    setStroke(dp(1), Color.parseColor("#EDF5FF"))
+                }
             }
         }
         return START_NOT_STICKY
@@ -62,8 +74,8 @@ class JarvisOverlayService : Service() {
         if (rootView != null) return
 
         val bg = GradientDrawable().apply {
-            setColor(Color.parseColor("#E6101C2D"))
-            cornerRadius = dp(16).toFloat()
+            setColor(Color.parseColor("#EE101C2D"))
+            cornerRadius = dp(20).toFloat()
             setStroke(dp(1), Color.parseColor("#32DFF5"))
         }
 
@@ -71,16 +83,20 @@ class JarvisOverlayService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = bg
-            setPadding(dp(12), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
 
-        val dot = View(this).apply {
+        val orb = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#32DFF5"))
+                setStroke(dp(1), Color.parseColor("#EDF5FF"))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
                 marginEnd = dp(8)
+            }
+            setOnClickListener {
+                onOrbTapped?.invoke()
             }
         }
 
@@ -119,7 +135,7 @@ class JarvisOverlayService : Service() {
         val stop = Button(this).apply {
             text = "STOP"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.parseColor("#EDF5FF"))
+            setTextColor(Color.parseColor("#080E1A"))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FF899B"))
                 cornerRadius = dp(8).toFloat()
@@ -131,12 +147,13 @@ class JarvisOverlayService : Service() {
             )
             setOnClickListener {
                 onStopRequested?.invoke()
+                JarvisSessionService.stopSession(this@JarvisOverlayService)
                 removeOverlay()
                 stopSelf()
             }
         }
 
-        container.addView(dot)
+        container.addView(orb)
         container.addView(tv)
         container.addView(confirm)
         container.addView(stop)
@@ -162,6 +179,7 @@ class JarvisOverlayService : Service() {
         runCatching {
             wm.addView(container, params)
             rootView = container
+            orbDot = orb
             statusText = tv
             confirmBtn = confirm
             isRunning = true
@@ -175,6 +193,7 @@ class JarvisOverlayService : Service() {
             runCatching { windowManager?.removeView(v) }
         }
         rootView = null
+        orbDot = null
         statusText = null
         confirmBtn = null
         isRunning = false
@@ -203,6 +222,9 @@ class JarvisOverlayService : Service() {
 
         @Volatile
         var onConfirmRequested: (() -> Unit)? = null
+
+        @Volatile
+        var onOrbTapped: (() -> Unit)? = null
 
         fun updateStatus(context: Context, status: String, showConfirm: Boolean = false) {
             if (!Settings.canDrawOverlays(context)) return

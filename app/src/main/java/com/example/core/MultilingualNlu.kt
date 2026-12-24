@@ -103,6 +103,9 @@ object MultilingualNlu {
         "wa" to "whatsapp",
         "wtsp" to "whatsapp",
         "whtsp" to "whatsapp",
+        "whtsapp" to "whatsapp",
+        "whatsaap" to "whatsapp",
+        "wathsp" to "whatsapp",
         "whatsap" to "whatsapp",
         "watsapp" to "whatsapp",
         "watsap" to "whatsapp",
@@ -114,21 +117,32 @@ object MultilingualNlu {
         "whatsup" to "whatsapp",
         "wathap" to "whatsapp",
         "playstore" to "play store",
+        "playstor" to "play store",
+        "plystore" to "play store",
         "play stor" to "play store",
         "playstoe" to "play store",
         "googleplay" to "play store",
         "google play" to "play store",
         "google play store" to "play store",
         "gplay" to "play store",
+        "utub" to "youtube",
         "calc" to "calculator",
         "cam" to "camera",
         "insta" to "instagram",
         "instgram" to "instagram",
+        "instagrm" to "instagram",
         "fb" to "facebook",
         "tele" to "telegram",
         "telgram" to "telegram",
+        "telegrm" to "telegram",
         "filemanager" to "files",
         "file manager" to "files",
+        "chrom" to "chrome",
+        "crome" to "chrome",
+        "setings" to "settings",
+        "setting" to "settings",
+        "gamil" to "gmail",
+        "calender" to "calendar",
         "chr" to "chrome"
     )
 
@@ -141,46 +155,46 @@ object MultilingualNlu {
 
     private val trailingFillers = setOf(
         "ko", "se", "pe", "par", "per", "mein", "me",
-        "karke", "kar", "do", "karo", "bhejo", "bhej", "send", "wala", "wali", "wale",
-        "message", "msg", "text", "sms", "please", "pls", "jara", "zara",
-        "जरा", "को", "से", "पर", "पे", "में", "करके", "करो", "भेजो", "कर", "दो", "मैसेज", "मेसेज", "संदेश", "वाला"
+        "karke", "kar", "do", "karo", "bhejo", "bhej", "bhejiye", "send", "wala", "wali", "wale",
+        "message", "massege", "massge", "mesage", "maseg", "msg", "text", "sms", "please", "pls", "jara", "zara",
+        "जरा", "को", "से", "पर", "पे", "में", "करके", "करो", "भेजो", "भेजिये", "कर", "दो", "मैसेज", "मेसेज", "संदेश", "वाला"
     )
 
     private val sendMessageRegex = listOf(
-        // 0: "open wathapp Vinay ko hello message karo" / "open whatsapp Rahul Hello msg karo"
-        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(\\S+)\\s+(?:and\\s+|aur\\s+|karke\\s+|करके\\s+)?([^\\s,]+)\\s+(?:ko\\s+|to\\s+|को\\s+)?(.+?)\\s+(?:message|msg|text|sms|मैसेज|मेसेज|संदेश)(?:\\s+(?:karo|bhejo|send\\s+karo|send|kar\\s+do|bhej\\s+do|करो|भेजो|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
+        // 0: "open wathapp Vinay ko hello message karo" / "open whatsaap Rahul Hello massege karo"
+        Regex("^(?:open|launch|start|kholo|kholdo|खोलो)\\s+(\\S+)\\s+(?:and\\s+|aur\\s+|karke\\s+|करके\\s+)?([^\\s,]+)\\s+(?:ko\\s+|to\\s+|को\\s+)?(.+?)\\s+(?:message|massege|massge|mesage|maseg|msg|text|sms|मैसेज|मेसेज|संदेश)(?:\\s+(?:karo|bhejo|bhejiye|send\\s+karo|send|kar\\s+do|bhej\\s+do|करो|भेजो|भेजिये|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
         // 1: "whatsapp open karke Vinay ko hello message karo" / "व्हाट्सएप ओपन करके विनय को हेलो मैसेज करो" / "whatsapp par Vinay ko Hello bhejo"
-        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|khol\\s+karke|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:message|msg|text|sms|मैसेज|मेसेज|संदेश)(?:\\s+(?:karo|bhejo|send\\s+karo|send|kar\\s+do|bhej\\s+do|करो|भेजो|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
+        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|khol\\s+karke|kholdo|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:message|massege|massge|mesage|maseg|msg|text|sms|मैसेज|मेसेज|संदेश)(?:\\s+(?:karo|bhejo|bhejiye|send\\s+karo|send|kar\\s+do|bhej\\s+do|करो|भेजो|भेजिये|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
         // 2: "send message to Vinay on whatsapp saying Hello"
-        Regex("^(?:send|message|msg|text)\\s+(?:a\\s+)?(?:message|msg|text)?\\s*(?:to\\s+)?([^\\s,]+)\\s+(?:on|via|in)\\s+(.+?)\\s+(?:saying|text|:)\\s*(.+)$", RegexOption.IGNORE_CASE),
+        Regex("^(?:send|message|massege|msg|text)\\s+(?:a\\s+)?(?:message|massege|mesage|msg|text)?\\s*(?:to\\s+)?([^\\s,]+)\\s+(?:on|via|in)\\s+(.+?)\\s+(?:saying|text|:)\\s*(.+)$", RegexOption.IGNORE_CASE),
         // 3: "Vinay ko whatsapp par hello message karo" / "विनय को व्हाट्सएप पर हेलो मैसेज करो"
-        Regex("^([^\\s,]+)\\s+(?:ko|को)\\s+(.+?)\\s+(?:par|pe|per|mein|me|पर|में|पे)\\s+(.+?)\\s+(?:message|msg|text|sms|bhejo|karo|send|मैसेज|मेसेज|संदेश|भेजो|करो)(?:\\s+(?:karo|bhejo|kar\\s+do|bhej\\s+do|करो|भेजो|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
+        Regex("^([^\\s,]+)\\s+(?:ko|को)\\s+(.+?)\\s+(?:par|pe|per|mein|me|पर|में|पे)\\s+(.+?)\\s+(?:message|massege|massge|mesage|maseg|msg|text|sms|bhejo|bhejiye|karo|send|मैसेज|मेसेज|संदेश|भेजो|भेजिये|करो)(?:\\s+(?:karo|bhejo|bhejiye|kar\\s+do|bhej\\s+do|करो|भेजो|भेजिये|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
         // 4: "whatsapp open karke Vinay ko hello bhejo" (no explicit "message" word)
-        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|ओपन\\s+करके|खोल\\s*कर|खोलकर|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:bhejo|bhej\\s+do|send\\s+karo|भेजो|भेज\\s+दो)$", RegexOption.IGNORE_CASE)
+        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|ओपन\\s+करके|खोल\\s*कर|खोलकर|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:bhejo|bhejiye|bhej\\s+do|send\\s+karo|भेजो|भेजिये|भेज\\s+दो)$", RegexOption.IGNORE_CASE)
     )
 
     private val callContactRegex = listOf(
         Regex("^(?:call|dial|phone|कॉल|फोन)\\s+([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{1,28})$", RegexOption.IGNORE_CASE),
-        Regex("^([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{1,28})\\s+(?:ko|को)\\s+(?:call|phone|कॉल|फोन)\\s+(?:karo|lagao|kar\\s+do|करो|लगाओ|कर\\s+दो)$", RegexOption.IGNORE_CASE)
+        Regex("^([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{1,28})\\s+(?:ko|को)\\s+(?:call|phone|कॉल|फोन)\\s+(?:karo|lagao|lagado|kar\\s+do|करो|लगाओ|लगा\\s+दो|कर\\s+दो)$", RegexOption.IGNORE_CASE)
     )
 
     private val appAutomationRegex = listOf(
-        // "<app> open karke <goal>" / "Play Store open karke free fire India game ko download karo" / "प्ले स्टोर ओपन करके फ्री फायर डाउनलोड करो"
-        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|open\\s+kar|khol\\s*kar|kholke|khol\\s+karke|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के)\\s+(.+)$", RegexOption.IGNORE_CASE),
+        // "<app> open karke <goal>" / "playstor open karke free fire downlod karo" / "प्ले स्टोर ओपन करके फ्री फायर डाउनलोड करो"
+        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|open\\s+kar|khol\\s*kar|kholke|khol\\s+karke|kholdo|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के)\\s+(.+)$", RegexOption.IGNORE_CASE),
         // "open <app> and/aur/then <multi-step goal>"
-        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(play\\s*store|google\\s*play|प्ले\\s*स्टोर|youtube|yt|यूट्यूब|spotify|chrome|क्रोम|google|गूगल|instagram|insta|maps|music|whatsapp|wathapp|whatsap|व्हाट्सएप|wa|telegram|browser|settings|सेटिंग्स|files|file\\s*manager|gmail|जीमेल)\\s+(?:and|aur|then|karke|करके|par|pe|mein|me|on|in|पर|में|पे)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:open|launch|start|kholo|kholdo|खोलो)\\s+(play\\s*stor\\w*|google\\s*play|प्ले\\s*स्टोर|youtube|utube|utub|yt|यूट्यूब|spotify|chrome|crome|क्रोम|google|गूगल|instagram|insta|maps|music|whatsapp|whatsaap|wathapp|wathsp|whatsap|व्हाट्सएप|wa|telegram|browser|settings|setings|सेटिंग्स|files|file\\s*manager|gmail|gamil|जीमेल)\\s+(?:and|aur|then|karke|करके|par|pe|mein|me|on|in|पर|में|पे)\\s+(.+)$", RegexOption.IGNORE_CASE)
     )
 
     private val openAppRegex = listOf(
-        Regex("^(?:open|launch|start|kholo|chalu karo|khol do|kholi|khol|खोलो|खोल दो|चलाओ)\\s+(.+?)$", RegexOption.IGNORE_CASE),
-        Regex("^(.+?)\\s+(?:open karo|open kar|kholo|khol do|chalu karo|kholi|khol|खोलो|खोल दो|चलाओ)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:open|launch|start|kholo|kholdo|chalu karo|khol do|kholi|khol|खोलो|खोल दो|चलाओ)\\s+(.+?)$", RegexOption.IGNORE_CASE),
+        Regex("^(.+?)\\s+(?:open karo|open kar|kholo|kholdo|khol do|chalu karo|kholi|khol|खोलो|खोल दो|चलाओ)$", RegexOption.IGNORE_CASE)
     )
 
     private val compoundAppActionRegex = listOf(
-        // e.g. "YouTube par short video chalao" / "YouTube pe lo-fi music play karo" / "YouTube me cricket search karo"
-        Regex("^(.+?)\\s+(?:par|pe|per|mein|me|on|in|पर|में|पे)\\s+(.+?)\\s+(?:chalao|chala do|bajao|play karo|play|search karo|dhundho|dikhao|dekhna|kholo|download karo|install karo|download|install|चलाओ|सर्च करो|दिखाओ|बजाओ|डाउनलोड करो|इंस्टॉल करो)$", RegexOption.IGNORE_CASE),
+        // e.g. "YouTube par short video chalao" / "playstor par free fire downlod karo"
+        Regex("^(.+?)\\s+(?:par|pe|per|mein|me|on|in|पर|में|पे)\\s+(.+?)\\s+(?:chalao|chala do|bajao|play karo|play|search karo|dhundho|dikhao|dekhna|kholo|download karo|downlod karo|dwnload karo|install karo|instoll karo|download|downlod|dwnload|install|instoll|चलाओ|सर्च करो|दिखाओ|बजाओ|डाउनलोड करो|इंस्टॉल करो)$", RegexOption.IGNORE_CASE),
         // e.g. "open YouTube and play short video" / "open YouTube play short video" / "open YouTube search lo-fi"
-        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(youtube|yt|यूट्यूब|spotify|chrome|क्रोम|google|instagram|insta|maps|music|whatsapp|wa|telegram|browser|play\\s*store|प्ले\\s*स्टोर)(?:\\s+(?:and|aur|,|then|par|pe|on|in))?\\s+(?:play|search|watch|find|open|show|download|install|chalao|dikhao|bajao|dhundho)?\\s*(.+)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:open|launch|start|kholo|kholdo|खोलो)\\s+(youtube|utube|utub|yt|यूट्यूब|spotify|chrome|crome|क्रोम|google|instagram|insta|maps|music|whatsapp|whatsaap|wathapp|wathsp|wa|telegram|browser|play\\s*stor\\w*|प्ले\\s*स्टोर)(?:\\s+(?:and|aur|,|then|par|pe|on|in))?\\s+(?:play|search|watch|find|open|show|download|downlod|dwnload|install|instoll|chalao|dikhao|bajao|dhundho)?\\s*(.+)$", RegexOption.IGNORE_CASE)
     )
 
     private val taskRegex = listOf(
@@ -276,10 +290,12 @@ object MultilingualNlu {
         if (quoteTranslationPatterns.any { it.containsMatchIn(rawInput) }) return false
         if (questionPatterns.any { it.containsMatchIn(rawInput) }) return false
         val actionHints = listOf(
-            "download", "install", "uninstall", "click", "tap", "scroll", "type", "send", "message",
-            "msg", "call", "sms", "open", "kholo", "khol", "karke", "bhejo", "karo", "kar do",
+            "download", "downlod", "dwnload", "install", "instoll", "uninstall", "click", "tap", "scroll",
+            "type", "send", "message", "massege", "massge", "mesage", "maseg", "msg", "call", "sms",
+            "open", "kholo", "kholdo", "khol", "karke", "bhejo", "bhejiye", "karo", "kar do", "lagado",
             "brightness", "volume", "rotate", "dnd", "notification", "wifi", "bluetooth",
-            "play store", "playstore", "whatsapp", "wathapp", "youtube", "chrome", "settings",
+            "play store", "playstore", "playstor", "whatsapp", "whatsaap", "wathapp", "wathsp",
+            "youtube", "utube", "utub", "chrome", "settings", "setings",
             "डाउनलोड", "इंस्टॉल", "ओपन", "खोल", "करके", "भेजो", "मैसेज", "कॉल", "प्ले स्टोर", "व्हाट्सएप"
         )
         return actionHints.any { lower.contains(it) }
@@ -501,7 +517,9 @@ object MultilingualNlu {
 
     private fun cleanAutomationGoal(raw: String): String {
         val cleaned = raw.trim().trimEnd('.', '?', '!', '।')
-            .replace(Regex("\\b(ko|se|pe|par|mein|me|karke|kar do|karo|bhejo|bhej do|please|pls)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\b(downlod|dwnload)\\b", RegexOption.IGNORE_CASE), "download")
+            .replace(Regex("\\b(instoll)\\b", RegexOption.IGNORE_CASE), "install")
+            .replace(Regex("\\b(ko|se|pe|par|mein|me|karke|kar do|karo|bhejo|bhejiye|bhej do|please|pls)\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("(जरा|को|करके|करो|कर दो|ओपन|खोलकर)"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
@@ -509,12 +527,12 @@ object MultilingualNlu {
     }
 
     private val knownAppPrefixes = listOf(
-        "google play store", "play store", "playstore", "प्ले स्टोर",
-        "file manager", "files", "youtube", "yt", "यूट्यूब",
-        "whatsapp", "wathapp", "whatsap", "व्हाट्सएप", "wa",
-        "instagram", "insta", "इंस्टाग्राम", "spotify", "chrome", "क्रोम",
-        "google", "maps", "gmail", "camera", "calculator",
-        "telegram", "facebook", "fb", "settings", "सेटिंग्स"
+        "google play store", "play store", "playstore", "playstor", "plystore", "प्ले स्टोर",
+        "file manager", "files", "youtube", "utube", "utub", "yt", "यूट्यूब",
+        "whatsapp", "whatsaap", "wathapp", "wathsp", "whatsap", "व्हाट्सएप", "wa",
+        "instagram", "insta", "instagrm", "इंस्टाग्राम", "spotify", "chrome", "crome", "क्रोम",
+        "google", "maps", "gmail", "gamil", "camera", "calculator",
+        "telegram", "telegrm", "facebook", "fb", "settings", "setings", "सेटिंग्स"
     )
 
     private fun splitAppAndAction(raw: String): Pair<String, String?> {

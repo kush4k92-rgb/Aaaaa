@@ -80,7 +80,9 @@ fun JarvisNavGraph(
     val skills by settingsVm.skills.collectAsStateWithLifecycle()
     val docs by settingsVm.knowledgeDocs.collectAsStateWithLifecycle()
     val availableVoices by settingsVm.availableVoices.collectAsStateWithLifecycle()
-    val ttsReady by settingsVm.ttsReady.collectAsStateWithLifecycle()
+    val audioApiReady by settingsVm.audioApiReady.collectAsStateWithLifecycle()
+    val isVerifyingModels by settingsVm.isVerifyingModels.collectAsStateWithLifecycle()
+    val verifyProgress by settingsVm.verifyProgress.collectAsStateWithLifecycle()
     val backupSummary by settingsVm.backupSummary.collectAsStateWithLifecycle()
     val stagedImport by settingsVm.stagedImport.collectAsStateWithLifecycle()
 
@@ -149,7 +151,11 @@ fun JarvisNavGraph(
                 onDismissPendingSend = { chatVm.dismissPendingSend() },
                 onContinueTruncated = { chatVm.continueLastAssistantMessage() },
                 onDisableLocalOnly = { chatVm.disableLocalOnly() },
-                onUseLocalTtsFallback = { chatVm.enableLocalTtsFallback() },
+                onAutoVerifyVoiceModel = {
+                    chatVm.dismissVoiceFallbackBanner()
+                    settingsVm.reVerifyAllModels()
+                    navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS)
+                },
                 onDismissVoiceFallback = { chatVm.dismissVoiceFallbackBanner() },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onNewChat = { chatVm.startNewChat() },
@@ -182,13 +188,16 @@ fun JarvisNavGraph(
                 ttsProgress = studioTtsProgress,
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = { workspaceVm.disableLocalOnly() },
-                onUseLocalTtsFallback = { workspaceVm.enableLocalTtsFallback() },
+                onAutoVerifyVoiceModel = {
+                    settingsVm.reVerifyAllModels()
+                    navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS)
+                },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onGenerateImage = { prompt, aspect -> workspaceVm.generateStudioImage(prompt, aspect) },
                 onGenerateVideo = { prompt, onStatus -> workspaceVm.generateStudioVideo(prompt, onStatus) },
                 onGenerateWithProvider = { p, sys -> workspaceVm.generateWithActiveProvider(p, sys) },
                 onGenerateAppWeb = { isWeb, prompt -> workspaceVm.generateAppWebBlueprint(isWeb, prompt) },
-                onSpeakStudio = { txt, useLocal -> workspaceVm.speakStudioText(txt, useLocal) },
+                onSpeakStudio = { txt -> workspaceVm.speakStudioText(txt) },
                 onStartStudioRecording = { workspaceVm.startStudioRecording() },
                 onStopAndTranscribeRecording = { workspaceVm.stopAndTranscribeStudioAudio() },
                 onStopStudioAudio = { workspaceVm.stopStudioAudio() },
@@ -318,7 +327,7 @@ fun JarvisNavGraph(
             VoiceSettingsScreen(
                 settings = settings,
                 availableVoices = availableVoices,
-                ttsReady = ttsReady,
+                audioApiReady = audioApiReady,
                 onUpdate = { settingsVm.updateSettings(it) },
                 onPreviewVoice = { settingsVm.previewVoice(it) },
                 onReset = { settingsVm.resetVoice() },
@@ -340,6 +349,9 @@ fun JarvisNavGraph(
                 onCancelDiscovery = { settingsVm.cancelModelDiscovery() },
                 onDiscoverModels = { url, proto, key -> settingsVm.discoverModels(url, proto, key) },
                 onTestConnection = { url, proto, model, key -> settingsVm.testProviderConnection(url, proto, model, key) },
+                isVerifyingModels = isVerifyingModels,
+                verifyProgress = verifyProgress,
+                onReVerifyAllModels = { settingsVm.reVerifyAllModels() },
                 onBack = { navController.popBackStack() }
             )
         }

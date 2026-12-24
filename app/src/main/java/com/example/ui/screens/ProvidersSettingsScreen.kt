@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -37,6 +38,7 @@ import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -80,6 +82,9 @@ fun ProvidersSettingsScreen(
     onCancelDiscovery: () -> Unit,
     onDiscoverModels: suspend (baseUrl: String, protocol: String, apiKey: String?) -> ModelDiscoveryResult,
     onTestConnection: suspend (baseUrl: String, protocol: String, modelId: String, apiKey: String?) -> Pair<Boolean, String>,
+    isVerifyingModels: Boolean = false,
+    verifyProgress: String? = null,
+    onReVerifyAllModels: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val colors = JarvisTheme.colors
@@ -458,7 +463,7 @@ fun ProvidersSettingsScreen(
                 }
             }
 
-            // Dedicated Model Capability Slots
+            // Dedicated Model Capability Slots with Auto-Verify Badges & Manual Dropdown Override
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 var chatSlot by remember(settings.chatModelId) { mutableStateOf(settings.chatModelId) }
                 var voiceSlot by remember(settings.voiceLiveModelId) { mutableStateOf(settings.voiceLiveModelId) }
@@ -466,51 +471,117 @@ fun ProvidersSettingsScreen(
                 var videoSlot by remember(settings.videoModelId) { mutableStateOf(settings.videoModelId) }
                 var slotSavedNote by remember { mutableStateOf("") }
 
+                val persistedModels = remember(settings.discoveredModelsCsv, discoveredModels) {
+                    (discoveredModels + settings.discoveredModelsCsv.split(",").filter { it.isNotBlank() }).distinct()
+                }
+
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Model Capability Slots", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "Model Capability Slots",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = onReVerifyAllModels,
+                            enabled = !isVerifyingModels,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("reverify_models_btn")
+                        ) {
+                            Text(
+                                if (isVerifyingModels) "Verifying..." else "Re-Verify All",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isVerifyingModels || !verifyProgress.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.raised)
+                                .border(1.dp, colors.accent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (isVerifyingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = colors.accent,
+                                    strokeWidth = 2.dp
+                                )
+                            }
+                            Text(
+                                verifyProgress.orEmpty().ifBlank { "Discovering & verifying free models..." },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f).testTag("verify_progress_text")
+                            )
+                        }
+                    }
+
                     Text(
-                        "Assign separate models for chat, voice/TTS, image, and video. Duplicate \"models/\" prefixes are auto-cleaned.",
+                        "JARVIS automatically discovers & verifies free working models on API key save. 100% AI API voice only — no robotic Android TTS.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
-                    OutlinedTextField(
+
+                    CapabilitySlotField(
+                        label = "Chat / Vision Model ID",
+                        placeholder = "Uses provider default model if blank",
                         value = chatSlot,
-                        onValueChange = { chatSlot = it; slotSavedNote = "" },
-                        label = { Text("Chat / Vision Model ID (optional override)") },
-                        placeholder = { Text("Uses provider default model if blank") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("slot_chat_model_input")
+                        verified = settings.chatModelVerified,
+                        isFree = settings.chatModelFree,
+                        options = persistedModels,
+                        tag = "slot_chat_model_input",
+                        onChange = { chatSlot = it; slotSavedNote = "" }
                     )
-                    OutlinedTextField(
+                    CapabilitySlotField(
+                        label = "Voice / Live TTS Model ID",
+                        placeholder = "gemini-2.5-flash-preview-tts",
                         value = voiceSlot,
-                        onValueChange = { voiceSlot = it; slotSavedNote = "" },
-                        label = { Text("Voice / Live TTS Model ID") },
-                        placeholder = { Text("gemini-2.5-flash-preview-tts") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("slot_voice_model_input")
+                        verified = settings.voiceModelVerified,
+                        isFree = settings.voiceModelFree,
+                        options = persistedModels.filter {
+                            val l = it.lowercase()
+                            l.contains("tts") || l.contains("audio") || l.contains("live") || l.contains("realtime") || l.contains("speech") || l.contains("whisper")
+                        }.ifEmpty { persistedModels },
+                        tag = "slot_voice_model_input",
+                        onChange = { voiceSlot = it; slotSavedNote = "" }
                     )
-                    OutlinedTextField(
+                    CapabilitySlotField(
+                        label = "Image Generation Model ID",
+                        placeholder = "imagen-3.0-generate-002",
                         value = imageSlot,
-                        onValueChange = { imageSlot = it; slotSavedNote = "" },
-                        label = { Text("Image Generation Model ID") },
-                        placeholder = { Text("imagen-3.0-generate-002") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("slot_image_model_input")
+                        verified = settings.imageModelVerified,
+                        isFree = settings.imageModelFree,
+                        options = persistedModels.filter {
+                            val l = it.lowercase()
+                            l.contains("imagen") || l.contains("image") || l.contains("flux") || l.contains("dall")
+                        }.ifEmpty { persistedModels },
+                        tag = "slot_image_model_input",
+                        onChange = { imageSlot = it; slotSavedNote = "" }
                     )
-                    OutlinedTextField(
+                    CapabilitySlotField(
+                        label = "Video Generation Model ID",
+                        placeholder = "veo-2.0-generate-001",
                         value = videoSlot,
-                        onValueChange = { videoSlot = it; slotSavedNote = "" },
-                        label = { Text("Video Generation Model ID") },
-                        placeholder = { Text("veo-2.0-generate-001") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("slot_video_model_input")
+                        verified = settings.videoModelVerified,
+                        isFree = settings.videoModelFree,
+                        options = persistedModels.filter {
+                            val l = it.lowercase()
+                            l.contains("veo") || l.contains("video") || l.contains("sora") || l.contains("kling")
+                        }.ifEmpty { persistedModels },
+                        tag = "slot_video_model_input",
+                        onChange = { videoSlot = it; slotSavedNote = "" }
                     )
-                    SettingSwitchRow(
-                        "Offline TTS Fallback (use Android Voice)",
-                        settings.useLocalTtsFallback
-                    ) { enabled ->
-                        onUpdateSettings { it.copy(useLocalTtsFallback = enabled) }
-                    }
+
                     if (slotSavedNote.isNotBlank()) {
                         Text(slotSavedNote, style = MaterialTheme.typography.bodySmall, color = colors.success)
                     }
@@ -534,6 +605,81 @@ fun ProvidersSettingsScreen(
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CapabilitySlotField(
+    label: String,
+    placeholder: String,
+    value: String,
+    verified: Boolean,
+    isFree: Boolean,
+    options: List<String>,
+    tag: String,
+    onChange: (String) -> Unit
+) {
+    val colors = JarvisTheme.colors
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = colors.textPrimary, modifier = Modifier.weight(1f))
+            if (verified) {
+                Text(
+                    if (isFree) "Verified Free" else "Verified",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.background,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.success)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            if (options.isNotEmpty()) {
+                TextButton(
+                    onClick = { expanded = !expanded },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                ) {
+                    Text(if (expanded) "Hide List" else "Pick Model", style = MaterialTheme.typography.labelSmall, color = colors.accent)
+                }
+            }
+        }
+        OutlinedTextField(
+            value = value,
+            onValueChange = onChange,
+            placeholder = { Text(placeholder) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag(tag)
+        )
+        AnimatedVisibility(visible = expanded && options.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+            ) {
+                options.take(12).forEach { opt ->
+                    FilterChip(
+                        selected = value == opt,
+                        onClick = {
+                            onChange(opt)
+                            expanded = false
+                        },
+                        label = {
+                            Text(
+                                opt.take(30),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                }
+            }
         }
     }
 }

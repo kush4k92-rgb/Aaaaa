@@ -1,26 +1,34 @@
 package com.example.service
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.JarvisApp
 import com.example.MainActivity
 import com.example.R
 
 /**
- * Android ForegroundService for active Voice Conversations and explicitly consented
- * MediaProjection screen-explanation sessions (Android 12-15+ compliant).
- * Provides a persistent notification with a working Stop action that immediately releases
- * microphone/camera/projection resources.
+ * Android ForegroundService for continuous background Voice-to-Voice, multi-step App Automation,
+ * and explicitly consented MediaProjection sessions (Android 12-15+ compliant).
+ * - Holds a bounded PARTIAL_WAKE_LOCK during active sessions (cleanly released on Stop/Destroy).
+ * - Displays live notification status ("Listening...", "Speaking...", "Automating...") with 1-tap STOP.
  */
 class JarvisSessionService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var currentTitle: String = "JARVIS 2.0 Active"
+    private var currentFgsType: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -35,22 +43,47 @@ class JarvisSessionService : Service() {
                 stopActiveSessionAndSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START_VOICE, ACTION_START_PROJECTION -> {
-                val isProjection = intent.action == ACTION_START_PROJECTION
-                val title = if (isProjection) "JARVIS Screen Session Active" else "JARVIS Voice Session Active"
-                val text = if (isProjection) {
-                    "Screen explanation active. Tap Stop to end immediately."
-                } else {
-                    "Live voice session running. Tap Stop to release microphone."
+            ACTION_UPDATE_STATUS -> {
+                val status = intent.getStringExtra(EXTRA_STATUS).orEmpty().ifBlank { "Active..." }
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, status))
+            }
+            ACTION_START_VOICE, ACTION_START_AUTOMATION, ACTION_START_PROJECTION -> {
+                val action = intent.action
+                val statusText = intent.getStringExtra(EXTRA_STATUS).orEmpty()
+                currentTitle = when (action) {
+                    ACTION_START_PROJECTION -> "JARVIS Screen Session"
+                    ACTION_START_AUTOMATION -> "JARVIS Automating Apps"
+                    else -> "JARVIS Voice Session"
                 }
-                val notification = buildNotification(title, text)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val fgsType = if (isProjection) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    } else {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                val body = statusText.ifBlank {
+                    when (action) {
+                        ACTION_START_PROJECTION -> "Screen analysis active. Tap Stop to end immediately."
+                        ACTION_START_AUTOMATION -> "Automating... Tap Stop anytime."
+                        else -> "Listening... Tap Stop to release microphone."
                     }
-                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                }
+                acquireWakeLock()
+                val notification = buildNotification(currentTitle, body)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val fgsType = resolveSafeForegroundServiceType(action)
+                    currentFgsType = fgsType
+                    runCatching {
+                        startForeground(NOTIFICATION_ID, notification, fgsType)
+                    }.onFailure {
+                        // Fallback to dataSync if mic/projection FGS cannot start due to OS restriction
+                        runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                startForeground(
+                                    NOTIFICATION_ID,
+                                    notification,
+                                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                                )
+                            } else {
+                                startForeground(NOTIFICATION_ID, notification)
+                            }
+                        }
+                    }
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
@@ -59,11 +92,62 @@ class JarvisSessionService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun resolveSafeForegroundServiceType(action: String?): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        return when (action) {
+            ACTION_START_PROJECTION -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            ACTION_START_AUTOMATION -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                }
+            }
+            else -> {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:ActiveSessionLock").apply {
+                setReferenceCounted(false)
+                // Safety cap: max 20 minutes per continuous session
+                acquire(20 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
+    }
+
     private fun stopActiveSessionAndSelf() {
+        releaseWakeLock()
         runCatching {
             val app = application as JarvisApp
-            app.speechController.endSession()
+            app.speechController.endSession(stopService = false)
+            app.automationOrchestrator.cancelActiveFlow(stopService = false)
         }
+        runCatching { JarvisOverlayService.stop(this) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -71,6 +155,11 @@ class JarvisSessionService : Service() {
             stopForeground(true)
         }
         stopSelf()
+    }
+
+    override fun onDestroy() {
+        releaseWakeLock()
+        super.onDestroy()
     }
 
     private fun buildNotification(title: String, body: String) = run {
@@ -92,9 +181,11 @@ class JarvisSessionService : Service() {
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .setOnlyAlertOnce(true)
+            .addAction(android.R.drawable.ic_media_pause, "STOP", stopIntent)
             .build()
     }
 
@@ -114,12 +205,43 @@ class JarvisSessionService : Service() {
         const val CHANNEL_ID = "jarvis_active_session_channel"
         const val NOTIFICATION_ID = 2001
         const val ACTION_START_VOICE = "com.example.service.ACTION_START_VOICE"
+        const val ACTION_START_AUTOMATION = "com.example.service.ACTION_START_AUTOMATION"
         const val ACTION_START_PROJECTION = "com.example.service.ACTION_START_PROJECTION"
+        const val ACTION_UPDATE_STATUS = "com.example.service.ACTION_UPDATE_STATUS"
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
+        const val EXTRA_STATUS = "extra_status"
 
-        fun startVoiceSession(context: Context) {
+        fun startVoiceSession(context: Context, status: String = "Listening...") {
+            dispatchStart(context, ACTION_START_VOICE, status)
+        }
+
+        fun startAutomationSession(context: Context, status: String = "Automating...") {
+            dispatchStart(context, ACTION_START_AUTOMATION, status)
+        }
+
+        fun startProjectionSession(context: Context, status: String = "Screen analysis active...") {
+            dispatchStart(context, ACTION_START_PROJECTION, status)
+        }
+
+        fun updateStatus(context: Context, status: String) {
             val intent = Intent(context, JarvisSessionService::class.java).apply {
-                action = ACTION_START_VOICE
+                action = ACTION_UPDATE_STATUS
+                putExtra(EXTRA_STATUS, status)
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun stopSession(context: Context) {
+            val intent = Intent(context, JarvisSessionService::class.java).apply {
+                action = ACTION_STOP
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        private fun dispatchStart(context: Context, action: String, status: String) {
+            val intent = Intent(context, JarvisSessionService::class.java).apply {
+                this.action = action
+                putExtra(EXTRA_STATUS, status)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -128,13 +250,6 @@ class JarvisSessionService : Service() {
                     context.startService(intent)
                 }
             }
-        }
-
-        fun stopSession(context: Context) {
-            val intent = Intent(context, JarvisSessionService::class.java).apply {
-                action = ACTION_STOP
-            }
-            runCatching { context.startService(intent) }
         }
     }
 }

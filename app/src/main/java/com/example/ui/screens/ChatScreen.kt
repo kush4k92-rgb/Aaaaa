@@ -107,7 +107,7 @@ fun ChatScreen(
     onDismissPendingSend: () -> Unit = {},
     onContinueTruncated: () -> Unit,
     onDisableLocalOnly: () -> Unit,
-    onUseLocalTtsFallback: () -> Unit = {},
+    onAutoVerifyVoiceModel: () -> Unit = {},
     onDismissVoiceFallback: () -> Unit = {},
     onOpenProviders: () -> Unit,
     onNewChat: () -> Unit,
@@ -381,12 +381,12 @@ fun ChatScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = onUseLocalTtsFallback,
+                        onClick = onAutoVerifyVoiceModel,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("chat_use_local_tts_btn")
+                        modifier = Modifier.testTag("chat_auto_verify_voice_btn")
                     ) {
-                        Text("Use Local TTS", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        Text("Auto-Verify Voice Model", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
                     OutlinedButton(
                         onClick = onOpenProviders,

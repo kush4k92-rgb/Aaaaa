@@ -4,6 +4,7 @@ import android.content.Context
 import android.provider.Settings
 import com.example.service.JarvisAccessibilityService
 import com.example.service.JarvisOverlayService
+import com.example.service.JarvisSessionService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,12 +47,15 @@ class AppAutomationOrchestrator(
     @Volatile
     private var pendingConfirmIndex: Int? = null
 
-    fun cancelActiveFlow() {
+    fun cancelActiveFlow(stopService: Boolean = true) {
         cancelled.set(true)
         pendingConfirmIndex = null
         _pendingSend.value = null
         _stepStatus.value = "Automation stopped."
         JarvisOverlayService.stop(context)
+        if (stopService) {
+            JarvisSessionService.stopSession(context)
+        }
     }
 
     fun confirmPendingSend(): AutomationResult {
@@ -102,7 +106,7 @@ class AppAutomationOrchestrator(
         goal: String,
         autoSend: Boolean,
         showOverlay: Boolean,
-        maxSteps: Int = 12,
+        maxSteps: Int = 15,
         planNextAction: suspend (goal: String, screenJson: String, history: List<String>) -> JSONObject?
     ): AutomationResult {
         cancelled.set(false)
@@ -121,8 +125,10 @@ class AppAutomationOrchestrator(
             JarvisOverlayService.onConfirmRequested = { confirmPendingSend() }
         }
 
+        JarvisSessionService.startAutomationSession(context, "Opening $cleanApp...")
         fun report(step: String, showConfirm: Boolean = false) {
             _stepStatus.value = step
+            JarvisSessionService.updateStatus(context, step)
             if (canOverlay) {
                 JarvisOverlayService.updateStatus(context, step, showConfirm)
             }
@@ -136,31 +142,59 @@ class AppAutomationOrchestrator(
             deviceController.findAndLaunchApp(cleanApp)
         }
         if (launch.status == "Error") {
-            if (canOverlay) JarvisOverlayService.stop(context)
-            return AutomationResult(false, "Error", launch.message)
+            return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Error", launch.message))
         }
-        if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+        if (cancelled.get()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
 
         val a11y = JarvisAccessibilityService.instance
         if (a11y == null) {
-            if (canOverlay) JarvisOverlayService.stop(context)
-            return AutomationResult(
-                ok = true,
-                status = "HandedOff",
-                summary = "Opened $cleanApp. To run multi-step automation (\"$cleanGoal\"), enable JARVIS Accessibility Service in Permission Control Center."
+            return finishOverlayAndReturn(
+                canOverlay,
+                AutomationResult(
+                    ok = true,
+                    status = "HandedOff",
+                    summary = "Opened $cleanApp. To run multi-step automation (\"$cleanGoal\"), enable JARVIS Accessibility Service in Permission Control Center."
+                )
             )
         }
 
         val history = mutableListOf<String>()
+        val recentSignatures = mutableListOf<String>()
         var lastCopiedText = ""
         val effectiveGoal = if (autoSend) "$cleanGoal (autoSend=true)" else "$cleanGoal (autoSend=false: ask_user_confirm before sending messages, payments, or deleting)"
 
         for (step in 1..maxSteps) {
-            if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+            if (cancelled.get()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
 
             report("Step $step/$maxSteps: Observing screen...")
-            val screenJson = a11y.waitForScreenStable(timeoutMs = 3500L, pollMs = 350L)
-            if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+            val screenJson = a11y.waitForScreenStable(timeoutMs = 4000L, pollMs = 350L)
+            if (cancelled.get()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
+
+            // Respect FLAG_SECURE / banking / PIN / OTP screens
+            if (a11y.isSecureScreenDetected()) {
+                val reason = "Sensitive or protected banking/PIN screen detected. Automation paused for safety."
+                _pendingSend.value = PendingSendConfirmation(cleanApp, cleanApp, cleanGoal, reason = reason, confirmClickText = "Continue")
+                report(reason, showConfirm = true)
+                return AutomationResult(ok = true, status = "PendingConfirm", summary = reason)
+            }
+
+            // Detect repeated identical screens -> auto-dismiss blocking popup or try alternative scroll
+            val screenSig = computeScreenSignature(screenJson)
+            val isStuckLoop = isLoopRepeated(recentSignatures, screenSig)
+            recentSignatures.add(screenSig)
+            if (isStuckLoop) {
+                val dismissed = a11y.dismissBlockingPopup()
+                if (dismissed != null) {
+                    history.add("Step $step: auto_dismiss_popup(\"$dismissed\") -> ok")
+                    report("Step $step/$maxSteps: Dismissed popup \"$dismissed\"")
+                    delay(650)
+                    continue
+                } else {
+                    history.add("Step $step: LOOP_WARNING - screen repeated identically; try scrolling, pressing back, or a different element index.")
+                    a11y.scroll("down")
+                    delay(500)
+                }
+            }
 
             val plan = planNextAction(effectiveGoal, screenJson, history)
                 ?: return finishOverlayAndReturn(
@@ -245,6 +279,16 @@ class AppAutomationOrchestrator(
                     history.add("Step $step: press_home -> $ok")
                     delay(600)
                 }
+                "press_recents" -> {
+                    val ok = a11y.performGlobal("recents")
+                    history.add("Step $step: press_recents -> $ok")
+                    delay(600)
+                }
+                "open_notifications" -> {
+                    val ok = a11y.performGlobal("notifications")
+                    history.add("Step $step: open_notifications -> $ok")
+                    delay(600)
+                }
                 "press_enter" -> {
                     val ok = a11y.pressEnter()
                     history.add("Step $step: press_enter -> $ok")
@@ -286,8 +330,18 @@ class AppAutomationOrchestrator(
         )
     }
 
+    internal fun computeScreenSignature(screenJson: String): String {
+        return "${screenJson.length}:${screenJson.take(180).hashCode()}:${screenJson.takeLast(80).hashCode()}"
+    }
+
+    internal fun isLoopRepeated(previousSignatures: List<String>, currentSignature: String): Boolean {
+        if (previousSignatures.size < 2) return false
+        return previousSignatures.takeLast(2).all { it == currentSignature }
+    }
+
     private fun finishOverlayAndReturn(canOverlay: Boolean, result: AutomationResult): AutomationResult {
         if (canOverlay) JarvisOverlayService.stop(context)
+        JarvisSessionService.stopSession(context)
         _stepStatus.value = result.summary
         return result
     }

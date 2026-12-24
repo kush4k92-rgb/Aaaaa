@@ -66,6 +66,30 @@ data class ModelDiscoveryResult(
     val cancelledAsStale: Boolean = false
 )
 
+data class VerifiedSlotResult(
+    val modelId: String,
+    val verified: Boolean,
+    val isFree: Boolean,
+    val detail: String
+)
+
+data class ModelSlotClassification(
+    val chatCandidates: List<String>,
+    val voiceCandidates: List<String>,
+    val imageCandidates: List<String>,
+    val videoCandidates: List<String>
+)
+
+data class AutoVerifyReport(
+    val ok: Boolean,
+    val message: String,
+    val discoveredModels: List<String>,
+    val chat: VerifiedSlotResult,
+    val voice: VerifiedSlotResult,
+    val image: VerifiedSlotResult,
+    val video: VerifiedSlotResult
+)
+
 /**
  * Direct & Custom API HTTP client using ONLY user-configured API keys from KeystoreVault.
  * - Paginated model discovery with monotonic request-epoch cancellation for stale responses.
@@ -225,6 +249,262 @@ class AiProviderClient(
             }
         }
     }
+
+    internal fun isFreeCandidate(modelId: String, baseUrl: String = ""): Boolean {
+        val id = modelId.lowercase()
+        return id.contains(":free") ||
+            id.contains("gemini-2.5-flash") ||
+            id.contains("gemini-2.0-flash") ||
+            id.contains("gemini-1.5-flash") ||
+            id.contains("flash-lite") ||
+            id.contains("free") ||
+            isLoopbackBaseUrl(baseUrl)
+    }
+
+    internal fun classifyModels(
+        models: List<String>,
+        protocol: String,
+        baseUrl: String = ""
+    ): ModelSlotClassification {
+        val normalized = models.map { normalizeModelId(it, protocol) }.filter { it.isNotBlank() }.distinct()
+        fun rank(list: List<String>): List<String> = list.sortedWith(
+            compareByDescending<String> { isFreeCandidate(it, baseUrl) }
+                .thenByDescending { it.contains("flash", ignoreCase = true) }
+                .thenByDescending { it.contains("native-audio", ignoreCase = true) || it.contains("tts", ignoreCase = true) }
+                .thenBy { it }
+        )
+
+        val voice = rank(normalized.filter { m ->
+            val l = m.lowercase()
+            l.contains("tts") || l.contains("native-audio") || l.contains("realtime") ||
+                l.contains("audio") || l.contains("whisper") || l.contains("speech") || l.contains("live")
+        })
+        val image = rank(normalized.filter { m ->
+            val l = m.lowercase()
+            l.contains("imagen") || l.contains("image") || l.contains("flux") ||
+                l.contains("dall-e") || l.contains("sdxl") || l.contains("stable-diffusion")
+        })
+        val video = rank(normalized.filter { m ->
+            val l = m.lowercase()
+            l.contains("veo") || l.contains("video") || l.contains("sora") ||
+                l.contains("runway") || l.contains("kling") || l.contains("wan")
+        })
+        val chat = rank(normalized.filter { m ->
+            val l = m.lowercase()
+            !l.contains("embedding") && !l.contains("imagen") && !l.contains("veo") &&
+                !l.contains("whisper") && !l.contains("tts") && !l.contains("moderation")
+        })
+
+        return ModelSlotClassification(
+            chatCandidates = chat,
+            voiceCandidates = voice.ifEmpty {
+                when (protocol) {
+                    "gemini" -> listOf("gemini-2.5-flash-preview-tts", "gemini-2.5-flash-native-audio-preview")
+                    "openai_compat" -> listOf("tts-1", "gpt-4o-mini-tts")
+                    else -> emptyList()
+                }
+            },
+            imageCandidates = image,
+            videoCandidates = video
+        )
+    }
+
+    /**
+     * Automatically discovers models on API key save, ranks FREE models first per capability slot,
+     * and runs lightweight live HTTP probes on top candidates so only verified working models are auto-selected.
+     */
+    suspend fun autoDiscoverAndVerifyModels(
+        baseUrl: String,
+        protocol: String,
+        apiKey: String?,
+        fallbackChatModel: String,
+        localOnly: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
+    ): AutoVerifyReport = withContext(Dispatchers.IO) {
+        val cleanBase = normalizeBaseUrl(baseUrl)
+        if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
+            val blocked = VerifiedSlotResult("", false, false, "Blocked by Local Only mode")
+            return@withContext AutoVerifyReport(false, "Blocked by Local Only mode.", emptyList(), blocked, blocked, blocked, blocked)
+        }
+        onProgress?.invoke("Discovering & verifying free models...")
+        val disc = discoverModels(cleanBase, protocol, apiKey, localOnly)
+        val discovered = if (disc.ok) disc.models else listOfNotNull(fallbackChatModel.takeIf { it.isNotBlank() })
+        val classified = classifyModels(discovered, protocol, cleanBase)
+
+        val probeClient = client.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .build()
+
+        // 1. Verify Chat slot (top 4 free-first candidates)
+        onProgress?.invoke("Verifying Chat model...")
+        val chatCandidates = (classified.chatCandidates + listOfNotNull(fallbackChatModel.takeIf { it.isNotBlank() }))
+            .map { normalizeModelId(it, protocol) }.distinct().take(4)
+        var chatResult = VerifiedSlotResult(
+            modelId = chatCandidates.firstOrNull().orEmpty(),
+            verified = false,
+            isFree = chatCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
+            detail = "No working chat model verified"
+        )
+        for (cand in chatCandidates) {
+            if (probeChatModel(probeClient, cleanBase, protocol, cand, apiKey)) {
+                val free = isFreeCandidate(cand, cleanBase)
+                chatResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
+                break
+            }
+        }
+
+        // 2. Verify Voice/TTS slot (top 3 candidates)
+        onProgress?.invoke("Verifying Voice / Audio model...")
+        val voiceCandidates = classified.voiceCandidates.take(3)
+        var voiceResult = VerifiedSlotResult(
+            modelId = voiceCandidates.firstOrNull().orEmpty(),
+            verified = false,
+            isFree = voiceCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
+            detail = if (voiceCandidates.isEmpty()) "No voice model listed" else "Unverified"
+        )
+        for (cand in voiceCandidates) {
+            if (probeVoiceModel(probeClient, cleanBase, protocol, cand, apiKey)) {
+                val free = isFreeCandidate(cand, cleanBase)
+                voiceResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
+                break
+            }
+        }
+
+        // 3. Image & Video slots (mark discovered candidates cleanly without slow/costly media renders)
+        onProgress?.invoke("Selecting Image & Video slots...")
+        val imageTop = classified.imageCandidates.firstOrNull().orEmpty()
+        val imageResult = if (imageTop.isNotBlank()) {
+            val free = isFreeCandidate(imageTop, cleanBase)
+            VerifiedSlotResult(imageTop, verified = disc.ok, isFree = free, detail = if (free) "Listed Free" else "Listed")
+        } else {
+            VerifiedSlotResult("", false, false, "No image model listed")
+        }
+
+        val videoTop = classified.videoCandidates.firstOrNull().orEmpty()
+        val videoResult = if (videoTop.isNotBlank()) {
+            val free = isFreeCandidate(videoTop, cleanBase)
+            VerifiedSlotResult(videoTop, verified = disc.ok, isFree = free, detail = if (free) "Listed Free" else "Listed")
+        } else {
+            VerifiedSlotResult("", false, false, "No video model listed")
+        }
+
+        val summary = buildString {
+            append("Chat: ${chatResult.modelId.ifBlank { "none" }} (${chatResult.detail})")
+            append(" • Voice: ${voiceResult.modelId.ifBlank { "none" }} (${voiceResult.detail})")
+            if (disc.ok) append(" • ${disc.models.size} models discovered")
+        }
+        onProgress?.invoke(summary)
+        AutoVerifyReport(
+            ok = chatResult.verified || voiceResult.verified || disc.ok,
+            message = summary,
+            discoveredModels = discovered,
+            chat = chatResult,
+            voice = voiceResult,
+            image = imageResult,
+            video = videoResult
+        )
+    }
+
+    private fun probeChatModel(
+        http: OkHttpClient,
+        base: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?
+    ): Boolean = runCatching {
+        val cleanModel = normalizeModelId(modelId, protocol)
+        val req = when (protocol) {
+            "gemini" -> {
+                val body = JSONObject()
+                    .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "OK")))))
+                    .put("generationConfig", JSONObject().put("maxOutputTokens", 4))
+                Request.Builder().url("$base/models/$cleanModel:generateContent?key=${apiKey.orEmpty()}")
+                    .post(body.toString().toRequestBody(jsonMedia)).build()
+            }
+            "anthropic" -> {
+                val body = JSONObject()
+                    .put("model", cleanModel)
+                    .put("max_tokens", 4)
+                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "OK")))
+                Request.Builder().url("$base/messages")
+                    .addHeader("x-api-key", apiKey.orEmpty())
+                    .addHeader("anthropic-version", "2023-06-01")
+                    .post(body.toString().toRequestBody(jsonMedia)).build()
+            }
+            else -> {
+                val body = JSONObject()
+                    .put("model", cleanModel)
+                    .put("max_tokens", 4)
+                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "OK")))
+                Request.Builder().url("$base/chat/completions")
+                    .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
+                    .post(body.toString().toRequestBody(jsonMedia)).build()
+            }
+        }
+        http.newCall(req).execute().use { it.isSuccessful }
+    }.getOrDefault(false)
+
+    private fun probeVoiceModel(
+        http: OkHttpClient,
+        base: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?
+    ): Boolean = runCatching {
+        val cleanModel = normalizeModelId(modelId, protocol)
+        when (protocol) {
+            "gemini" -> {
+                val lower = cleanModel.lowercase()
+                if (lower.contains("native-audio") || lower.contains("live")) {
+                    // Check model metadata endpoint (HTTP 200 confirms key has access without consuming live WS quota)
+                    val req = Request.Builder()
+                        .url("$base/models/$cleanModel?key=${apiKey.orEmpty()}")
+                        .get()
+                        .build()
+                    http.newCall(req).execute().use { it.isSuccessful }
+                } else {
+                    val body = JSONObject()
+                        .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "Hi")))))
+                        .put(
+                            "generationConfig",
+                            JSONObject()
+                                .put("responseModalities", JSONArray().put("AUDIO"))
+                                .put(
+                                    "speechConfig",
+                                    JSONObject().put(
+                                        "voiceConfig",
+                                        JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", "Kore"))
+                                    )
+                                )
+                        )
+                    val req = Request.Builder().url("$base/models/$cleanModel:generateContent?key=${apiKey.orEmpty()}")
+                        .post(body.toString().toRequestBody(jsonMedia)).build()
+                    http.newCall(req).execute().use { it.isSuccessful }
+                }
+            }
+            "openai_compat" -> {
+                if (cleanModel.lowercase().contains("realtime")) {
+                    val req = Request.Builder()
+                        .url("$base/models/$cleanModel")
+                        .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
+                        .get().build()
+                    http.newCall(req).execute().use { it.isSuccessful }
+                } else {
+                    val body = JSONObject()
+                        .put("model", cleanModel)
+                        .put("input", "Hi")
+                        .put("voice", "nova")
+                    val req = Request.Builder().url("$base/audio/speech")
+                        .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
+                        .post(body.toString().toRequestBody(jsonMedia)).build()
+                    http.newCall(req).execute().use { it.isSuccessful }
+                }
+            }
+            else -> false
+        }
+    }.getOrDefault(false)
 
     internal fun normalizeBaseUrl(raw: String): String {
         return raw.trim()

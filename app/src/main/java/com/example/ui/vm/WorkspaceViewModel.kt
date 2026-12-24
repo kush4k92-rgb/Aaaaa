@@ -104,17 +104,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun enableLocalTtsFallback() {
-        viewModelScope.launch(crashGuard) {
-            settingsStore.update { it.copy(useLocalTtsFallback = true) }
-            speechController.clearVoiceFallbackBanner()
-            if (speechController.state.value == SessionVisualState.ERROR) {
-                speechController.setState(SessionVisualState.IDLE, null)
-            }
-            _statusToast.value = "Offline Local Android TTS enabled."
-        }
-    }
-
     fun refreshInstalledApps() {
         viewModelScope.launch(Dispatchers.IO + crashGuard) {
             _installedApps.value = deviceController.discoverLaunchableApps()
@@ -268,22 +257,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     // ---- Audio Studio (Provider-first TTS & Real MediaRecorder STT) ----
 
-    suspend fun speakStudioText(text: String, useLocalAndroidFallback: Boolean): Pair<Boolean, String> {
+    suspend fun speakStudioText(text: String): Pair<Boolean, String> {
         val clean = text.trim()
         if (clean.isEmpty()) return false to "Enter text to speak."
         val s = settingsStore.settingsFlow.first()
-        if (useLocalAndroidFallback || s.useLocalTtsFallback) {
-            return speechController.speakWithResult(
-                text = clean,
-                voiceId = s.selectedVoiceId,
-                rate = s.speechRate,
-                pitch = s.speechPitch,
-                languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
-                useLocalFallbackOnly = true
-            )
-        }
         val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return false to "No AI provider configured. Open Settings → AI Providers or toggle Local Android TTS."
+            ?: return false to "No AI provider configured. Open Settings → AI Providers to add your key."
         val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
         if (policyErr != null) return false to policyErr
         val effectiveVoiceProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
@@ -292,11 +271,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             text = clean,
             voiceId = s.selectedVoiceId,
             rate = s.speechRate,
-            pitch = s.speechPitch,
-            languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
             activeProvider = effectiveVoiceProvider,
-            apiKey = key,
-            useLocalFallbackOnly = false
+            apiKey = key
         )
     }
 
@@ -328,8 +304,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startStudioVoiceCapture(onTranscript: (String) -> Unit) {
-        val langTag = SpeechLanguage.fromName(settings.value.speechLanguage).localeTag
-        speechController.startListening(langTag, useForegroundService = false, onResult = onTranscript)
+        viewModelScope.launch(crashGuard) {
+            val s = settingsStore.settingsFlow.first()
+            val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
+            val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
+            val key = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+            speechController.startApiVoiceListening(
+                provider = chosen?.copy(modelId = s.chatModelId.ifBlank { chosen.modelId }),
+                apiKey = key,
+                languageTag = langTag,
+                useForegroundService = false,
+                onResult = onTranscript
+            )
+        }
     }
 
     fun stopStudioAudio() {

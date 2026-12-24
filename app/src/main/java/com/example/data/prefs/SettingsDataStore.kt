@@ -53,7 +53,6 @@ data class JarvisSettings(
     val voiceAssistantEnabled: Boolean = true,
     val autoSpeak: Boolean = true,
     val liveConversation: Boolean = false,
-    val useLocalTtsFallback: Boolean = false,
     val speechLanguage: String = "AUTO",
     val voiceGender: String = "FEMALE", // MALE or FEMALE
     val selectedVoiceId: String = "",
@@ -68,6 +67,16 @@ data class JarvisSettings(
     val voiceLiveModelId: String = "gemini-2.5-flash-preview-tts",
     val imageModelId: String = "imagen-3.0-generate-002",
     val videoModelId: String = "veo-2.0-generate-001",
+    val chatModelVerified: Boolean = false,
+    val voiceModelVerified: Boolean = false,
+    val imageModelVerified: Boolean = false,
+    val videoModelVerified: Boolean = false,
+    val chatModelFree: Boolean = false,
+    val voiceModelFree: Boolean = false,
+    val imageModelFree: Boolean = false,
+    val videoModelFree: Boolean = false,
+    val discoveredModelsCsv: String = "",
+    val lastModelVerifyAt: Long = 0L,
 
     // 4. Intelligence & Mind
     val customInstructions: String = "",
@@ -109,7 +118,6 @@ class SettingsDataStore(private val context: Context) {
         val VOICE_ASSISTANT_ENABLED = booleanPreferencesKey("voice_assistant_enabled")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
         val LIVE_CONVERSATION = booleanPreferencesKey("live_conversation")
-        val USE_LOCAL_TTS_FALLBACK = booleanPreferencesKey("use_local_tts_fallback")
         val SPEECH_LANGUAGE = stringPreferencesKey("speech_language")
         val VOICE_GENDER = stringPreferencesKey("voice_gender")
         val SELECTED_VOICE_ID = stringPreferencesKey("selected_voice_id")
@@ -123,6 +131,16 @@ class SettingsDataStore(private val context: Context) {
         val VOICE_LIVE_MODEL_ID = stringPreferencesKey("voice_live_model_id")
         val IMAGE_MODEL_ID = stringPreferencesKey("image_model_id")
         val VIDEO_MODEL_ID = stringPreferencesKey("video_model_id")
+        val CHAT_MODEL_VERIFIED = booleanPreferencesKey("chat_model_verified")
+        val VOICE_MODEL_VERIFIED = booleanPreferencesKey("voice_model_verified")
+        val IMAGE_MODEL_VERIFIED = booleanPreferencesKey("image_model_verified")
+        val VIDEO_MODEL_VERIFIED = booleanPreferencesKey("video_model_verified")
+        val CHAT_MODEL_FREE = booleanPreferencesKey("chat_model_free")
+        val VOICE_MODEL_FREE = booleanPreferencesKey("voice_model_free")
+        val IMAGE_MODEL_FREE = booleanPreferencesKey("image_model_free")
+        val VIDEO_MODEL_FREE = booleanPreferencesKey("video_model_free")
+        val DISCOVERED_MODELS_CSV = stringPreferencesKey("discovered_models_csv")
+        val LAST_MODEL_VERIFY_AT = longPreferencesKey("last_model_verify_at")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
 
         val OCR_ENABLED = booleanPreferencesKey("ocr_enabled")
@@ -154,7 +172,6 @@ class SettingsDataStore(private val context: Context) {
         voiceAssistantEnabled = p[Keys.VOICE_ASSISTANT_ENABLED] ?: true,
         autoSpeak = p[Keys.AUTO_SPEAK] ?: true,
         liveConversation = p[Keys.LIVE_CONVERSATION] ?: false,
-        useLocalTtsFallback = p[Keys.USE_LOCAL_TTS_FALLBACK] ?: false,
         speechLanguage = p[Keys.SPEECH_LANGUAGE] ?: "AUTO",
         voiceGender = p[Keys.VOICE_GENDER] ?: "FEMALE",
         selectedVoiceId = p[Keys.SELECTED_VOICE_ID] ?: "",
@@ -167,6 +184,16 @@ class SettingsDataStore(private val context: Context) {
         voiceLiveModelId = p[Keys.VOICE_LIVE_MODEL_ID] ?: "gemini-2.5-flash-preview-tts",
         imageModelId = p[Keys.IMAGE_MODEL_ID] ?: "imagen-3.0-generate-002",
         videoModelId = p[Keys.VIDEO_MODEL_ID] ?: "veo-2.0-generate-001",
+        chatModelVerified = p[Keys.CHAT_MODEL_VERIFIED] ?: false,
+        voiceModelVerified = p[Keys.VOICE_MODEL_VERIFIED] ?: false,
+        imageModelVerified = p[Keys.IMAGE_MODEL_VERIFIED] ?: false,
+        videoModelVerified = p[Keys.VIDEO_MODEL_VERIFIED] ?: false,
+        chatModelFree = p[Keys.CHAT_MODEL_FREE] ?: false,
+        voiceModelFree = p[Keys.VOICE_MODEL_FREE] ?: false,
+        imageModelFree = p[Keys.IMAGE_MODEL_FREE] ?: false,
+        videoModelFree = p[Keys.VIDEO_MODEL_FREE] ?: false,
+        discoveredModelsCsv = p[Keys.DISCOVERED_MODELS_CSV] ?: "",
+        lastModelVerifyAt = p[Keys.LAST_MODEL_VERIFY_AT] ?: 0L,
         customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
         ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
         stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
@@ -198,7 +225,6 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.VOICE_ASSISTANT_ENABLED] = updated.voiceAssistantEnabled
             p[Keys.AUTO_SPEAK] = updated.autoSpeak
             p[Keys.LIVE_CONVERSATION] = updated.liveConversation
-            p[Keys.USE_LOCAL_TTS_FALLBACK] = updated.useLocalTtsFallback
             p[Keys.SPEECH_LANGUAGE] = updated.speechLanguage
             p[Keys.VOICE_GENDER] = updated.voiceGender
             p[Keys.SELECTED_VOICE_ID] = updated.selectedVoiceId
@@ -211,6 +237,16 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.VOICE_LIVE_MODEL_ID] = updated.voiceLiveModelId
             p[Keys.IMAGE_MODEL_ID] = updated.imageModelId
             p[Keys.VIDEO_MODEL_ID] = updated.videoModelId
+            p[Keys.CHAT_MODEL_VERIFIED] = updated.chatModelVerified
+            p[Keys.VOICE_MODEL_VERIFIED] = updated.voiceModelVerified
+            p[Keys.IMAGE_MODEL_VERIFIED] = updated.imageModelVerified
+            p[Keys.VIDEO_MODEL_VERIFIED] = updated.videoModelVerified
+            p[Keys.CHAT_MODEL_FREE] = updated.chatModelFree
+            p[Keys.VOICE_MODEL_FREE] = updated.voiceModelFree
+            p[Keys.IMAGE_MODEL_FREE] = updated.imageModelFree
+            p[Keys.VIDEO_MODEL_FREE] = updated.videoModelFree
+            p[Keys.DISCOVERED_MODELS_CSV] = updated.discoveredModelsCsv
+            p[Keys.LAST_MODEL_VERIFY_AT] = updated.lastModelVerifyAt
             p[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
             p[Keys.OCR_ENABLED] = updated.ocrEnabled
             p[Keys.STABLE_OBJECT_CHIPS] = updated.stableObjectChips
@@ -245,7 +281,6 @@ class SettingsDataStore(private val context: Context) {
             voiceAssistantEnabled = true,
             autoSpeak = true,
             liveConversation = false,
-            useLocalTtsFallback = false,
             speechLanguage = "AUTO",
             voiceGender = "FEMALE",
             selectedVoiceId = "",

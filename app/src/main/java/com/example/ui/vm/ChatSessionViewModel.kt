@@ -139,17 +139,6 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun enableLocalTtsFallback() {
-        viewModelScope.launch {
-            settingsStore.update { it.copy(useLocalTtsFallback = true) }
-            speechController.clearVoiceFallbackBanner()
-            if (speechController.state.value == SessionVisualState.ERROR) {
-                speechController.setState(SessionVisualState.IDLE, null)
-            }
-            _bannerMessage.value = "Switched to Local Android TTS fallback."
-        }
-    }
-
     fun dismissVoiceFallbackBanner() {
         speechController.clearVoiceFallbackBanner()
     }
@@ -206,13 +195,19 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                     val apiKey = if (chosen != null && chosen.keyAlias.isNotBlank()) {
                         vault.readSecret(chosen.keyAlias).orEmpty()
                     } else ""
-                    val liveStarted = if (chosen != null && !s.localOnly && apiKey.isNotBlank() && !s.useLocalTtsFallback) {
+                    val liveStarted = if (chosen != null && !s.localOnly && apiKey.isNotBlank()) {
                         val liveProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
                         speechController.startLiveVoiceSession(liveProvider, apiKey, s.selectedVoiceId)
                     } else false
 
                     if (!liveStarted) {
-                        speechController.startListening(langTag, useForegroundService = true) { transcript ->
+                        val sttProvider = chosen?.copy(modelId = s.chatModelId.ifBlank { chosen.modelId })
+                        speechController.startApiVoiceListening(
+                            provider = sttProvider,
+                            apiKey = apiKey,
+                            languageTag = langTag,
+                            useForegroundService = true
+                        ) { transcript ->
                             submitUserInput(transcript, sourceMode = "VOICE")
                         }
                     }
@@ -841,11 +836,8 @@ Rules:
                 text = content.take(500),
                 voiceId = s.selectedVoiceId,
                 rate = s.speechRate,
-                pitch = s.speechPitch,
-                languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
                 activeProvider = effectiveVoiceProvider,
-                apiKey = apiKey,
-                useLocalFallbackOnly = s.useLocalTtsFallback
+                apiKey = apiKey
             )
         } else if (speechController.state.value != SessionVisualState.ERROR) {
             speechController.setState(SessionVisualState.IDLE)

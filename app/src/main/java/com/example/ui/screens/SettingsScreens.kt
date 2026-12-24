@@ -250,7 +250,7 @@ fun AppearanceSettingsScreen(
 fun VoiceSettingsScreen(
     settings: JarvisSettings,
     availableVoices: List<VoiceOption>,
-    ttsReady: Boolean,
+    audioApiReady: Boolean,
     onUpdate: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onPreviewVoice: (VoiceOption) -> Unit,
     onReset: () -> Unit,
@@ -304,9 +304,9 @@ fun VoiceSettingsScreen(
                     }
                     val targetGender = if (genderTab == 0) "MALE" else "FEMALE"
                     val filteredVoices = availableVoices.filter { it.gender == targetGender }
-                    if (!ttsReady || filteredVoices.isEmpty()) {
+                    if (filteredVoices.isEmpty()) {
                         Text(
-                            if (!ttsReady) "Initializing device TTS engine..." else "No $targetGender voices reported by installed provider.",
+                            if (!audioApiReady) "Configure & auto-verify an AI Voice model in AI Providers." else "No $targetGender voices available.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                             modifier = Modifier.padding(vertical = 8.dp)
@@ -337,7 +337,7 @@ fun VoiceSettingsScreen(
                 }
             }
 
-            // Speed & Pitch sliders (supported natively by Android TTS)
+            // Speech Speed slider for AI Voice playback
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text("Speech Speed (${String.format("%.2f", settings.speechRate)}x)", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)

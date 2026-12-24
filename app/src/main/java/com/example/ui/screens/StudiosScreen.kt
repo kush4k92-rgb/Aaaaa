@@ -88,13 +88,13 @@ fun StudiosScreen(
     ttsProgress: String? = null,
     isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
-    onUseLocalTtsFallback: () -> Unit = {},
+    onAutoVerifyVoiceModel: () -> Unit = {},
     onOpenProviders: () -> Unit,
     onGenerateImage: suspend (prompt: String, aspectRatio: String) -> ImageGenerationResult,
     onGenerateVideo: suspend (prompt: String, onStatus: (String) -> Unit) -> VideoGenerationResult,
     onGenerateWithProvider: suspend (prompt: String, systemHint: String) -> Pair<Boolean, String>,
     onGenerateAppWeb: suspend (isWebBuilder: Boolean, prompt: String) -> AppWebGenerationResult,
-    onSpeakStudio: suspend (text: String, useLocalAndroidFallback: Boolean) -> Pair<Boolean, String>,
+    onSpeakStudio: suspend (text: String) -> Pair<Boolean, String>,
     onStartStudioRecording: () -> Pair<Boolean, String>,
     onStopAndTranscribeRecording: suspend () -> Pair<Boolean, String>,
     onStopStudioAudio: () -> Unit,
@@ -202,7 +202,7 @@ fun StudiosScreen(
                 ttsProgress = ttsProgress,
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = onDisableLocalOnly,
-                onUseLocalTtsFallback = onUseLocalTtsFallback,
+                onAutoVerifyVoiceModel = onAutoVerifyVoiceModel,
                 onOpenProviders = onOpenProviders,
                 onGenerate = onGenerateWithProvider,
                 onSpeakStudio = onSpeakStudio,
@@ -289,10 +289,10 @@ private fun AudioStudioPanel(
     ttsProgress: String?,
     isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
-    onUseLocalTtsFallback: () -> Unit,
+    onAutoVerifyVoiceModel: () -> Unit,
     onOpenProviders: () -> Unit,
     onGenerate: suspend (String, String) -> Pair<Boolean, String>,
-    onSpeakStudio: suspend (String, Boolean) -> Pair<Boolean, String>,
+    onSpeakStudio: suspend (String) -> Pair<Boolean, String>,
     onStartStudioRecording: () -> Pair<Boolean, String>,
     onStopAndTranscribeRecording: suspend () -> Pair<Boolean, String>,
     onStopStudioAudio: () -> Unit,
@@ -304,7 +304,6 @@ private fun AudioStudioPanel(
 
     var tab by remember { mutableIntStateOf(0) } // 0=TTS, 1=Transcribe, 2=Edit Audio
     var textInput by remember { mutableStateOf("") }
-    var useLocalTts by remember(settings.useLocalTtsFallback) { mutableStateOf(settings.useLocalTtsFallback) }
     var output by remember { mutableStateOf("") }
     var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -374,8 +373,12 @@ private fun AudioStudioPanel(
                 modifier = Modifier.fillMaxWidth()
             )
             if (tab == 0) {
-                Spacer(modifier = Modifier.height(8.dp))
-                SettingSwitchRow("Use Local Android TTS (offline fallback)", useLocalTts) { useLocalTts = it }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    "Powered 100% by your AI API Voice model (${settings.voiceLiveModelId.ifBlank { "auto-select in AI Providers" }})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent
+                )
             }
             Spacer(modifier = Modifier.height(10.dp))
             when (tab) {
@@ -385,12 +388,12 @@ private fun AudioStudioPanel(
                             if (textInput.isNotBlank() && !busy) {
                                 busy = true
                                 scope.launch {
-                                    val (ok, msg) = onSpeakStudio(textInput, useLocalTts)
+                                    val (ok, msg) = onSpeakStudio(textInput)
                                     output = msg
                                     statusIsError = !ok
                                     busy = false
                                     if (ok) {
-                                        onSaveArtifact("AUDIO", if (useLocalTts) "Local TTS" else "Provider TTS", textInput.take(28), textInput, msg)
+                                        onSaveArtifact("AUDIO", "AI Voice TTS", textInput.take(28), textInput, msg)
                                     }
                                 }
                             }
@@ -523,15 +526,12 @@ private fun AudioStudioPanel(
                     Text(voiceFallbackBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = {
-                                useLocalTts = true
-                                onUseLocalTtsFallback()
-                            },
+                            onClick = onAutoVerifyVoiceModel,
                             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("audio_use_local_tts_btn")
+                            modifier = Modifier.testTag("audio_auto_verify_voice_btn")
                         ) {
-                            Text("Use Local TTS", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            Text("Auto-Verify Voice Model", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = onOpenProviders,
@@ -561,18 +561,17 @@ private fun AudioStudioPanel(
                                 Text("Turn Off Local Only", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                         }
-                        if (output.contains("AI Voice API", ignoreCase = true) || output.contains("HTTP 404", ignoreCase = true)) {
+                        if (output.contains("AI Voice", ignoreCase = true) || output.contains("HTTP 404", ignoreCase = true) || output.contains("No AI Voice", ignoreCase = true)) {
                             Button(
                                 onClick = {
-                                    useLocalTts = true
-                                    onUseLocalTtsFallback()
-                                    output = "Switched to Local Android TTS fallback."
+                                    onAutoVerifyVoiceModel()
+                                    output = "Auto-verifying free AI voice models..."
                                     statusIsError = false
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             ) {
-                                Text("Use Local TTS", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                Text("Auto-Verify & Select Voice Model", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                         }
                         if (output.contains("AI Providers", ignoreCase = true) || output.contains("No AI provider", ignoreCase = true) || output.contains("API key", ignoreCase = true)) {

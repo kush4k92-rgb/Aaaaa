@@ -98,7 +98,13 @@ class ToolRegistry(
             SkillEntity("diagram_maker", "Diagram Structurer", "Creates ASCII/Mermaid flowcharts and architecture specs.", "Engineering", "Draw auth flow diagram"),
             SkillEntity("workflow_runner", "Workflow Runner", "Chains multi-step PlanStep tools locally with truthful execution status.", "Automation", "Run morning brief"),
             SkillEntity("vision_ocr", "Vision & OCR", "Live CameraX object tracking chips and frame OCR Q&A.", "Vision", "Read text in front of me"),
-            SkillEntity("studio_router", "Creative Studios", "Links Image, Video, Audio, and App & Web Studio workflows.", "Studios", "Design a landing page")
+            SkillEntity("studio_router", "Creative Studios", "Links Image, Video, Audio, and App & Web Studio workflows.", "Studios", "Design a landing page"),
+            SkillEntity("human_multilingual_nlu", "Human-Like Multilingual NLU", "Understands broken Hindi, Hinglish, Devanagari, Bhojpuri, typos, and voice-transcription errors without filler leaks.", "Intelligence", "playstor open karke free fire downlod karo, व्हाट्सएप ओपन करके विनय को हेलो मैसेज करो"),
+            SkillEntity("universal_app_web_controller", "Universal App & Web Controller", "Observe-Plan-Act-Verify multi-step automation inside any installed Android app or browser (max 15 steps) with popup & loop recovery.", "Automation", "Open Play Store and install Free Fire, Search flights on Chrome"),
+            SkillEntity("smart_phone_manager", "Smart Phone Manager", "Real device control for calls, contacts, SMS, notifications/replies, volume, torch, brightness, DND, auto-rotate, and settings panels.", "Device", "Call Vinay, Read notifications, Set brightness 70%"),
+            SkillEntity("adaptive_answer_formatter", "Adaptive Answer Formatter", "Structures replies cleanly into concise facts, numbered guides, Markdown tables, Unicode math, or fenced code blocks.", "Intelligence", "Compare Kotlin vs Java in a table"),
+            SkillEntity("creative_media_builder", "Creative Media & Builder", "Drives AI Image, Video, 100% API Voice/Audio, and App & Web code generation studios with verified exports.", "Studios", "Create a cyberpunk banner image, Build a portfolio page"),
+            SkillEntity("background_task_runner", "Background Task Runner", "Runs continuous AI Voice-to-Voice and multi-step app automation reliably in the background via ForegroundService & Mini-Orb HUD.", "Automation", "Keep listening in background while switching apps")
         )
     }
 }

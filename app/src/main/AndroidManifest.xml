@@ -11,10 +11,12 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Foreground service permissions for active voice & MediaProjection sessions (Android 12-15+) -->
+    <!-- Foreground service permissions for active voice, automation & MediaProjection sessions (Android 12-15+) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Optional on-demand Phone & App Automation permissions (never requested on launch) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -45,12 +47,6 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-        <intent>
-            <action android:name="android.speech.RecognitionService" />
         </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -94,11 +90,11 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- Active Voice & MediaProjection Foreground Service -->
+        <!-- Active Voice, Automation & MediaProjection Foreground Service -->
         <service
             android:name=".service.JarvisSessionService"
             android:exported="false"
-            android:foregroundServiceType="microphone|mediaProjection" />
+            android:foregroundServiceType="microphone|mediaProjection|dataSync" />
 
         <!-- Optional User-Enabled Accessibility Service for UI Automation -->
         <service

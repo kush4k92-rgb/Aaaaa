@@ -104,7 +104,7 @@ class NativeDeviceController(private val context: Context) {
         }
         val dedupByPackage = resolved.mapNotNull { info ->
             val ai = info.activityInfo ?: return@mapNotNull null
-            val label = info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
+            val label = info.loadLabel(packageManager).toString().trim()
             if (label.isEmpty() || ai.packageName == context.packageName) return@mapNotNull null
             LaunchableApp(label = label, packageName = ai.packageName, activityName = ai.name)
         }.distinctBy { it.packageName }

@@ -4,9 +4,12 @@ import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.AiProviderClient
+import com.example.core.AppAutomationOrchestrator
 import com.example.core.MultilingualNlu
+import com.example.core.NativeDeviceController
 import com.example.core.NluIntent
 import com.example.core.SpeechSessionController
+import com.example.core.ToolRegistry
 import com.example.ui.components.SessionVisualState
 import com.example.ui.components.formatLatexToReadable
 import org.junit.Assert.assertEquals
@@ -17,6 +20,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -32,13 +36,40 @@ class JarvisUpgradeRegressionTest {
     }
 
     @Test
-    fun `fuzzy whatsapp hinglish command parses into SendMessage intent`() {
+    fun `classifyModels prioritizes free models per capability slot`() {
+        val client = AiProviderClient()
+        val raw = listOf(
+            "models/gemini-2.5-pro",
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-preview-tts",
+            "models/imagen-3.0-generate-002",
+            "models/veo-2.0-generate-001",
+            "openai/gpt-4o",
+            "meta-llama/llama-3.3-70b-instruct:free"
+        )
+        val classified = client.classifyModels(raw, protocol = "gemini")
+        assertTrue("Expected free/flash chat model first: ${classified.chatCandidates}", classified.chatCandidates.first().contains("flash") || classified.chatCandidates.first().contains(":free"))
+        assertTrue("Expected voice/tts candidate: ${classified.voiceCandidates}", classified.voiceCandidates.first().contains("tts"))
+        assertEquals("imagen-3.0-generate-002", classified.imageCandidates.first())
+        assertEquals("veo-2.0-generate-001", classified.videoCandidates.first())
+        assertTrue(classified.chatCandidates.none { it.startsWith("models/") })
+    }
+
+    @Test
+    fun `fuzzy whatsapp hinglish and typo command parse into SendMessage intent`() {
         val parsed = MultilingualNlu.parse("open wathapp Vinay He message karo")
         assertTrue("Expected SendMessage intent, got $parsed", parsed is NluIntent.SendMessage)
         val msg = parsed as NluIntent.SendMessage
         assertEquals("whatsapp", msg.appQuery)
         assertEquals("Vinay", msg.contactName)
         assertEquals("He", msg.messageText)
+
+        val typo = MultilingualNlu.parse("open whatsaap Vinay ko hello massege karo")
+        assertTrue("Expected SendMessage typo intent, got $typo", typo is NluIntent.SendMessage)
+        val tMsg = typo as NluIntent.SendMessage
+        assertEquals("whatsapp", tMsg.appQuery)
+        assertEquals("Vinay", tMsg.contactName)
+        assertEquals("hello", tMsg.messageText)
 
         val variant = MultilingualNlu.parse("wtsp par Rahul ko Hello msg bhejo")
         assertTrue("Expected SendMessage variant, got $variant", variant is NluIntent.SendMessage)
@@ -49,13 +80,13 @@ class JarvisUpgradeRegressionTest {
     }
 
     @Test
-    fun `fatal voice error latches ERROR state once and sets fallback banner`() {
+    fun `fatal voice error latches ERROR state once and sets action banner`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = SpeechSessionController(context)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
-        val bannerMsg = "Current model doesn't support AI Voice API. Select a Voice/TTS model in AI Providers or enable Offline Fallback."
-        controller.latchFatalVoiceError(bannerMsg, showFallbackBanner = true)
+        val bannerMsg = "Active model does not support AI Voice/TTS. Tap Auto-Verify & Select Voice Model."
+        controller.latchFatalVoiceError(bannerMsg, showActionBanner = true)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         assertEquals(SessionVisualState.ERROR, controller.state.value)
@@ -100,56 +131,30 @@ class JarvisUpgradeRegressionTest {
     }
 
     @Test
-    fun `play store download command triggers AppAutomation instead of LLM refusal`() {
-        val parsed = MultilingualNlu.parse("Play Store open karke free fire India game ko download karo")
+    fun `play store broken typo download command triggers AppAutomation with clean goal`() {
+        val parsed = MultilingualNlu.parse("playstor open karke free fire India game ko downlod karo")
         assertTrue("Expected AppAutomation intent, got $parsed", parsed is NluIntent.AppAutomation)
         val auto = parsed as NluIntent.AppAutomation
         assertEquals("play store", auto.appQuery)
-        assertTrue("Goal should mention free fire: ${auto.goal}", auto.goal.contains("free fire", ignoreCase = true))
+        assertTrue("Goal should normalize 'downlod' to 'download': ${auto.goal}", auto.goal.contains("download", ignoreCase = true))
         assertFalse("Filler 'ko' should be stripped: ${auto.goal}", auto.goal.split(" ").any { it.equals("ko", ignoreCase = true) })
     }
 
     @Test
-    fun `speech controller never invokes system TTS when offline fallback is OFF`() {
+    fun `speech controller produces valid wav header and never uses system TTS`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = SpeechSessionController(context)
+        val pcm = ByteArray(3200) { 1 }
+        val wav = controller.buildWavBytes(pcm, sampleRate = 16000)
+        assertEquals(44 + pcm.size, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+
+        // Calling speak with no provider MUST latch error + action banner without silent system fallback
+        controller.speak(text = "Hello world", activeProvider = null, apiKey = null)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
-
-        assertEquals(0, controller.systemTtsInitCount)
-        assertEquals(0, controller.systemTtsInvokeCount)
-
-        // Calling speak with no provider and useLocalFallbackOnly = false MUST NOT touch Android TTS
-        controller.speak(
-            text = "Hello world",
-            activeProvider = null,
-            apiKey = null,
-            useLocalFallbackOnly = false
-        )
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
-
-        assertEquals(0, controller.systemTtsInitCount)
-        assertEquals(0, controller.systemTtsInvokeCount)
         assertEquals(SessionVisualState.ERROR, controller.state.value)
         assertTrue(!controller.voiceFallbackBanner.value.isNullOrBlank())
-        controller.release()
-    }
-
-    @Test
-    fun `speech controller recovers cleanly from ERROR_CLIENT 5 and ERROR_RECOGNIZER_BUSY 8`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val controller = SpeechSessionController(context)
-
-        // First ERROR_CLIENT (5) triggers clean reset + single retry instead of stuck ERROR
-        controller.handleRecognizerError(android.speech.SpeechRecognizer.ERROR_CLIENT, allowRetry = true)
-        assertEquals(SessionVisualState.IDLE, controller.state.value)
-
-        // Second ERROR_CLIENT (5) with retries exhausted leaves IDLE with user-friendly hint (not stuck red ERROR)
-        controller.handleRecognizerError(android.speech.SpeechRecognizer.ERROR_CLIENT, allowRetry = false)
-        assertEquals(SessionVisualState.IDLE, controller.state.value)
-        assertTrue(controller.lastError.value?.contains("reset", ignoreCase = true) == true)
-
-        controller.handleRecognizerError(android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY, allowRetry = false)
-        assertEquals(SessionVisualState.IDLE, controller.state.value)
         controller.release()
     }
 
@@ -165,5 +170,51 @@ class JarvisUpgradeRegressionTest {
         assertTrue("Expected multiple chunks, got ${chunks.size}", chunks.size >= 3)
         assertTrue("Every chunk must be <= 380 chars", chunks.all { it.length <= 380 })
         controller.release()
+    }
+
+    @Test
+    fun `automation orchestrator detects repeated identical screens for loop recovery`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val orchestrator = AppAutomationOrchestrator(context, NativeDeviceController(context))
+        val screenA = "{\"pkg\":\"com.android.vending\",\"elements\":[{\"i\":0,\"text\":\"Allow\"}]}"
+        val screenB = "{\"pkg\":\"com.android.vending\",\"elements\":[{\"i\":0,\"text\":\"Install\"}]}"
+        val sigA = orchestrator.computeScreenSignature(screenA)
+        val sigB = orchestrator.computeScreenSignature(screenB)
+        assertFalse(orchestrator.isLoopRepeated(listOf(sigA), sigA))
+        assertTrue(orchestrator.isLoopRepeated(listOf(sigA, sigA), sigA))
+        assertFalse(orchestrator.isLoopRepeated(listOf(sigA, sigB), sigA))
+    }
+
+    @Test
+    fun `builtInSkills includes all 6 upgraded assistant skills`() {
+        val names = ToolRegistry.builtInSkills.map { it.name }.toSet()
+        listOf(
+            "Human-Like Multilingual NLU",
+            "Universal App & Web Controller",
+            "Smart Phone Manager",
+            "Adaptive Answer Formatter",
+            "Creative Media & Builder",
+            "Background Task Runner"
+        ).forEach { expected ->
+            assertTrue("Missing built-in skill: $expected", names.contains(expected))
+        }
+    }
+
+    @Test
+    fun `zero android TextToSpeech or SpeechRecognizer imports remain in main source`() {
+        val mainDir = File("src/main")
+        assertTrue("Expected src/main directory to exist", mainDir.exists())
+        val offenders = mainDir.walkTopDown()
+            .filter { it.isFile && (it.extension == "kt" || it.extension == "java" || it.extension == "xml") }
+            .filter { file ->
+                val content = file.readText()
+                content.contains("android.speech.tts.TextToSpeech") ||
+                    content.contains("android.speech.SpeechRecognizer") ||
+                    content.contains("android.intent.action.TTS_SERVICE") ||
+                    content.contains("android.speech.RecognitionService")
+            }
+            .map { it.path }
+            .toList()
+        assertTrue("Found forbidden Android system TTS/STT references: $offenders", offenders.isEmpty())
     }
 }

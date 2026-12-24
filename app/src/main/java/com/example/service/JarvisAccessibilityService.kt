@@ -75,7 +75,7 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Polls until the foreground window has interactive nodes and its structure stops changing
      * (or until [timeoutMs] elapses), replacing brittle fixed short delays.
      */
-    suspend fun waitForScreenStable(timeoutMs: Long = 3500L, pollMs: Long = 350L): String {
+    suspend fun waitForScreenStable(timeoutMs: Long = 4000L, pollMs: Long = 350L): String {
         val start = System.currentTimeMillis()
         var lastSignature = ""
         var stableHits = 0
@@ -265,13 +265,85 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun scroll(direction: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val scrollable = findFirstNode(root) { it.isScrollable } ?: return false
-        val action = when (direction.trim().lowercase()) {
-            "up", "back", "previous", "backward" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        val dir = direction.trim().lowercase()
+        val root = rootInActiveWindow
+        if (root != null) {
+            val scrollable = findFirstNode(root) { it.isScrollable }
+            if (scrollable != null) {
+                val action = when (dir) {
+                    "up", "back", "previous", "backward", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                }
+                val ok = runCatching { scrollable.performAction(action) }.getOrDefault(false)
+                if (ok) return true
+            }
         }
-        return scrollable.performAction(action)
+        return swipeByDirection(dir)
+    }
+
+    private fun swipeByDirection(dir: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(480f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(800f)
+        val (x1, y1, x2, y2) = when (dir) {
+            "up", "backward", "previous" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f)
+            "left" -> listOf(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f)
+            "right" -> listOf(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f)
+            else -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f)
+        }
+        return runCatching {
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Best-effort detection & dismissal of blocking permission/promo popups so multi-step flows recover cleanly.
+     */
+    fun dismissBlockingPopup(): String? {
+        val candidates = listOf(
+            "While using the app", "Allow", "Not now", "Skip", "Later",
+            "Close", "No thanks", "Cancel", "Dismiss", "Got it"
+        )
+        val root = rootInActiveWindow ?: return null
+        val nodes = captureScreenNodes(maxNodes = 40)
+        // Only treat as a popup if the screen looks like a compact overlay/dialog or explicitly shows dismiss actions
+        val hasDialogCue = nodes.size <= 22 || nodes.any {
+            val t = it.text.lowercase()
+            t.contains("allow ") || t.contains("permission") || t.contains("update available") || t.contains("rate us")
+        }
+        if (!hasDialogCue) return null
+        for (label in candidates) {
+            val hit = findFirstNode(root) { n ->
+                val t = n.text?.toString()?.trim().orEmpty()
+                val d = n.contentDescription?.toString()?.trim().orEmpty()
+                t.equals(label, ignoreCase = true) || d.equals(label, ignoreCase = true)
+            }
+            if (hit != null && performClickWithFallback(hit)) {
+                return label
+            }
+        }
+        return null
+    }
+
+    /**
+     * Detects likely FLAG_SECURE / banking / PIN / OTP screens so automation pauses safely.
+     */
+    fun isSecureScreenDetected(): Boolean {
+        val pkg = currentWindowPackage().lowercase()
+        val sensitivePkg = listOf("paytm", "phonepe", "gpay", "paisa", "upi", "bank", "authenticator", "keyguard")
+        if (sensitivePkg.any { pkg.contains(it) }) {
+            val nodes = captureScreenNodes(maxNodes = 15)
+            if (nodes.isEmpty()) return true
+        }
+        val root = rootInActiveWindow ?: return pkg.isNotBlank() && sensitivePkg.any { pkg.contains(it) }
+        val passwordNode = findFirstNode(root) { it.isPassword }
+        return passwordNode != null && (pkg.contains("pay") || pkg.contains("bank") || pkg.contains("upi"))
     }
 
     fun performGlobal(actionName: String): Boolean {
