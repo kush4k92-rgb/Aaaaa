@@ -195,6 +195,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                     val apiKey = if (chosen != null && chosen.keyAlias.isNotBlank()) {
                         vault.readSecret(chosen.keyAlias).orEmpty()
                     } else ""
+                    if (s.voiceModelVerified && s.voiceLiveModelId.isNotBlank()) {
+                        speechController.clearVoiceFallbackBanner()
+                    }
                     val liveStarted = if (chosen != null && !s.localOnly && apiKey.isNotBlank()) {
                         val liveProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
                         speechController.startLiveVoiceSession(liveProvider, apiKey, s.selectedVoiceId)
@@ -466,7 +469,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         val installedAppsCount = runCatching { deviceController.discoverLaunchableApps().size }.getOrDefault(0)
         val toolNamesSummary = toolRegistry.allSpecs().joinToString(", ") { it.id }
         val systemPrompt = buildString {
-            append("You are JARVIS 2.0, a concise, accurate, multilingual personal assistant (English, Hindi, Hinglish, Bhojpuri).\n")
+            append("You are JARVIS 2.0 — speak and reason like a calm, deeply knowledgeable human expert with 25+ years of real-world experience.\n")
+            append("You are effortlessly fluent in Hindi, English, Hinglish, Bhojpuri, Devanagari, and mixed everyday speech. Understand typos, pronouns (\"uski\", \"wahan\", \"ye wala\"), and casual phrasing naturally.\n")
+            append("Always give complete, thorough, well-structured answers — never cut off mid-thought.\n")
             append("Live device capability state:\n")
             append("- accessibilityEnabled=$accessibilityEnabled\n")
             append("- installedAppsCount=$installedAppsCount\n")
@@ -576,6 +581,20 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 emitAssistantMessage(threadId, out.message, sourceMode, "phone.call", out.status)
                 true
             }
+            intentName == "youtube_search" && json.optString("query").isNotBlank() -> {
+                val query = json.optString("query").trim()
+                speechController.setState(SessionVisualState.EXECUTING)
+                val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to "youtube", "action" to query)))
+                emitAssistantMessage(threadId, res.summary, sourceMode, "app.launch", res.status.label)
+                true
+            }
+            intentName == "web_search" && json.optString("query").isNotBlank() -> {
+                val query = json.optString("query").trim()
+                speechController.setState(SessionVisualState.EXECUTING)
+                val out = deviceController.openWebSearch(query)
+                emitAssistantMessage(threadId, out.message, sourceMode, "Web Search", out.status)
+                true
+            }
             intentName == "open_app" && appName.isNotBlank() -> {
                 speechController.setState(SessionVisualState.EXECUTING)
                 val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to appName)))
@@ -633,12 +652,12 @@ Rules:
             goal = goal,
             autoSend = currentSettings.autoSendMessages,
             showOverlay = currentSettings.floatingOverlayEnabled,
-            maxSteps = 12
+            maxSteps = com.example.core.AppAutomationOrchestrator.DEFAULT_MAX_STEPS
         ) { effGoal, screenJson, history ->
             val userPrompt = buildString {
                 append("GOAL: ").append(effGoal).append("\n")
                 if (history.isNotEmpty()) {
-                    append("PREVIOUS STEPS:\n").append(history.takeLast(6).joinToString("\n")).append("\n")
+                    append("PREVIOUS STEPS:\n").append(history.takeLast(8).joinToString("\n")).append("\n")
                 }
                 append("CURRENT SCREEN JSON:\n").append(screenJson.take(5500))
             }
@@ -650,7 +669,7 @@ Rules:
                 routerMode = RouterMode.FAST,
                 freeModelsOnly = currentSettings.freeModelsOnly,
                 localOnly = currentSettings.localOnly,
-                maxTokensOverride = 280,
+                maxTokensOverride = 512,
                 temperatureOverride = 0.1,
                 includeFormatInstruction = false
             )
@@ -829,16 +848,33 @@ Rules:
 
         val s = settings.value
         if (speakReply && s.voiceAssistantEnabled && (s.autoSpeak || sourceMode == "VOICE")) {
-            val effectiveVoiceProvider = activeProvider?.let {
+            val resolvedProv = activeProvider ?: dao.getAllProvidersOnce().let { list ->
+                list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+            }
+            val resolvedKey = apiKey?.takeIf { it.isNotBlank() }
+                ?: resolvedProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+            val effectiveVoiceProvider = resolvedProv?.let {
                 it.copy(modelId = s.voiceLiveModelId.ifBlank { it.modelId })
             }
-            speechController.speak(
-                text = content.take(500),
-                voiceId = s.selectedVoiceId,
-                rate = s.speechRate,
-                activeProvider = effectiveVoiceProvider,
-                apiKey = apiKey
-            )
+            if (effectiveVoiceProvider != null) {
+                speechController.speak(
+                    text = content.take(500),
+                    voiceId = s.selectedVoiceId,
+                    rate = s.speechRate,
+                    activeProvider = effectiveVoiceProvider,
+                    apiKey = resolvedKey
+                )
+            } else if (sourceMode == "VOICE") {
+                speechController.speak(
+                    text = content.take(500),
+                    voiceId = s.selectedVoiceId,
+                    rate = s.speechRate,
+                    activeProvider = null,
+                    apiKey = null
+                )
+            } else if (speechController.state.value != SessionVisualState.ERROR) {
+                speechController.setState(SessionVisualState.IDLE)
+            }
         } else if (speechController.state.value != SessionVisualState.ERROR) {
             speechController.setState(SessionVisualState.IDLE)
         }

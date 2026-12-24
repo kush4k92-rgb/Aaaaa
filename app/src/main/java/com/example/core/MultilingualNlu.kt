@@ -178,11 +178,21 @@ object MultilingualNlu {
         Regex("^([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{1,28})\\s+(?:ko|को)\\s+(?:call|phone|कॉल|फोन)\\s+(?:karo|lagao|lagado|kar\\s+do|करो|लगाओ|लगा\\s+दो|कर\\s+दो)$", RegexOption.IGNORE_CASE)
     )
 
+    private val inAppNavActionRegex = Regex(
+        "\\b(profile|account|channel|settings|setting|history|library|subscription|subscriptions|playlist|notification|notifications|upload|comment|like|dislike|subscribe|share|download|downlod|dwnload|install|instoll|uninstall|scroll|back|tap|click|copy|paste|save|delete|edit|open|go to|jao|jaye|ja|uski|uske|wahan)\\b|(प्रोफाइल|अकाउंट|चैनल|सेटिंग|सेटिंग्स|हिस्ट्री|लाइब्रेरी|नोटिफिकेशन|डाउनलोड|इंस्टॉल|लाइक|कमेंट|सब्सक्राइब|शेयर|अपलोड|स्क्रॉल|बैक|जाओ|जाइए|उसकी|उसके)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val explicitYoutubeMediaRegex = Regex(
+        "\\b(search|dhundo|dhundho|play|song|gana|gaana|music|video|chalao|chala|bajao|baja|lagao|shorts|short|watch|reel|reels)\\b|(सर्च|चलाओ|बजाओ|गाना|वीडियो|ढूंढो|शॉर्ट्स|देखना|लगाओ)",
+        RegexOption.IGNORE_CASE
+    )
+
     private val appAutomationRegex = listOf(
-        // "<app> open karke <goal>" / "playstor open karke free fire downlod karo" / "प्ले स्टोर ओपन करके फ्री फायर डाउनलोड करो"
+        // "<app> open karke <goal>" / "YouTube open karke uski profile per jao" / "प्ले स्टोर ओपन करके फ्री फायर डाउनलोड करो"
         Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|open\\s+kar|khol\\s*kar|kholke|khol\\s+karke|kholdo|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के)\\s+(.+)$", RegexOption.IGNORE_CASE),
-        // "open <app> and/aur/then <multi-step goal>"
-        Regex("^(?:open|launch|start|kholo|kholdo|खोलो)\\s+(play\\s*stor\\w*|google\\s*play|प्ले\\s*स्टोर|youtube|utube|utub|yt|यूट्यूब|spotify|chrome|crome|क्रोम|google|गूगल|instagram|insta|maps|music|whatsapp|whatsaap|wathapp|wathsp|whatsap|व्हाट्सएप|wa|telegram|browser|settings|setings|सेटिंग्स|files|file\\s*manager|gmail|gamil|जीमेल)\\s+(?:and|aur|then|karke|करके|par|pe|mein|me|on|in|पर|में|पे)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        // "open/turn on/torn on <app> and/aur/then/go to <multi-step goal>"
+        Regex("^(?:open|launch|start|turn\\s+on|torn\\s+on|kholo|kholdo|खोलो)\\s+(play\\s*stor\\w*|google\\s*play|प्ले\\s*स्टोर|youtube|utube|utub|yt|यूट्यूब|spotify|chrome|crome|क्रोम|google|गूगल|instagram|insta|maps|music|whatsapp|whatsaap|wathapp|wathsp|whatsap|व्हाट्सएप|wa|telegram|browser|settings|setings|सेटिंग्स|files|file\\s*manager|gmail|gamil|जीमेल)\\s+(?:and|aur|then|karke|करके|go\\s+to|par|pe|per|mein|me|on|in|पर|में|पे)?\\s*(.+)$", RegexOption.IGNORE_CASE)
     )
 
     private val openAppRegex = listOf(
@@ -292,11 +302,12 @@ object MultilingualNlu {
         val actionHints = listOf(
             "download", "downlod", "dwnload", "install", "instoll", "uninstall", "click", "tap", "scroll",
             "type", "send", "message", "massege", "massge", "mesage", "maseg", "msg", "call", "sms",
-            "open", "kholo", "kholdo", "khol", "karke", "bhejo", "bhejiye", "karo", "kar do", "lagado",
+            "open", "turn on", "torn on", "go to", "profile", "account", "channel", "upload", "copy", "paste",
+            "kholo", "kholdo", "khol", "karke", "bhejo", "bhejiye", "karo", "kar do", "lagado", "jao", "jaye",
             "brightness", "volume", "rotate", "dnd", "notification", "wifi", "bluetooth",
             "play store", "playstore", "playstor", "whatsapp", "whatsaap", "wathapp", "wathsp",
             "youtube", "utube", "utub", "chrome", "settings", "setings",
-            "डाउनलोड", "इंस्टॉल", "ओपन", "खोल", "करके", "भेजो", "मैसेज", "कॉल", "प्ले स्टोर", "व्हाट्सएप"
+            "डाउनलोड", "इंस्टॉल", "ओपन", "खोल", "करके", "भेजो", "मैसेज", "कॉल", "प्ले स्टोर", "व्हाट्सएप", "प्रोफाइल", "जाओ"
         )
         return actionHints.any { lower.contains(it) }
     }
@@ -452,7 +463,7 @@ object MultilingualNlu {
             }
         }
 
-        // 11d. Multi-step universal App Automation (e.g. "Play Store open karke free fire India game ko download karo")
+        // 11d. Multi-step universal App Automation (e.g. "YouTube open karke uski profile per jao", "Play Store open karke free fire download karo")
         for (regex in appAutomationRegex) {
             val match = regex.find(text)
             if (match != null) {
@@ -460,9 +471,9 @@ object MultilingualNlu {
                 val rawGoal = match.groupValues[2].trim().trimEnd('.', '?', '!', '।')
                 val cleanGoal = cleanAutomationGoal(rawGoal)
                 if (appTarget.isNotEmpty() && appTarget.length <= 36 && cleanGoal.isNotEmpty()) {
-                    // For simple YouTube shorts/search keep fast deep-link path unless user asked to download/click/install
                     val isSimpleYoutubeMedia = appTarget == "youtube" &&
-                        !Regex("\\b(download|install|click|tap|comment|like|subscribe|डाउनलोड|इंस्टॉल)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanGoal)
+                        explicitYoutubeMediaRegex.containsMatchIn(rawGoal) &&
+                        !inAppNavActionRegex.containsMatchIn(rawGoal)
                     return if (isSimpleYoutubeMedia) {
                         NluIntent.OpenApp(appTarget, cleanGoal)
                     } else {
@@ -482,10 +493,14 @@ object MultilingualNlu {
                     .replace(Regex("^(?:play|search|watch|find|for|and|aur)\\s+", RegexOption.IGNORE_CASE), "")
                     .trim()
                 if (appTarget.isNotEmpty() && appTarget.length <= 32) {
-                    val lowerFull = text.lowercase(Locale.ROOT)
-                    val isMultiStep = lowerFull.contains("download") || lowerFull.contains("install") ||
-                        lowerFull.contains("डाउनलोड") || lowerFull.contains("इंस्टॉल") ||
-                        appTarget == "play store"
+                    val hasUiAction = inAppNavActionRegex.containsMatchIn(rawAction) ||
+                        inAppNavActionRegex.containsMatchIn(text.substringAfter(match.groupValues[1], ""))
+                    val isExplicitMedia = appTarget == "youtube" &&
+                        explicitYoutubeMediaRegex.containsMatchIn(text) &&
+                        !hasUiAction
+                    val isMultiStep = hasUiAction ||
+                        appTarget == "play store" ||
+                        (appTarget == "youtube" && !isExplicitMedia)
                     return if (isMultiStep) {
                         NluIntent.AppAutomation(appTarget, cleanAutomationGoal(text.substringAfter(match.groupValues[1]).ifBlank { cleanAction }), text)
                     } else {
@@ -503,7 +518,12 @@ object MultilingualNlu {
                 val (appPart, actionPart) = splitAppAndAction(rawTarget)
                 val normalizedTarget = normalizeAppQuery(appPart)
                 if (normalizedTarget.isNotEmpty() && normalizedTarget.length <= 40) {
-                    return if (actionPart != null && (normalizedTarget == "play store" || Regex("\\b(download|install|डाउनलोड|इंस्टॉल)\\b", RegexOption.IGNORE_CASE).containsMatchIn(actionPart))) {
+                    val shouldAutomate = actionPart != null && (
+                        normalizedTarget == "play store" ||
+                            inAppNavActionRegex.containsMatchIn(actionPart) ||
+                            (normalizedTarget == "youtube" && !explicitYoutubeMediaRegex.containsMatchIn(rawTarget))
+                        )
+                    return if (shouldAutomate && actionPart != null) {
                         NluIntent.AppAutomation(normalizedTarget, cleanAutomationGoal(actionPart), text)
                     } else {
                         NluIntent.OpenApp(normalizedTarget, actionPart)
@@ -517,8 +537,10 @@ object MultilingualNlu {
 
     private fun cleanAutomationGoal(raw: String): String {
         val cleaned = raw.trim().trimEnd('.', '?', '!', '।')
+            .replace(Regex("\\btorn\\s+on\\b", RegexOption.IGNORE_CASE), "turn on")
             .replace(Regex("\\b(downlod|dwnload)\\b", RegexOption.IGNORE_CASE), "download")
             .replace(Regex("\\b(instoll)\\b", RegexOption.IGNORE_CASE), "install")
+            .replace(Regex("\\b(per|pr)\\b", RegexOption.IGNORE_CASE), "par")
             .replace(Regex("\\b(ko|se|pe|par|mein|me|karke|kar do|karo|bhejo|bhejiye|bhej do|please|pls)\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("(जरा|को|करके|करो|कर दो|ओपन|खोलकर)"), " ")
             .replace(Regex("\\s+"), " ")

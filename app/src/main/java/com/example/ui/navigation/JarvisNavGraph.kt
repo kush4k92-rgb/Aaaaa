@@ -127,6 +127,7 @@ fun JarvisNavGraph(
                 partialTranscript = partialTranscript,
                 speechError = speechError,
                 voiceFallbackBanner = voiceFallbackBanner,
+                voiceModelVerified = settings.voiceModelVerified,
                 streamingPreview = streamingPreview,
                 isGenerating = isGenerating,
                 isLocalOnly = settings.localOnly,

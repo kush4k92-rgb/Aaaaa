@@ -29,7 +29,7 @@ data class AutomationResult(
 
 /**
  * Universal multi-step UI automation orchestrator backed by JarvisAccessibilityService.
- * Runs Observe -> Plan -> Act -> Verify loops across ALL installed apps and browsers (max 12 steps),
+ * Runs Observe -> Plan -> Act -> Verify loops across ALL installed apps and browsers (up to 50 steps),
  * plus a fast deterministic message-send path when no LLM planner is needed or available.
  */
 class AppAutomationOrchestrator(
@@ -106,7 +106,7 @@ class AppAutomationOrchestrator(
         goal: String,
         autoSend: Boolean,
         showOverlay: Boolean,
-        maxSteps: Int = 15,
+        maxSteps: Int = DEFAULT_MAX_STEPS,
         planNextAction: suspend (goal: String, screenJson: String, history: List<String>) -> JSONObject?
     ): AutomationResult {
         cancelled.set(false)
@@ -458,5 +458,9 @@ class AppAutomationOrchestrator(
                 summary = "Prepared \"$cleanMsg\" for $cleanContact on $cleanApp. Tap Confirm Send before sending."
             )
         }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_STEPS = 50
     }
 }

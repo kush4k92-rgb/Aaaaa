@@ -94,7 +94,7 @@ data class AutoVerifyReport(
  * Direct & Custom API HTTP client using ONLY user-configured API keys from KeystoreVault.
  * - Paginated model discovery with monotonic request-epoch cancellation for stale responses.
  * - Strictly enforces Free Models Only and Local Only policies.
- * - Supports SSE streaming, tool-call chunk assembly, 8192 output token cap, finishReason truncation detection,
+ * - Supports SSE streaming, tool-call chunk assembly, uncapped output tokens by default (except provider-required limits), finishReason truncation detection,
  *   and real multimodal base64 image payloads for Gemini, OpenAI-compatible, and Anthropic APIs.
  */
 class AiProviderClient(
@@ -261,46 +261,115 @@ class AiProviderClient(
             isLoopbackBaseUrl(baseUrl)
     }
 
+    internal fun isVoiceCandidate(modelId: String): Boolean {
+        val l = modelId.lowercase()
+        return l.contains("native-audio") || l.contains("live") || l.contains("realtime") ||
+            l.contains("tts") || l.contains("audio") || l.contains("whisper") || l.contains("speech")
+    }
+
+    internal fun isImageCandidate(modelId: String): Boolean {
+        val l = modelId.lowercase()
+        return l.contains("imagen") || l.contains("image-generation") || l.contains("gpt-image") ||
+            l.contains("image") || l.contains("flux") || l.contains("dall-e") ||
+            l.contains("sdxl") || l.contains("stable-diffusion")
+    }
+
+    internal fun isVideoCandidate(modelId: String): Boolean {
+        val l = modelId.lowercase()
+        return l.contains("veo") || l.contains("video") || l.contains("sora") ||
+            l.contains("runway") || l.contains("kling") || l.contains("wan")
+    }
+
+    internal fun isChatCandidate(modelId: String): Boolean {
+        val l = modelId.lowercase()
+        val excludedTokens = listOf(
+            "native-audio", "live", "audio", "tts", "realtime", "speech", "whisper",
+            "imagen", "image-generation", "gpt-image", "flux", "dall-e", "sdxl", "stable-diffusion",
+            "veo", "video", "sora", "runway", "kling", "wan",
+            "embedding", "embed", "aqa", "moderation", "robotics", "computer-use"
+        )
+        if (excludedTokens.any { l.contains(it) }) return false
+        if (l.contains("image") && !l.contains("vision")) return false
+        return l.isNotBlank()
+    }
+
     internal fun classifyModels(
         models: List<String>,
         protocol: String,
         baseUrl: String = ""
     ): ModelSlotClassification {
         val normalized = models.map { normalizeModelId(it, protocol) }.filter { it.isNotBlank() }.distinct()
-        fun rank(list: List<String>): List<String> = list.sortedWith(
-            compareByDescending<String> { isFreeCandidate(it, baseUrl) }
-                .thenByDescending { it.contains("flash", ignoreCase = true) }
-                .thenByDescending { it.contains("native-audio", ignoreCase = true) || it.contains("tts", ignoreCase = true) }
-                .thenBy { it }
-        )
 
-        val voice = rank(normalized.filter { m ->
-            val l = m.lowercase()
-            l.contains("tts") || l.contains("native-audio") || l.contains("realtime") ||
-                l.contains("audio") || l.contains("whisper") || l.contains("speech") || l.contains("live")
-        })
-        val image = rank(normalized.filter { m ->
-            val l = m.lowercase()
-            l.contains("imagen") || l.contains("image") || l.contains("flux") ||
-                l.contains("dall-e") || l.contains("sdxl") || l.contains("stable-diffusion")
-        })
-        val video = rank(normalized.filter { m ->
-            val l = m.lowercase()
-            l.contains("veo") || l.contains("video") || l.contains("sora") ||
-                l.contains("runway") || l.contains("kling") || l.contains("wan")
-        })
-        val chat = rank(normalized.filter { m ->
-            val l = m.lowercase()
-            !l.contains("embedding") && !l.contains("imagen") && !l.contains("veo") &&
-                !l.contains("whisper") && !l.contains("tts") && !l.contains("moderation")
-        })
+        fun chatPreferenceScore(id: String): Int {
+            val l = id.lowercase()
+            return when {
+                l == "gemini-2.5-flash" -> 100
+                l == "gemini-2.0-flash" -> 95
+                l.startsWith("gemini-2.5-flash") -> 90
+                l.startsWith("gemini-2.0-flash") -> 85
+                l.startsWith("gemini-3") && l.contains("flash") -> 82
+                l.contains("flash-lite") -> 80
+                l.contains("flash") -> 75
+                l.contains("gpt-4o-mini") -> 75
+                l.contains("llama-3.3") -> 70
+                l.contains(":free") -> 65
+                l.contains("pro") || l.contains("sonnet") || l.contains("gpt-4o") -> 50
+                else -> 20
+            }
+        }
+
+        fun voicePreferenceScore(id: String): Int {
+            val l = id.lowercase()
+            return when {
+                l.contains("gemini-2.5-flash-native-audio-latest") -> 100
+                l.contains("native-audio") -> 95
+                l.contains("gemini-2.0-flash-live") -> 92
+                l.contains("live") -> 90
+                l.contains("realtime") -> 88
+                l.contains("tts") -> 80
+                l.contains("audio") -> 65
+                else -> 30
+            }
+        }
+
+        val chat = normalized
+            .filter { isChatCandidate(it) }
+            .sortedWith(
+                compareByDescending<String> { isFreeCandidate(it, baseUrl) }
+                    .thenByDescending { chatPreferenceScore(it) }
+                    .thenBy { it }
+            )
+
+        val voice = normalized
+            .filter { isVoiceCandidate(it) }
+            .sortedWith(
+                compareByDescending<String> { isFreeCandidate(it, baseUrl) }
+                    .thenByDescending { voicePreferenceScore(it) }
+                    .thenBy { it }
+            )
+
+        val image = normalized
+            .filter { isImageCandidate(it) }
+            .sortedWith(
+                compareByDescending<String> { isFreeCandidate(it, baseUrl) }
+                    .thenByDescending { it.lowercase().contains("imagen") || it.lowercase().contains("image-generation") }
+                    .thenBy { it }
+            )
+
+        val video = normalized
+            .filter { isVideoCandidate(it) }
+            .sortedWith(
+                compareByDescending<String> { isFreeCandidate(it, baseUrl) }
+                    .thenByDescending { it.lowercase().contains("veo") }
+                    .thenBy { it }
+            )
 
         return ModelSlotClassification(
             chatCandidates = chat,
             voiceCandidates = voice.ifEmpty {
                 when (protocol) {
-                    "gemini" -> listOf("gemini-2.5-flash-preview-tts", "gemini-2.5-flash-native-audio-preview")
-                    "openai_compat" -> listOf("tts-1", "gpt-4o-mini-tts")
+                    "gemini" -> listOf("gemini-2.5-flash-native-audio-latest", "gemini-2.5-flash-preview-tts")
+                    "openai_compat" -> listOf("gpt-4o-realtime-preview", "tts-1", "gpt-4o-mini-tts")
                     else -> emptyList()
                 }
             },
@@ -337,10 +406,15 @@ class AiProviderClient(
             .writeTimeout(10, TimeUnit.SECONDS)
             .build()
 
-        // 1. Verify Chat slot (top 4 free-first candidates)
+        // 1. Verify Chat slot (top 6 free-first strictly text/chat candidates; never audio-only/image/video)
         onProgress?.invoke("Verifying Chat model...")
-        val chatCandidates = (classified.chatCandidates + listOfNotNull(fallbackChatModel.takeIf { it.isNotBlank() }))
-            .map { normalizeModelId(it, protocol) }.distinct().take(4)
+        val safeFallbackChat = fallbackChatModel.takeIf { it.isNotBlank() && isChatCandidate(it) }
+        val defaultGeminiChat = if (protocol == "gemini") listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash") else emptyList()
+        val chatCandidates = (classified.chatCandidates + listOfNotNull(safeFallbackChat) + defaultGeminiChat)
+            .map { normalizeModelId(it, protocol) }
+            .filter { isChatCandidate(it) }
+            .distinct()
+            .take(6)
         var chatResult = VerifiedSlotResult(
             modelId = chatCandidates.firstOrNull().orEmpty(),
             verified = false,
@@ -584,7 +658,6 @@ class AiProviderClient(
         if (policyError != null) {
             return ApiCallResult(ok = false, text = "", modelUsed = provider.modelId, error = policyError)
         }
-        val maxTokens = maxTokensOverride ?: DEFAULT_MAX_OUTPUT_TOKENS
         return generateReply(
             baseUrl = provider.baseUrl,
             protocol = provider.protocol,
@@ -593,7 +666,7 @@ class AiProviderClient(
             systemPrompt = systemPrompt,
             history = history,
             routerMode = routerMode,
-            maxTokens = maxTokens,
+            maxTokens = maxTokensOverride,
             temperatureOverride = temperatureOverride,
             includeFormatInstruction = includeFormatInstruction,
             imageBase64 = imageBase64,
@@ -603,8 +676,8 @@ class AiProviderClient(
     }
 
     /**
-     * Lightweight structured JSON intent parser (temperature 0.1) for multilingual, Devanagari,
-     * Hinglish, or broken-language ("tuti futi bhasha") commands that bypass fast regex rules.
+     * Fast human-like multilingual AI Intent Classifier (temperature 0.1) for Hindi, Devanagari,
+     * Hinglish, Bhojpuri, English, pronouns ("uski", "wahan", "ye wala"), and typos ("torn on", "wathapp").
      */
     suspend fun extractIntentJson(
         provider: ProviderProfileEntity,
@@ -615,19 +688,25 @@ class AiProviderClient(
         localOnly: Boolean
     ): JSONObject? {
         val sys = """
-You are a strict multilingual intent extractor for an Android AI agent (Hindi, Devanagari, Hinglish, Bhojpuri, English, typos).
-Strip filler particles (ko, se, pe, par, mein, karke, kar do, karo, bhejo, bhej do, wala, जरा, को, करके).
+You are a seasoned 25-year experienced multilingual human AI assistant classifying user commands for an Android agent.
+Understand Hindi, Devanagari, Hinglish, Bhojpuri, English, mixed grammar, pronouns ("uski", "wahan", "ye wala", "usko"), and speech typos ("torn on" -> "turn on", "wathapp" -> "WhatsApp", "downlod" -> "download", "per jao" -> "go to").
+Strip filler particles (ko, se, pe, par, per, mein, karke, kar do, karo, bhejo, bhej do, wala, जरा, को, करके).
 Return ONLY one compact JSON object with NO markdown fences and NO extra text:
-- Sending a message in an app:
-  {"intent":"app_automation","app":"WhatsApp","goal":"send_message","contact":"Vinay","message":"hello"}
-- Multi-step action in any app (e.g. Play Store download, Chrome search, settings, etc.):
-  {"intent":"app_automation","app":"Play Store","goal":"download free fire India game"}
-- Calling someone:
-  {"intent":"call_contact","contact":"Vinay"}
-- Simple app launch only:
-  {"intent":"open_app","app":"YouTube"}
-- Normal question / chat / explanation:
-  {"intent":"chat"}
+1) Sending a message in an app:
+   {"intent":"app_automation","app":"WhatsApp","goal":"send_message","contact":"Vinay","message":"hello"}
+2) ANY in-app navigation, tapping, scrolling, profile, settings, account, like, comment, download, install, upload, copy, or multi-step UI goal:
+   {"intent":"app_automation","app":"YouTube","goal":"open profile"}
+   (NEVER classify "YouTube open karke uski profile per jao" as youtube_search or open_app!)
+3) Explicit YouTube video/song search or playback ONLY when the user wants to watch/play/search content:
+   {"intent":"youtube_search","query":"lo-fi study music"}
+4) Explicit web search:
+   {"intent":"web_search","query":"weather in Delhi"}
+5) Calling someone:
+   {"intent":"call_contact","contact":"Vinay"}
+6) Simple app launch ONLY with no further action:
+   {"intent":"open_app","app":"YouTube"}
+7) Pure question, explanation, advice, or casual conversation:
+   {"intent":"chat"}
 Live device state: accessibilityEnabled=$accessibilityEnabled.
 """.trimIndent()
         val res = chat(
@@ -638,7 +717,7 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
             routerMode = RouterMode.FAST,
             freeModelsOnly = freeModelsOnly,
             localOnly = localOnly,
-            maxTokensOverride = 220,
+            maxTokensOverride = 512,
             temperatureOverride = 0.1,
             includeFormatInstruction = false
         )
@@ -664,7 +743,7 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
         systemPrompt: String,
         history: List<ChatMessageEntity>,
         routerMode: RouterMode,
-        maxTokens: Int,
+        maxTokens: Int?,
         temperatureOverride: Double? = null,
         includeFormatInstruction: Boolean = true,
         imageBase64: String?,
@@ -824,14 +903,14 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
         return "$hint: ${body.take(240)}"
     }
 
-    private fun buildGeminiRequest(
+    internal fun buildGeminiRequest(
         base: String,
         model: String,
         apiKey: String,
         systemPrompt: String,
         history: List<ChatMessageEntity>,
         temperature: Double,
-        maxTokens: Int,
+        maxTokens: Int?,
         imageBase64: String?,
         imageMimeType: String
     ): Request {
@@ -856,30 +935,29 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
                     .put("parts", parts)
             )
         }
+        val genConfig = JSONObject().put("temperature", temperature)
+        if (maxTokens != null) {
+            genConfig.put("maxOutputTokens", maxTokens)
+        }
         val bodyJson = JSONObject()
             .put("contents", contents)
             .put(
                 "systemInstruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
             )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", temperature)
-                    .put("maxOutputTokens", maxTokens)
-            )
+            .put("generationConfig", genConfig)
         val url = "$base/models/$model:generateContent?key=$apiKey"
         return Request.Builder().url(url).post(bodyJson.toString().toRequestBody(jsonMedia)).build()
     }
 
-    private fun buildOpenAiRequest(
+    internal fun buildOpenAiRequest(
         base: String,
         model: String,
         apiKey: String?,
         systemPrompt: String,
         history: List<ChatMessageEntity>,
         temperature: Double,
-        maxTokens: Int,
+        maxTokens: Int?,
         stream: Boolean,
         imageBase64: String?,
         imageMimeType: String
@@ -906,8 +984,10 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
             .put("model", model)
             .put("messages", messages)
             .put("temperature", temperature)
-            .put("max_tokens", maxTokens)
             .put("stream", stream)
+        if (maxTokens != null) {
+            bodyJson.put("max_tokens", maxTokens)
+        }
         return Request.Builder()
             .url("$base/chat/completions")
             .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
@@ -921,7 +1001,7 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
         apiKey: String,
         systemPrompt: String,
         history: List<ChatMessageEntity>,
-        maxTokens: Int,
+        maxTokens: Int?,
         imageBase64: String?,
         imageMimeType: String
     ): Request {
@@ -951,7 +1031,7 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
         val bodyJson = JSONObject()
             .put("model", model)
             .put("system", systemPrompt)
-            .put("max_tokens", maxTokens)
+            .put("max_tokens", maxTokens ?: ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS)
             .put("messages", messages)
         return Request.Builder()
             .url("$base/messages")
@@ -995,7 +1075,8 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
     }
 
     companion object {
-        const val DEFAULT_MAX_OUTPUT_TOKENS = 8192
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 16384
+        const val ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS = 16384
 
         const val ADAPTIVE_FORMAT_INSTRUCTION = """
 Formatting rules (adapt cleanly to the user's question):

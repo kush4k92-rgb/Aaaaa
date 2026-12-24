@@ -95,6 +95,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     init {
         refreshBackupSummary()
+        viewModelScope.launch(crashGuard) {
+            kotlinx.coroutines.flow.combine(settingsStore.settingsFlow, dao.observeProviders()) { s, list ->
+                s to list
+            }.collect { (s, list) ->
+                val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+                val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+                speechController.updateActiveVoiceConfig(
+                    provider = active,
+                    apiKey = key,
+                    voiceModelId = s.voiceLiveModelId,
+                    verified = s.voiceModelVerified
+                )
+            }
+        }
     }
 
     fun clearToast() { _settingsToast.value = null }
@@ -228,22 +242,24 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     lastModelVerifyAt = System.currentTimeMillis()
                 )
             }
-            if (report.chat.verified && report.chat.modelId.isNotBlank()) {
-                val existing = dao.getAllProvidersOnce().firstOrNull { it.id == providerId }
-                if (existing != null) {
-                    dao.upsertProvider(
-                        existing.copy(
-                            modelId = report.chat.modelId,
-                            isFreeModel = report.chat.isFree,
-                            updatedAt = System.currentTimeMillis()
-                        )
+            val updatedProviders = dao.getAllProvidersOnce()
+            val existing = updatedProviders.firstOrNull { it.id == providerId }
+            if (existing != null && report.chat.verified && report.chat.modelId.isNotBlank()) {
+                dao.upsertProvider(
+                    existing.copy(
+                        modelId = report.chat.modelId,
+                        isFreeModel = report.chat.isFree,
+                        updatedAt = System.currentTimeMillis()
                     )
-                }
+                )
             }
-            speechController.setAudioApiReady(report.voice.verified)
-            if (report.voice.verified) {
-                speechController.clearVoiceFallbackBanner()
-            }
+            val boundVoiceModel = report.voice.modelId.ifBlank { settings.value.voiceLiveModelId }
+            speechController.updateActiveVoiceConfig(
+                provider = existing ?: updatedProviders.firstOrNull { it.isDefault } ?: updatedProviders.firstOrNull(),
+                apiKey = apiKey,
+                voiceModelId = boundVoiceModel,
+                verified = report.voice.verified
+            )
             _settingsToast.value = report.message
         } finally {
             _isVerifyingModels.value = false

@@ -217,4 +217,133 @@ class JarvisUpgradeRegressionTest {
             .toList()
         assertTrue("Found forbidden Android system TTS/STT references: $offenders", offenders.isEmpty())
     }
+
+    @Test
+    fun `classifyModels never assigns native-audio or media models to chat slot`() {
+        val client = AiProviderClient()
+        val raw = listOf(
+            "models/gemini-2.5-flash-native-audio-latest",
+            "models/gemini-2.5-flash-preview-tts",
+            "models/gemini-2.0-flash-live-001",
+            "models/gemini-embedding-001",
+            "models/aqa",
+            "models/imagen-3.0-generate-002",
+            "models/veo-2.0-generate-001",
+            "models/gemini-2.5-flash",
+            "models/gemini-2.0-flash",
+            "models/gemini-2.5-pro"
+        )
+        val classified = client.classifyModels(raw, protocol = "gemini")
+        assertEquals("gemini-2.5-flash", classified.chatCandidates.first())
+        assertTrue(
+            "native-audio/live/tts/image/video/embedding/aqa MUST NOT appear in chatCandidates: ${classified.chatCandidates}",
+            classified.chatCandidates.none {
+                it.contains("native-audio") || it.contains("tts") || it.contains("live") ||
+                    it.contains("embedding") || it.contains("aqa") || it.contains("imagen") || it.contains("veo")
+            }
+        )
+        assertEquals("gemini-2.5-flash-native-audio-latest", classified.voiceCandidates.first())
+    }
+
+    @Test
+    fun `speech controller resolves persisted verified voice config and clears banner`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        controller.latchFatalVoiceError("AI Voice API not configured for this provider.", showActionBanner = true)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(!controller.voiceFallbackBanner.value.isNullOrBlank())
+
+        val profile = com.example.data.db.ProviderProfileEntity(
+            id = "p1",
+            name = "Gemini Flash",
+            tabType = "DIRECT",
+            vendor = "Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            protocol = "gemini",
+            modelId = "gemini-2.5-flash",
+            isFreeModel = true,
+            isDefault = true,
+            keyAlias = "k1",
+            hasApiKey = true
+        )
+        controller.updateActiveVoiceConfig(
+            provider = profile,
+            apiKey = "test-api-key",
+            voiceModelId = "gemini-2.5-flash-native-audio-latest",
+            verified = true
+        )
+        assertEquals(null, controller.voiceFallbackBanner.value)
+        assertTrue(controller.audioApiReady.value)
+
+        val (resolvedProv, resolvedKey) = controller.resolveEffectiveVoiceTarget(null, null)
+        assertEquals("gemini-2.5-flash-native-audio-latest", resolvedProv?.modelId)
+        assertEquals("test-api-key", resolvedKey)
+
+        // Even if caller passes a chat-model profile, verified voice model takes precedence
+        val (overrideProv, _) = controller.resolveEffectiveVoiceTarget(profile, "override-key")
+        assertEquals("gemini-2.5-flash-native-audio-latest", overrideProv?.modelId)
+        controller.release()
+    }
+
+    @Test
+    fun `hinglish youtube profile navigation routes to AppAutomation not OpenApp search`() {
+        val hinglish = MultilingualNlu.parse("YouTube open karke uski profile per jao")
+        assertTrue("Expected AppAutomation for Hinglish profile navigation, got $hinglish", hinglish is NluIntent.AppAutomation)
+        val autoHi = hinglish as NluIntent.AppAutomation
+        assertEquals("youtube", autoHi.appQuery)
+        assertTrue("Expected goal to keep 'profile': ${autoHi.goal}", autoHi.goal.contains("profile", ignoreCase = true))
+
+        val englishTypo = MultilingualNlu.parse("torn on YouTube go to profile")
+        assertTrue("Expected AppAutomation for English typo profile navigation, got $englishTypo", englishTypo is NluIntent.AppAutomation)
+        val autoEn = englishTypo as NluIntent.AppAutomation
+        assertEquals("youtube", autoEn.appQuery)
+
+        // Explicit media playback should still take the fast OpenApp path
+        val song = MultilingualNlu.parse("YouTube par lo-fi song play karo")
+        assertTrue("Expected OpenApp for explicit YouTube song playback, got $song", song is NluIntent.OpenApp)
+        assertEquals("youtube", (song as NluIntent.OpenApp).appQuery)
+    }
+
+    @Test
+    fun `request builders omit artificial token caps when maxTokens is null`() {
+        val client = AiProviderClient()
+        val history = listOf(com.example.data.db.ChatMessageEntity("1", "t1", "user", "Explain relativity"))
+        val geminiReq = client.buildGeminiRequest(
+            base = "https://generativelanguage.googleapis.com/v1beta",
+            model = "gemini-2.5-flash",
+            apiKey = "k",
+            systemPrompt = "sys",
+            history = history,
+            temperature = 0.4,
+            maxTokens = null,
+            imageBase64 = null,
+            imageMimeType = "image/jpeg"
+        )
+        val geminiBuf = okio.Buffer()
+        geminiReq.body?.writeTo(geminiBuf)
+        val geminiJson = org.json.JSONObject(geminiBuf.readUtf8())
+        assertFalse("Gemini generationConfig should omit maxOutputTokens when uncapped", geminiJson.getJSONObject("generationConfig").has("maxOutputTokens"))
+
+        val openAiReq = client.buildOpenAiRequest(
+            base = "https://api.openai.com/v1",
+            model = "gpt-4o-mini",
+            apiKey = "k",
+            systemPrompt = "sys",
+            history = history,
+            temperature = 0.4,
+            maxTokens = null,
+            stream = false,
+            imageBase64 = null,
+            imageMimeType = "image/jpeg"
+        )
+        val openAiBuf = okio.Buffer()
+        openAiReq.body?.writeTo(openAiBuf)
+        val openAiJson = org.json.JSONObject(openAiBuf.readUtf8())
+        assertFalse("OpenAI request should omit max_tokens when uncapped", openAiJson.has("max_tokens"))
+    }
+
+    @Test
+    fun `automation orchestrator allows up to 50 steps by default`() {
+        assertEquals(50, AppAutomationOrchestrator.DEFAULT_MAX_STEPS)
+    }
 }

@@ -11,6 +11,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -86,6 +88,7 @@ fun ChatScreen(
     partialTranscript: String,
     speechError: String? = null,
     voiceFallbackBanner: String? = null,
+    voiceModelVerified: Boolean = false,
     streamingPreview: String,
     isGenerating: Boolean,
     isLocalOnly: Boolean,
@@ -362,8 +365,8 @@ fun ChatScreen(
             }
         }
 
-        // Voice API Fallback Banner (Tier B)
-        AnimatedVisibility(visible = !voiceFallbackBanner.isNullOrBlank()) {
+        // Voice API Fallback Banner (Tier B) — hides immediately once voice model is verified
+        AnimatedVisibility(visible = !voiceFallbackBanner.isNullOrBlank() && !voiceModelVerified) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -379,7 +382,11 @@ fun ChatScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textPrimary
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Button(
                         onClick = onAutoVerifyVoiceModel,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
@@ -762,7 +769,11 @@ private fun ChatBubble(
             }
             if (showLocalOnlyFix || showProvidersFix) {
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     if (showLocalOnlyFix) {
                         Button(
                             onClick = onDisableLocalOnly,

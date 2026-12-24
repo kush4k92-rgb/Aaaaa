@@ -143,6 +143,14 @@ class SpeechSessionController(private val context: Context) {
     private var playbackCancelled = false
     @Volatile
     private var lastTtsFinishedAtMs: Long = 0L
+    @Volatile
+    private var configuredVoiceProvider: ProviderProfileEntity? = null
+    @Volatile
+    private var configuredVoiceApiKey: String? = null
+    @Volatile
+    private var configuredVoiceModelId: String = ""
+    @Volatile
+    private var configuredVoiceVerified: Boolean = false
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -165,6 +173,55 @@ class SpeechSessionController(private val context: Context) {
 
     fun clearVoiceFallbackBanner() {
         _voiceFallbackBanner.value = null
+    }
+
+    /**
+     * Immediately binds the active verified voice model, provider profile, and API key so
+     * Voice-to-Voice and TTS never read stale/empty settings after Auto-Verify or app restart.
+     */
+    fun updateActiveVoiceConfig(
+        provider: ProviderProfileEntity?,
+        apiKey: String?,
+        voiceModelId: String,
+        verified: Boolean
+    ) {
+        val cleanModel = voiceModelId.trim()
+        configuredVoiceProvider = if (provider != null && cleanModel.isNotBlank()) {
+            provider.copy(modelId = cleanModel)
+        } else {
+            provider
+        }
+        configuredVoiceApiKey = apiKey?.trim()?.takeIf { it.isNotBlank() }
+        configuredVoiceModelId = cleanModel
+        configuredVoiceVerified = verified
+        _audioApiReady.value = verified || (provider != null && cleanModel.isNotBlank() && (!apiKey.isNullOrBlank() || isLoopback(provider.baseUrl)))
+        if (verified && cleanModel.isNotBlank()) {
+            _voiceFallbackBanner.value = null
+        }
+    }
+
+    internal fun resolveEffectiveVoiceTarget(
+        explicitProvider: ProviderProfileEntity?,
+        explicitApiKey: String?
+    ): Pair<ProviderProfileEntity?, String?> {
+        val savedProv = configuredVoiceProvider
+        val savedKey = configuredVoiceApiKey
+        val savedModel = configuredVoiceModelId
+
+        val baseProv = explicitProvider ?: savedProv ?: return null to null
+        val effectiveModel = when {
+            savedModel.isNotBlank() && (configuredVoiceVerified || explicitProvider == null || !isVoiceCapableModelId(baseProv.modelId)) -> savedModel
+            baseProv.modelId.isNotBlank() -> baseProv.modelId
+            else -> savedModel
+        }
+        val effectiveProv = if (effectiveModel.isNotBlank()) baseProv.copy(modelId = effectiveModel) else baseProv
+        val effectiveKey = explicitApiKey?.trim()?.takeIf { it.isNotBlank() } ?: savedKey
+        return effectiveProv to effectiveKey
+    }
+
+    private fun isVoiceCapableModelId(modelId: String): Boolean {
+        val l = modelId.lowercase(Locale.ROOT)
+        return l.contains("native-audio") || l.contains("live") || l.contains("realtime") || l.contains("tts") || l.contains("audio")
     }
 
     /**
@@ -238,18 +295,23 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun startLiveVoiceSession(
-        provider: ProviderProfileEntity,
-        apiKey: String,
+        provider: ProviderProfileEntity?,
+        apiKey: String?,
         voiceId: String,
-        systemInstruction: String = "You are JARVIS 2.0, a fast, natural multilingual voice assistant."
+        systemInstruction: String = "You are JARVIS 2.0, a calm, deeply experienced multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech."
     ): Boolean {
-        val modelLower = provider.modelId.lowercase(Locale.ROOT)
-        val isLive = (provider.protocol == "gemini" && (modelLower.contains("native-audio") || modelLower.contains("live"))) ||
-            (provider.protocol == "openai_compat" && modelLower.contains("realtime"))
-        if (!isLive || apiKey.isBlank()) return false
+        val (effectiveProv, effectiveKey) = resolveEffectiveVoiceTarget(provider, apiKey)
+        if (effectiveProv == null || effectiveKey.isNullOrBlank()) return false
+
+        val modelLower = effectiveProv.modelId.lowercase(Locale.ROOT)
+        val isLive = (effectiveProv.protocol == "gemini" && (modelLower.contains("native-audio") || modelLower.contains("live"))) ||
+            (effectiveProv.protocol == "openai_compat" && modelLower.contains("realtime"))
+        if (!isLive) return false
 
         stopPcmCaptureInternal()
         stopAudioPlayback()
+        _lastError.value = null
+        _voiceFallbackBanner.value = null
         requestAudioFocus()
         activeUseFgs = true
         JarvisSessionService.startVoiceSession(context, "Connecting Live Voice...")
@@ -265,7 +327,10 @@ class SpeechSessionController(private val context: Context) {
                     }
                     if (isError) {
                         _lastError.value = status
-                        _voiceFallbackBanner.value = "Live voice model error. Tap Auto-Verify & Select Voice Model to pick a working voice model."
+                        _voiceFallbackBanner.value = status
+                    } else {
+                        _lastError.value = null
+                        _voiceFallbackBanner.value = null
                     }
                     notifyStatusIfRunning(status)
                 }
@@ -276,12 +341,12 @@ class SpeechSessionController(private val context: Context) {
         ).also { liveVoiceClient = it }
 
         val cleanVoice = voiceId.removePrefix("api_").ifBlank {
-            if (provider.protocol == "gemini") "Kore" else "nova"
+            if (effectiveProv.protocol == "gemini") "Kore" else "nova"
         }
-        if (provider.protocol == "gemini") {
-            client.startGeminiLive(provider.modelId, apiKey, cleanVoice, systemInstruction)
+        if (effectiveProv.protocol == "gemini") {
+            client.startGeminiLive(effectiveProv.modelId, effectiveKey, cleanVoice, systemInstruction)
         } else {
-            client.startOpenAiRealtime(provider.modelId, apiKey, cleanVoice)
+            client.startOpenAiRealtime(effectiveProv.modelId, effectiveKey, cleanVoice)
         }
         return true
     }
@@ -794,18 +859,20 @@ class SpeechSessionController(private val context: Context) {
         playbackCancelled = false
         mainHandler.post { stopPcmCaptureInternal() }
 
-        if (activeProvider == null) {
+        val (resolvedProvider, resolvedKey) = resolveEffectiveVoiceTarget(activeProvider, apiKey)
+        if (resolvedProvider == null) {
             val msg = "No AI Voice provider configured. Tap Auto-Verify & Select Voice Model in AI Providers."
             mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
             return@withContext false to msg
         }
 
-        val cleanKey = apiKey.orEmpty().trim()
-        if (cleanKey.isEmpty() && !isLoopback(activeProvider.baseUrl)) {
-            val msg = "API key missing for ${activeProvider.name}. Add your key in Settings → AI Providers."
+        val cleanKey = resolvedKey.orEmpty().trim()
+        if (cleanKey.isEmpty() && !isLoopback(resolvedProvider.baseUrl)) {
+            val msg = "API key missing for ${resolvedProvider.name}. Add your key in Settings → AI Providers."
             mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
             return@withContext false to msg
         }
+        val effectiveProvider = resolvedProvider
 
         val chunks = splitIntoTtsChunks(clean, maxChunkChars = 380)
         var lastResult: Pair<Boolean, String> = true to "Done"
@@ -823,21 +890,21 @@ class SpeechSessionController(private val context: Context) {
                 _ttsProgress.value = null
                 notifyStatusIfRunning("Speaking...")
             }
-            lastResult = when (activeProvider.protocol) {
+            lastResult = when (effectiveProvider.protocol) {
                 "openai_compat" -> {
                     val apiVoice = voiceId.removePrefix("api_").takeIf {
                         it in setOf("alloy", "nova", "onyx", "echo", "shimmer", "fable")
                     } ?: "nova"
-                    playOpenAiCompatTts(activeProvider.baseUrl, activeProvider.modelId, cleanKey, apiVoice, chunk, rate)
+                    playOpenAiCompatTts(effectiveProvider.baseUrl, effectiveProvider.modelId, cleanKey, apiVoice, chunk, rate)
                 }
                 "gemini" -> {
                     val geminiVoice = voiceId.removePrefix("api_").takeIf {
                         it in setOf("Kore", "Charon", "Aoede", "Puck", "Fenrir")
                     } ?: "Kore"
-                    playGeminiNativeAudioTts(activeProvider.baseUrl, activeProvider.modelId, cleanKey, geminiVoice, chunk)
+                    playGeminiNativeAudioTts(effectiveProvider.baseUrl, effectiveProvider.modelId, cleanKey, geminiVoice, chunk)
                 }
                 else -> {
-                    val msg = "${activeProvider.vendor} does not support direct AI Voice output. Tap Auto-Verify & Select Voice Model to pick a supported provider."
+                    val msg = "${effectiveProvider.vendor} does not support direct AI Voice output. Tap Auto-Verify & Select Voice Model to pick a supported provider."
                     mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
                     false to msg
                 }
@@ -863,9 +930,10 @@ class SpeechSessionController(private val context: Context) {
 
         mainHandler.post { stopPcmCaptureInternal() }
 
-        val shouldUseProvider = activeProvider != null &&
-            (activeProvider.protocol == "openai_compat" || activeProvider.protocol == "gemini") &&
-            (!apiKey.isNullOrBlank() || isLoopback(activeProvider.baseUrl))
+        val (resolvedProvider, resolvedKey) = resolveEffectiveVoiceTarget(activeProvider, apiKey)
+        val shouldUseProvider = resolvedProvider != null &&
+            (resolvedProvider.protocol == "openai_compat" || resolvedProvider.protocol == "gemini") &&
+            (!resolvedKey.isNullOrBlank() || isLoopback(resolvedProvider.baseUrl))
 
         if (!shouldUseProvider) {
             val msg = "AI Voice API not configured for this provider. Tap Auto-Verify & Select Voice Model."
@@ -878,8 +946,8 @@ class SpeechSessionController(private val context: Context) {
                 text = clean,
                 voiceId = voiceId,
                 rate = rate,
-                activeProvider = activeProvider,
-                apiKey = apiKey
+                activeProvider = resolvedProvider,
+                apiKey = resolvedKey
             )
             if (!ok) _lastError.value = msg
         }

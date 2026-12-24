@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -23,6 +24,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Real bidirectional Native Live Audio WebSocket client for Gemini Live (BidiGenerateContent)
@@ -45,7 +47,12 @@ class GeminiLiveVoiceClient(
     private var echoCanceler: AcousticEchoCanceler? = null
     private var audioTrack: AudioTrack? = null
     private var captureJob: Job? = null
+    private var reconnectJob: Job? = null
     private val running = AtomicBoolean(false)
+    private val userStopped = AtomicBoolean(false)
+    private val retryCount = AtomicInteger(0)
+
+    private var lastConnectAction: (() -> Unit)? = null
 
     val isActive: Boolean get() = running.get()
 
@@ -53,18 +60,31 @@ class GeminiLiveVoiceClient(
         modelId: String,
         apiKey: String,
         voiceName: String = "Kore",
-        systemInstruction: String = "You are JARVIS 2.0, a fast, natural multilingual voice assistant."
+        systemInstruction: String = "You are JARVIS 2.0, a calm, deeply experienced multilingual human-like voice assistant."
     ) {
         stop()
+        userStopped.set(false)
+        retryCount.set(0)
+        lastConnectAction = { connectGeminiLive(modelId, apiKey, voiceName, systemInstruction) }
+        connectGeminiLive(modelId, apiKey, voiceName, systemInstruction)
+    }
+
+    private fun connectGeminiLive(
+        modelId: String,
+        apiKey: String,
+        voiceName: String,
+        systemInstruction: String
+    ) {
         val cleanModel = AiProviderClient.normalizeModelIdStatic(modelId, "gemini")
         val fullModel = if (cleanModel.startsWith("models/")) cleanModel else "models/$cleanModel"
         val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
         val req = Request.Builder().url(url).build()
         running.set(true)
-        onStateChanged("Connecting Live Audio...", false, false)
+        onStateChanged(if (retryCount.get() > 0) "Reconnecting Live Audio..." else "Connecting Live Audio...", false, false)
 
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                retryCount.set(0)
                 val setup = JSONObject().put(
                     "setup",
                     JSONObject()
@@ -136,17 +156,28 @@ class GeminiLiveVoiceClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (running.get()) {
-                    running.set(false)
-                    releaseAudio()
-                    onStateChanged("Live Audio error: ${t.localizedMessage ?: "connection failed"}", false, true)
+                val code = response?.code
+                if (running.get() && !userStopped.get()) {
+                    if (isFatalHttpCode(code)) {
+                        running.set(false)
+                        releaseAudio()
+                        onStateChanged("Live Audio HTTP $code — check API key or verified voice model.", false, true)
+                    } else if (!scheduleTransientReconnect("Live Audio")) {
+                        running.set(false)
+                        releaseAudio()
+                        onStateChanged("Live Audio error: ${t.localizedMessage ?: "connection failed"}", false, true)
+                    }
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val abnormal = code != 1000 && code != 1001
+                if (abnormal && !userStopped.get() && running.get() && scheduleTransientReconnect("Live Audio")) {
+                    return
+                }
                 running.set(false)
                 releaseAudio()
-                onStateChanged("Live Audio ended", false, false)
+                onStateChanged(if (abnormal && !userStopped.get()) "Live Audio closed ($code): $reason" else "Live Audio ended", false, abnormal && !userStopped.get())
             }
         })
     }
@@ -157,6 +188,17 @@ class GeminiLiveVoiceClient(
         voiceName: String = "nova"
     ) {
         stop()
+        userStopped.set(false)
+        retryCount.set(0)
+        lastConnectAction = { connectOpenAiRealtime(modelId, apiKey, voiceName) }
+        connectOpenAiRealtime(modelId, apiKey, voiceName)
+    }
+
+    private fun connectOpenAiRealtime(
+        modelId: String,
+        apiKey: String,
+        voiceName: String
+    ) {
         val url = "wss://api.openai.com/v1/realtime?model=${modelId.ifBlank { "gpt-4o-realtime-preview" }}"
         val req = Request.Builder()
             .url(url)
@@ -164,10 +206,11 @@ class GeminiLiveVoiceClient(
             .addHeader("OpenAI-Beta", "realtime=v1")
             .build()
         running.set(true)
-        onStateChanged("Connecting Realtime...", false, false)
+        onStateChanged(if (retryCount.get() > 0) "Reconnecting Realtime..." else "Connecting Realtime...", false, false)
 
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                retryCount.set(0)
                 val cfg = JSONObject()
                     .put("type", "session.update")
                     .put(
@@ -216,19 +259,49 @@ class GeminiLiveVoiceClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (running.get()) {
-                    running.set(false)
-                    releaseAudio()
-                    onStateChanged("Realtime error: ${t.localizedMessage ?: "connection failed"}", false, true)
+                val code = response?.code
+                if (running.get() && !userStopped.get()) {
+                    if (isFatalHttpCode(code)) {
+                        running.set(false)
+                        releaseAudio()
+                        onStateChanged("Realtime HTTP $code — check API key or verified voice model.", false, true)
+                    } else if (!scheduleTransientReconnect("Realtime")) {
+                        running.set(false)
+                        releaseAudio()
+                        onStateChanged("Realtime error: ${t.localizedMessage ?: "connection failed"}", false, true)
+                    }
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val abnormal = code != 1000 && code != 1001
+                if (abnormal && !userStopped.get() && running.get() && scheduleTransientReconnect("Realtime")) {
+                    return
+                }
                 running.set(false)
                 releaseAudio()
-                onStateChanged("Realtime ended", false, false)
+                onStateChanged(if (abnormal && !userStopped.get()) "Realtime closed ($code): $reason" else "Realtime ended", false, abnormal && !userStopped.get())
             }
         })
+    }
+
+    private fun isFatalHttpCode(code: Int?): Boolean = code == 400 || code == 401 || code == 403 || code == 404
+
+    private fun scheduleTransientReconnect(label: String): Boolean {
+        val action = lastConnectAction ?: return false
+        val attempt = retryCount.incrementAndGet()
+        if (attempt > MAX_RETRIES) return false
+        releaseAudio()
+        val backoffMs = if (attempt == 1) 1200L else 2500L
+        onStateChanged("Reconnecting $label ($attempt/$MAX_RETRIES)...", false, false)
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(backoffMs)
+            if (!userStopped.get() && running.get()) {
+                action()
+            }
+        }
+        return true
     }
 
     fun bargeInInterrupt() {
@@ -346,9 +419,17 @@ class GeminiLiveVoiceClient(
     }
 
     fun stop() {
+        userStopped.set(true)
         running.set(false)
+        reconnectJob?.cancel()
+        reconnectJob = null
+        lastConnectAction = null
         runCatching { webSocket?.close(1000, "User stopped") }
         webSocket = null
         releaseAudio()
+    }
+
+    companion object {
+        private const val MAX_RETRIES = 2
     }
 }

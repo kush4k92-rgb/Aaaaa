@@ -11,6 +11,7 @@ import com.example.core.ToolRegistry
 import com.example.data.db.JarvisDatabase
 import com.example.data.prefs.SettingsDataStore
 import com.example.data.security.KeystoreVault
+import kotlinx.coroutines.launch
 
 class JarvisApp : Application() {
     val database by lazy { JarvisDatabase.getInstance(this) }
@@ -34,6 +35,28 @@ class JarvisApp : Application() {
                 automationOrchestrator.cancelActiveFlow()
             }
         )
+    }
+
+    private val appScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
+    )
+
+    override fun onCreate() {
+        super.onCreate()
+        appScope.launch {
+            kotlinx.coroutines.flow.combine(settingsStore.settingsFlow, dao.observeProviders()) { s, list ->
+                s to list
+            }.collect { (s, list) ->
+                val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+                val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+                speechController.updateActiveVoiceConfig(
+                    provider = active,
+                    apiKey = key,
+                    voiceModelId = s.voiceLiveModelId,
+                    verified = s.voiceModelVerified
+                )
+            }
+        }
     }
 
     override fun onTerminate() {
