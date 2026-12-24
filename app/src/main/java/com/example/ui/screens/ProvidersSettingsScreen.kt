@@ -1,11 +1,16 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -27,9 +33,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -41,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -56,11 +63,13 @@ import com.example.ui.components.JarvisCard
 import com.example.ui.theme.JarvisTheme
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProvidersSettingsScreen(
     settings: JarvisSettings,
     providers: List<ProviderProfileEntity>,
     onUpdateSettings: ((JarvisSettings) -> JarvisSettings) -> Unit,
+    onDisableLocalOnly: () -> Unit,
     onSaveProvider: (
         existingId: String?, name: String, tabType: String, vendor: String,
         baseUrl: String, protocol: String, modelId: String, isFree: Boolean,
@@ -86,6 +95,7 @@ fun ProvidersSettingsScreen(
     var isFreeModel by remember { mutableStateOf(true) }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var statusText by remember { mutableStateOf("") }
+    var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
 
     val defaultProvider = providers.firstOrNull { it.isDefault } ?: providers.firstOrNull()
@@ -93,6 +103,48 @@ fun ProvidersSettingsScreen(
     Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
         SubScreenHeader("AI Providers", "Encrypted via Android Keystore", onBack)
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            AnimatedVisibility(visible = settings.localOnly) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.raised)
+                        .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Local Only Mode Active",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.warning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "External Test Connection & Refresh Models calls are blocked until turned off.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onDisableLocalOnly,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            "Turn Off Local Only",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text("Default Provider", style = MaterialTheme.typography.labelMedium, color = colors.accent)
@@ -121,7 +173,14 @@ fun ProvidersSettingsScreen(
                                     border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
                                 ) {
                                     Column(modifier = Modifier.padding(10.dp)) {
-                                        Text(mode.label, style = MaterialTheme.typography.labelLarge, color = if (sel) colors.accent else colors.textPrimary)
+                                        Text(
+                                            mode.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (sel) colors.accent else colors.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                         Text(mode.subtitle, style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
                                     }
                                 }
@@ -146,7 +205,9 @@ fun ProvidersSettingsScreen(
                                 Text(
                                     "${p.name}${if (p.isDefault) " • DEFAULT" else ""}",
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = if (p.isDefault) colors.accent else colors.textPrimary
+                                    color = if (p.isDefault) colors.accent else colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text("${p.vendor} • ${p.modelId}${if (p.isFreeModel) " • Free" else ""}", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -161,62 +222,88 @@ fun ProvidersSettingsScreen(
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Add / Configure Provider", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                    TabRow(selectedTabIndex = formTab, containerColor = colors.surface, contentColor = colors.accent) {
-                        Tab(selected = formTab == 0, onClick = {
-                            onCancelDiscovery()
-                            formTab = 0
-                            val preset = ProviderPresets.byVendor(selectedVendor)
-                            baseUrl = preset.baseUrl
-                            protocol = preset.protocol
-                            modelId = preset.defaultModel
-                        }, text = { Text("Direct API") })
-                        Tab(selected = formTab == 1, onClick = {
-                            onCancelDiscovery()
-                            formTab = 1
-                            protocol = "openai_compat"
-                        }, text = { Text("Custom API") })
+                    SecondaryTabRow(selectedTabIndex = formTab, containerColor = colors.surface, contentColor = colors.accent) {
+                        Tab(
+                            selected = formTab == 0,
+                            onClick = {
+                                onCancelDiscovery()
+                                formTab = 0
+                                val preset = ProviderPresets.byVendor(selectedVendor)
+                                baseUrl = preset.baseUrl
+                                protocol = preset.protocol
+                                modelId = preset.defaultModel
+                            },
+                            text = { Text("Direct API", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                        )
+                        Tab(
+                            selected = formTab == 1,
+                            onClick = {
+                                onCancelDiscovery()
+                                formTab = 1
+                                protocol = "openai_compat"
+                            },
+                            text = { Text("Custom API", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                        )
                     }
 
                     if (formTab == 0) {
-                        ProviderPresets.directVendors.chunked(3).forEach { row ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                row.forEach { preset ->
-                                    val sel = selectedVendor == preset.vendor
-                                    Surface(
-                                        onClick = {
-                                            onCancelDiscovery()
-                                            selectedVendor = preset.vendor
-                                            name = preset.vendor
-                                            baseUrl = preset.baseUrl
-                                            protocol = preset.protocol
-                                            modelId = preset.defaultModel
-                                            isFreeModel = preset.defaultModel.contains(":free")
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (sel) colors.accent.copy(alpha = 0.16f) else colors.raised,
-                                        border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
-                                    ) {
-                                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                            Text(preset.vendor, style = MaterialTheme.typography.labelSmall, color = if (sel) colors.accent else colors.textPrimary)
-                                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            ProviderPresets.directVendors.forEach { preset ->
+                                val sel = selectedVendor == preset.vendor
+                                Surface(
+                                    onClick = {
+                                        onCancelDiscovery()
+                                        selectedVendor = preset.vendor
+                                        name = preset.vendor
+                                        baseUrl = preset.baseUrl
+                                        protocol = preset.protocol
+                                        modelId = preset.defaultModel
+                                        isFreeModel = preset.defaultModel.contains(":free")
+                                    },
+                                    modifier = Modifier.wrapContentWidth(),
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (sel) colors.accent.copy(alpha = 0.16f) else colors.raised,
+                                    border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
+                                ) {
+                                    Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            preset.vendor,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (sel) colors.accent else colors.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
                                 }
                             }
                         }
                     } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            listOf("openai_compat" to "OpenAI Compat", "gemini" to "Gemini", "anthropic" to "Claude").forEach { (proto, label) ->
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf("openai_compat" to "OpenAI Compatible", "gemini" to "Gemini", "anthropic" to "Anthropic").forEach { (proto, label) ->
                                 val sel = protocol == proto
                                 Surface(
                                     onClick = { onCancelDiscovery(); protocol = proto },
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.wrapContentWidth(),
                                     shape = RoundedCornerShape(8.dp),
                                     color = if (sel) colors.accent.copy(alpha = 0.16f) else colors.raised,
                                     border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
                                 ) {
-                                    Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                        Text(label, style = MaterialTheme.typography.labelSmall, color = if (sel) colors.accent else colors.textPrimary)
+                                    Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (sel) colors.accent else colors.textPrimary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
                                 }
                             }
@@ -244,6 +331,7 @@ fun ProvidersSettingsScreen(
                                     if (!r.cancelledAsStale) {
                                         discoveredModels = r.models
                                         statusText = r.message
+                                        statusIsError = r.models.isEmpty() && r.message.contains("blocked", ignoreCase = true)
                                         if (r.models.isNotEmpty() && modelId.isBlank()) modelId = r.models.first()
                                     }
                                     busy = false
@@ -274,7 +362,11 @@ fun ProvidersSettingsScreen(
                     SettingSwitchRow("Mark as Free Model", isFreeModel) { isFreeModel = it }
 
                     if (statusText.isNotBlank()) {
-                        Text(statusText, style = MaterialTheme.typography.bodySmall, color = colors.accent)
+                        Text(
+                            statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (statusIsError) colors.error else colors.accent
+                        )
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -283,38 +375,82 @@ fun ProvidersSettingsScreen(
                                 if (!busy) {
                                     busy = true
                                     scope.launch {
-                                        val (_, msg) = onTestConnection(baseUrl, protocol, modelId, apiKey.ifBlank { null })
+                                        val (ok, msg) = onTestConnection(baseUrl, protocol, modelId, apiKey.ifBlank { null })
                                         statusText = msg
+                                        statusIsError = !ok
                                         busy = false
                                     }
                                 }
                             },
-                            modifier = Modifier.weight(1f)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).testTag("provider_test_btn")
                         ) {
-                            if (busy) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            else Text("Test Connection")
-                        }
-                        Button(
-                            onClick = {
-                                onSaveProvider(
-                                    null,
-                                    name.ifBlank { if (formTab == 0) selectedVendor else "Custom API" },
-                                    if (formTab == 0) "DIRECT" else "CUSTOM",
-                                    if (formTab == 0) selectedVendor else "Custom",
-                                    baseUrl,
-                                    protocol,
-                                    modelId,
-                                    isFreeModel,
-                                    apiKey,
-                                    true
+                            if (busy) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text(
+                                    "Test Connection",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                apiKey = ""
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                            modifier = Modifier.weight(1f).testTag("provider_save_btn")
-                        ) {
-                            Text("Save", fontWeight = FontWeight.Bold)
+                            }
                         }
+                        OutlinedButton(
+                            onClick = {
+                                if (!busy) {
+                                    busy = true
+                                    scope.launch {
+                                        val r = onDiscoverModels(baseUrl, protocol, apiKey.ifBlank { null })
+                                        if (!r.cancelledAsStale) {
+                                            discoveredModels = r.models
+                                            statusText = r.message
+                                            statusIsError = r.models.isEmpty()
+                                            if (r.models.isNotEmpty() && modelId.isBlank()) modelId = r.models.first()
+                                        }
+                                        busy = false
+                                    }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).testTag("provider_refresh_models_btn")
+                        ) {
+                            Text(
+                                "Refresh Models",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            onSaveProvider(
+                                null,
+                                name.ifBlank { if (formTab == 0) selectedVendor else "Custom API" },
+                                if (formTab == 0) "DIRECT" else "CUSTOM",
+                                if (formTab == 0) selectedVendor else "Custom",
+                                baseUrl,
+                                protocol,
+                                modelId,
+                                isFreeModel,
+                                apiKey,
+                                true
+                            )
+                            apiKey = ""
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("provider_save_btn")
+                    ) {
+                        Text(
+                            "Save Provider",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -16,8 +17,18 @@ interface JarvisDao {
     @Query("SELECT * FROM chat_threads ORDER BY updatedAt DESC")
     suspend fun getAllThreadsOnce(): List<ChatThreadEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertThread(thread: ChatThreadEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertThreadIfAbsent(thread: ChatThreadEntity): Long
+
+    @Update
+    suspend fun updateThread(thread: ChatThreadEntity)
+
+    @Transaction
+    suspend fun upsertThread(thread: ChatThreadEntity) {
+        if (insertThreadIfAbsent(thread) == -1L) {
+            updateThread(thread)
+        }
+    }
 
     @Query("DELETE FROM chat_threads WHERE id = :id")
     suspend fun deleteThread(id: String)

@@ -31,12 +31,12 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -95,10 +95,27 @@ fun ToolsControlScreen(
             }
         }
 
-        TabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Apps (${installedApps.size})") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Phone Controls") })
-            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Skills") })
+        SecondaryScrollableTabRow(
+            selectedTabIndex = tab,
+            containerColor = colors.surface,
+            contentColor = colors.accent,
+            edgePadding = 12.dp
+        ) {
+            Tab(
+                selected = tab == 0,
+                onClick = { tab = 0 },
+                text = { Text("Apps (${installedApps.size})", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            )
+            Tab(
+                selected = tab == 1,
+                onClick = { tab = 1 },
+                text = { Text("Phone Controls", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            )
+            Tab(
+                selected = tab == 2,
+                onClick = { tab = 2 },
+                text = { Text("Skills", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+            )
         }
 
         when (tab) {

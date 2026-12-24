@@ -161,14 +161,31 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun disableLocalOnly() {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(localOnly = false) }
+            _settingsToast.value = "Local Only disabled — external AI requests allowed."
+        }
+    }
+
     fun cancelModelDiscovery() = aiClient.cancelStaleDiscovery()
 
+    private fun resolveEffectiveApiKey(baseUrl: String, typedKey: String?): String? {
+        if (!typedKey.isNullOrBlank()) return typedKey.trim()
+        val clean = baseUrl.trim().trimEnd('/')
+        val match = providers.value.firstOrNull { it.baseUrl.trim().trimEnd('/') == clean && it.keyAlias.isNotBlank() }
+            ?: providers.value.firstOrNull { it.isDefault && it.keyAlias.isNotBlank() }
+        return match?.let { vault.readSecret(it.keyAlias) }
+    }
+
     suspend fun discoverModels(baseUrl: String, protocol: String, apiKey: String?): ModelDiscoveryResult {
-        return aiClient.discoverModels(baseUrl, protocol, apiKey, localOnly = settings.value.localOnly)
+        val effectiveKey = resolveEffectiveApiKey(baseUrl, apiKey)
+        return aiClient.discoverModels(baseUrl, protocol, effectiveKey, localOnly = settings.value.localOnly)
     }
 
     suspend fun testProviderConnection(baseUrl: String, protocol: String, modelId: String, apiKey: String?): Pair<Boolean, String> {
-        val r = aiClient.testConnection(baseUrl, protocol, modelId, apiKey)
+        val effectiveKey = resolveEffectiveApiKey(baseUrl, apiKey)
+        val r = aiClient.testConnection(baseUrl, protocol, modelId, effectiveKey, localOnly = settings.value.localOnly)
         return if (r.ok) true to "Connected: \"${r.text.take(40)}\"" else false to r.error
     }
 

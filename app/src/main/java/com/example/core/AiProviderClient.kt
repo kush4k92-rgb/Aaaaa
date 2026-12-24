@@ -131,7 +131,7 @@ class AiProviderClient(
         activeDiscoveryJob = currentCoroutineContext()[Job]
 
         runCatching {
-            val cleanBase = baseUrl.trimEnd('/')
+            val cleanBase = normalizeBaseUrl(baseUrl)
             val collected = linkedSetOf<String>()
             var pageToken: String? = null
             var pages = 0
@@ -226,17 +226,36 @@ class AiProviderClient(
         }
     }
 
+    internal fun normalizeBaseUrl(raw: String): String {
+        return raw.trim()
+            .trimEnd('/')
+            .removeSuffix("/chat/completions")
+            .removeSuffix("/messages")
+            .removeSuffix("/models")
+            .trimEnd('/')
+    }
+
     suspend fun testConnection(
         baseUrl: String,
         protocol: String,
         modelId: String,
-        apiKey: String?
+        apiKey: String?,
+        localOnly: Boolean = false
     ): ApiCallResult {
+        val cleanBase = normalizeBaseUrl(baseUrl)
+        if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
+            return ApiCallResult(
+                ok = false,
+                text = "",
+                modelUsed = modelId,
+                error = "Blocked by Local Only mode: external endpoint \"$cleanBase\" is disallowed."
+            )
+        }
         val dummyMsg = listOf(
             ChatMessageEntity(id = "ping", threadId = "ping", role = "user", content = "Reply with OK only.")
         )
         return generateReply(
-            baseUrl = baseUrl,
+            baseUrl = cleanBase,
             protocol = protocol,
             modelId = modelId,
             apiKey = apiKey,
@@ -296,7 +315,7 @@ class AiProviderClient(
         val toolNames = linkedMapOf<String, String>()
 
         runCatching {
-            val cleanBase = baseUrl.trimEnd('/')
+            val cleanBase = normalizeBaseUrl(baseUrl)
             val temperature = when (routerMode) {
                 RouterMode.FAST -> 0.4
                 RouterMode.DEEP_THINKING -> 0.2
@@ -339,7 +358,7 @@ class AiProviderClient(
                             val contentDelta = delta?.optString("content").orEmpty()
                             if (contentDelta.isNotEmpty()) {
                                 accumulated.append(contentDelta)
-                                onPartialChunk?.invoke(accumulated.toString())
+                                onPartialChunk.invoke(accumulated.toString())
                             }
                             val tcArr = delta?.optJSONArray("tool_calls")
                             if (tcArr != null) {

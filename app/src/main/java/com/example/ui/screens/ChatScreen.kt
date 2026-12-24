@@ -44,8 +44,10 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -80,6 +82,8 @@ fun ChatScreen(
     sessionState: SessionVisualState,
     partialTranscript: String,
     streamingPreview: String,
+    isGenerating: Boolean,
+    isLocalOnly: Boolean,
     isMuted: Boolean,
     isSpeakerOn: Boolean,
     pendingLaunch: PendingLaunchAction?,
@@ -92,6 +96,8 @@ fun ChatScreen(
     onEndSession: () -> Unit,
     onContinuePendingLaunch: () -> Unit,
     onDismissPendingLaunch: () -> Unit,
+    onDisableLocalOnly: () -> Unit,
+    onOpenProviders: () -> Unit,
     onNewChat: () -> Unit,
     onOpenHistory: () -> Unit,
     onAttachPicked: (PendingAttachment?) -> Unit,
@@ -110,9 +116,10 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, streamingPreview) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, isGenerating, streamingPreview.length) {
+        val totalItems = messages.size + if (streamingPreview.isNotBlank() || isGenerating) 1 else 0
+        if (totalItems > 0) {
+            listState.animateScrollToItem(totalItems - 1)
         }
     }
 
@@ -264,17 +271,62 @@ fun ChatScreen(
                     ) {
                         Icon(Icons.Rounded.OpenInNew, null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Open", fontWeight = FontWeight.Bold)
+                        Text("Open", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
                     TextButton(onClick = onDismissPendingLaunch) {
-                        Text("Dismiss", color = colors.textSecondary)
+                        Text("Dismiss", color = colors.textSecondary, maxLines = 1, softWrap = false)
                     }
                 }
             }
         }
 
+        // Local Only warning banner
+        AnimatedVisibility(visible = isLocalOnly) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.raised)
+                    .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Local Only Mode Active",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.warning,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "External AI endpoints are blocked until turned off.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = onDisableLocalOnly,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("chat_turn_off_local_only_btn")
+                ) {
+                    Text(
+                        "Turn Off Local Only",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
         // Messages list
-        if (messages.isEmpty() && streamingPreview.isBlank()) {
+        if (messages.isEmpty() && !isGenerating && streamingPreview.isBlank()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -304,20 +356,55 @@ fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(messages, key = { it.id }) { msg ->
-                    ChatBubble(msg)
+                    ChatBubble(
+                        message = msg,
+                        onDisableLocalOnly = onDisableLocalOnly,
+                        onOpenProviders = onOpenProviders
+                    )
                 }
                 if (streamingPreview.isNotBlank()) {
                     item(key = "streaming_preview") {
                         ChatBubble(
-                            ChatMessageEntity(
+                            message = ChatMessageEntity(
                                 id = "streaming",
                                 threadId = "streaming",
                                 role = "assistant",
                                 content = streamingPreview,
                                 toolName = "Streaming",
                                 executionStatus = "Thinking"
-                            )
+                            ),
+                            onDisableLocalOnly = onDisableLocalOnly,
+                            onOpenProviders = onOpenProviders
                         )
+                    }
+                } else if (isGenerating) {
+                    item(key = "thinking_indicator") {
+                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = 260.dp)
+                                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 16.dp))
+                                    .background(colors.surface)
+                                    .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 16.dp))
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = colors.accent,
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Thinking...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.accent,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -428,12 +515,26 @@ fun ChatScreen(
 }
 
 @Composable
-private fun ChatBubble(message: ChatMessageEntity) {
+private fun ChatBubble(
+    message: ChatMessageEntity,
+    onDisableLocalOnly: () -> Unit,
+    onOpenProviders: () -> Unit
+) {
     val colors = JarvisTheme.colors
     val isUser = message.role == "user"
     val alignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
     val bubbleBg = if (isUser) colors.accent.copy(alpha = 0.16f) else colors.surface
     val borderColor = if (isUser) colors.accent.copy(alpha = 0.5f) else colors.border
+    val showLocalOnlyFix = !isUser &&
+        (message.executionStatus == "Blocked" || message.executionStatus == "Error") &&
+        (message.content.contains("Local Only", ignoreCase = true) || message.toolName == "Local Policy")
+    val showProvidersFix = !isUser &&
+        (message.executionStatus == "Error" || message.executionStatus == "Blocked") &&
+        (message.content.contains("AI Providers", ignoreCase = true) ||
+            message.content.contains("No AI provider", ignoreCase = true) ||
+            message.content.contains("API key", ignoreCase = true) ||
+            message.content.contains("401") ||
+            message.content.contains("403"))
 
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = alignment) {
         Column(
@@ -489,7 +590,14 @@ private fun ChatBubble(message: ChatMessageEntity) {
                                 .background(stColor.copy(alpha = 0.16f))
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
-                            Text(st, style = MaterialTheme.typography.labelSmall, color = stColor, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = st,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = stColor,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
@@ -499,6 +607,42 @@ private fun ChatBubble(message: ChatMessageEntity) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textPrimary
             )
+            if (showLocalOnlyFix || showProvidersFix) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (showLocalOnlyFix) {
+                        Button(
+                            onClick = onDisableLocalOnly,
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "Turn Off Local Only",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (showProvidersFix) {
+                        OutlinedButton(
+                            onClick = onOpenProviders,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "Open AI Providers",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accent,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
             if (message.attachmentLabel != null || message.sourceMode != "TEXT" || message.citation != null) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

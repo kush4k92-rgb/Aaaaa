@@ -82,7 +82,9 @@ data class JarvisSettings(
     // Profile
     val userDisplayName: String = "Operator",
     val activeThreadId: String = "default_thread"
-)
+) {
+    val localOnlyMode: Boolean get() = localOnly
+}
 
 class SettingsDataStore(private val context: Context) {
     private object Keys {
@@ -249,6 +251,14 @@ class SettingsDataStore(private val context: Context) {
             selectedVoiceId = "",
             speechRate = 1.0f,
             speechPitch = 1.0f
+        )
+    }
+
+    suspend fun resetRouting() = update {
+        it.copy(
+            routerMode = "AUTO",
+            freeModelsOnly = false,
+            localOnly = false
         )
     }
 }

@@ -11,7 +11,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
-import com.example.data.prefs.SpeechLanguage
 import com.example.ui.screens.AppearanceSettingsScreen
 import com.example.ui.screens.BackupSettingsScreen
 import com.example.ui.screens.ChatScreen
@@ -54,6 +53,7 @@ fun JarvisNavGraph(
     val audioLevel by chatVm.audioLevel.collectAsStateWithLifecycle()
     val partialTranscript by chatVm.partialTranscript.collectAsStateWithLifecycle()
     val streamingPreview by chatVm.streamingPreview.collectAsStateWithLifecycle()
+    val isGenerating by chatVm.isGenerating.collectAsStateWithLifecycle()
     val isMuted by chatVm.isMuted.collectAsStateWithLifecycle()
     val isSpeakerOn by chatVm.isSpeakerOn.collectAsStateWithLifecycle()
     val pendingLaunch by chatVm.pendingLaunch.collectAsStateWithLifecycle()
@@ -65,6 +65,8 @@ fun JarvisNavGraph(
     val installedApps by workspaceVm.installedApps.collectAsStateWithLifecycle()
     val torchEnabled by workspaceVm.torchEnabled.collectAsStateWithLifecycle()
     val mediaVolume by workspaceVm.mediaVolume.collectAsStateWithLifecycle()
+    val studioSpeechState by workspaceVm.speechState.collectAsStateWithLifecycle()
+    val studioSpeechTranscript by workspaceVm.speechTranscript.collectAsStateWithLifecycle()
 
     val providers by settingsVm.providers.collectAsStateWithLifecycle()
     val memories by settingsVm.memories.collectAsStateWithLifecycle()
@@ -115,6 +117,8 @@ fun JarvisNavGraph(
                 sessionState = sessionState,
                 partialTranscript = partialTranscript,
                 streamingPreview = streamingPreview,
+                isGenerating = isGenerating,
+                isLocalOnly = settings.localOnly,
                 isMuted = isMuted,
                 isSpeakerOn = isSpeakerOn,
                 pendingLaunch = pendingLaunch,
@@ -130,6 +134,8 @@ fun JarvisNavGraph(
                 },
                 onContinuePendingLaunch = { chatVm.continuePendingLaunch() },
                 onDismissPendingLaunch = { chatVm.dismissPendingLaunch() },
+                onDisableLocalOnly = { chatVm.disableLocalOnly() },
+                onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onNewChat = { chatVm.startNewChat() },
                 onOpenHistory = { navigateSingleTop(JarvisRoutes.RECENT_CHATS) },
                 onAttachPicked = { chatVm.setPendingAttachment(it) },
@@ -151,19 +157,17 @@ fun JarvisNavGraph(
 
         composable(JarvisRoutes.STUDIOS) {
             StudiosScreen(
+                settings = settings,
                 artifacts = artifacts,
+                speechState = studioSpeechState,
+                speechTranscript = studioSpeechTranscript,
+                onDisableLocalOnly = { workspaceVm.disableLocalOnly() },
+                onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onGenerateWithProvider = { p, sys -> workspaceVm.generateWithActiveProvider(p, sys) },
-                onSpeakText = { txt ->
-                    val activeProv = providers.firstOrNull { it.isDefault } ?: providers.firstOrNull()
-                    chatVm.speechController.speak(
-                        text = txt,
-                        voiceId = settings.selectedVoiceId,
-                        rate = settings.speechRate,
-                        pitch = settings.speechPitch,
-                        languageTag = SpeechLanguage.fromName(settings.speechLanguage).localeTag,
-                        activeProvider = activeProv
-                    )
-                },
+                onGenerateAppWeb = { isWeb, prompt -> workspaceVm.generateAppWebBlueprint(isWeb, prompt) },
+                onSpeakStudio = { txt, useLocal -> workspaceVm.speakStudioText(txt, useLocal) },
+                onStartStudioVoice = { cb -> workspaceVm.startStudioVoiceCapture(cb) },
+                onStopStudioAudio = { workspaceVm.stopStudioAudio() },
                 onSaveProject = { title, type, desc, ui, full ->
                     workspaceVm.saveProject(title, type, desc, ui, full)
                 },
@@ -294,6 +298,7 @@ fun JarvisNavGraph(
                 settings = settings,
                 providers = providers,
                 onUpdateSettings = { settingsVm.updateSettings(it) },
+                onDisableLocalOnly = { settingsVm.disableLocalOnly() },
                 onSaveProvider = { id, name, tab, vendor, url, proto, model, free, key, makeDef ->
                     settingsVm.saveProviderProfile(id, name, tab, vendor, url, proto, model, free, key, makeDef)
                 },

@@ -30,13 +30,13 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.VoiceOption
 import com.example.data.prefs.JarvisSettings
@@ -154,7 +155,7 @@ fun AppearanceSettingsScreen(
                                 border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
                             ) {
                                 Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-                                    Text(mode.label, style = MaterialTheme.typography.labelLarge, color = if (sel) colors.accent else colors.textPrimary)
+                                    Text(mode.label, style = MaterialTheme.typography.labelLarge, color = if (sel) colors.accent else colors.textPrimary, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -297,9 +298,9 @@ fun VoiceSettingsScreen(
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("AI Voice Selector (tap voice to preview)", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                    TabRow(selectedTabIndex = genderTab, containerColor = colors.surface, contentColor = colors.accent) {
-                        Tab(selected = genderTab == 0, onClick = { genderTab = 0; onUpdate { it.copy(voiceGender = "MALE") } }, text = { Text("Male") })
-                        Tab(selected = genderTab == 1, onClick = { genderTab = 1; onUpdate { it.copy(voiceGender = "FEMALE") } }, text = { Text("Female") })
+                    SecondaryTabRow(selectedTabIndex = genderTab, containerColor = colors.surface, contentColor = colors.accent) {
+                        Tab(selected = genderTab == 0, onClick = { genderTab = 0; onUpdate { it.copy(voiceGender = "MALE") } }, text = { Text("Male", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
+                        Tab(selected = genderTab == 1, onClick = { genderTab = 1; onUpdate { it.copy(voiceGender = "FEMALE") } }, text = { Text("Female", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
                     }
                     val targetGender = if (genderTab == 0) "MALE" else "FEMALE"
                     val filteredVoices = availableVoices.filter { it.gender == targetGender }

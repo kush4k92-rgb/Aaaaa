@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
-import android.content.Intent
-import android.net.Uri
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,9 +28,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.Save
-import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,11 +39,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryScrollableTabRow
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -54,13 +60,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.core.tools.ToolResult
 import com.example.data.db.StudioArtifactEntity
+import com.example.data.prefs.JarvisSettings
 import com.example.ui.components.JarvisCard
+import com.example.ui.components.SessionVisualState
+import com.example.ui.components.StatusPill
 import com.example.ui.theme.JarvisTheme
+import com.example.ui.vm.AppWebGenerationResult
 import kotlinx.coroutines.launch
 
 /**
@@ -68,14 +79,21 @@ import kotlinx.coroutines.launch
  * 1. Image Studio (Generate / Edit)
  * 2. Video Studio (Generate / Edit with trim/caption timeline)
  * 3. Audio Studio (Text-to-Speech / Transcribe / Edit Audio)
- * 4. App & Web Studio (App/Web tabs, Design Chat, Preview, Code viewer with EXACTLY two outputs:
- *    UI Design Code & Complete Source Code + Export)
+ * 4. App & Web Studio (App/Web tabs, Design Chat, WebView Preview, Code viewer)
  */
 @Composable
 fun StudiosScreen(
+    settings: JarvisSettings,
     artifacts: List<StudioArtifactEntity>,
+    speechState: SessionVisualState,
+    speechTranscript: String,
+    onDisableLocalOnly: () -> Unit,
+    onOpenProviders: () -> Unit,
     onGenerateWithProvider: suspend (prompt: String, systemHint: String) -> Pair<Boolean, String>,
-    onSpeakText: (String) -> Unit,
+    onGenerateAppWeb: suspend (isWebBuilder: Boolean, prompt: String) -> AppWebGenerationResult,
+    onSpeakStudio: suspend (text: String, useLocalAndroidFallback: Boolean) -> Pair<Boolean, String>,
+    onStartStudioVoice: ((String) -> Unit) -> Unit,
+    onStopStudioAudio: () -> Unit,
     onSaveProject: (title: String, studioType: String, desc: String, uiCode: String, fullCode: String) -> Unit,
     onSaveArtifact: (studioType: String, mode: String, title: String, prompt: String, outputText: String) -> Unit,
     onExportZip: suspend (title: String, uiCode: String, fullCode: String) -> ToolResult,
@@ -96,15 +114,51 @@ fun StudiosScreen(
             Text("4 focused creative workspaces • User API powered", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
         }
 
+        AnimatedVisibility(visible = settings.localOnly) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.raised)
+                    .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Local Only Mode Active",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.warning,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "External generation and provider audio calls are blocked.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = onDisableLocalOnly,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text("Turn Off Local Only", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+
         // 2x2 Selector grid for the 4 canonical studios
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             StudioSelectorTile("Image Studio", Icons.Rounded.Image, selectedStudio == 0, { selectedStudio = 0 }, Modifier.weight(1f).testTag("studio_tab_image"))
             StudioSelectorTile("Video Studio", Icons.Rounded.Movie, selectedStudio == 1, { selectedStudio = 1 }, Modifier.weight(1f).testTag("studio_tab_video"))
         }
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -118,8 +172,26 @@ fun StudiosScreen(
         when (selectedStudio) {
             0 -> ImageStudioPanel(onGenerateWithProvider, onSaveProject, onSaveArtifact)
             1 -> VideoStudioPanel(onGenerateWithProvider, onSaveProject, onSaveArtifact)
-            2 -> AudioStudioPanel(onGenerateWithProvider, onSpeakText, onSaveArtifact)
-            3 -> AppWebStudioPanel(onGenerateWithProvider, onSaveProject, onExportZip)
+            2 -> AudioStudioPanel(
+                settings = settings,
+                speechState = speechState,
+                speechTranscript = speechTranscript,
+                onDisableLocalOnly = onDisableLocalOnly,
+                onOpenProviders = onOpenProviders,
+                onGenerate = onGenerateWithProvider,
+                onSpeakStudio = onSpeakStudio,
+                onStartStudioVoice = onStartStudioVoice,
+                onStopStudioAudio = onStopStudioAudio,
+                onSaveArtifact = onSaveArtifact
+            )
+            3 -> AppWebStudioPanel(
+                settings = settings,
+                onDisableLocalOnly = onDisableLocalOnly,
+                onOpenProviders = onOpenProviders,
+                onGenerateAppWeb = onGenerateAppWeb,
+                onSaveProject = onSaveProject,
+                onExportZip = onExportZip
+            )
         }
 
         if (artifacts.isNotEmpty()) {
@@ -136,7 +208,7 @@ fun StudiosScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
-                        Text("${art.studioType} • ${art.mode} — ${art.title}", style = MaterialTheme.typography.labelLarge, color = colors.accent)
+                        Text("${art.studioType} • ${art.mode} — ${art.title}", style = MaterialTheme.typography.labelLarge, color = colors.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(art.outputText.take(220), style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                     }
@@ -168,7 +240,15 @@ private fun StudioSelectorTile(
         ) {
             Icon(icon, title, tint = if (selected) colors.accent else colors.textSecondary, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(title, style = MaterialTheme.typography.titleSmall, color = if (selected) colors.accent else colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (selected) colors.accent else colors.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -189,9 +269,9 @@ private fun ImageStudioPanel(
 
     JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Column(modifier = Modifier.padding(14.dp)) {
-            TabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Generate") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Edit") })
+            SecondaryTabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Generate", maxLines = 1, softWrap = false) })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Edit", maxLines = 1, softWrap = false) })
             }
             Spacer(modifier = Modifier.height(12.dp))
             OutlinedTextField(
@@ -213,7 +293,7 @@ private fun ImageStudioPanel(
                             .clickable { aspect = ratio }
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Text(ratio, style = MaterialTheme.typography.labelSmall, color = if (sel) colors.accent else colors.textSecondary)
+                        Text(ratio, style = MaterialTheme.typography.labelSmall, color = if (sel) colors.accent else colors.textSecondary, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -238,10 +318,11 @@ private fun ImageStudioPanel(
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = colors.background, strokeWidth = 2.dp)
-                else Text(if (tab == 0) "Generate with Provider" else "Run Edit Plan", fontWeight = FontWeight.Bold)
+                else Text(if (tab == 0) "Generate with Provider" else "Run Edit Plan", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
             if (output.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -269,9 +350,9 @@ private fun VideoStudioPanel(
 
     JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Column(modifier = Modifier.padding(14.dp)) {
-            TabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Generate") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Edit") })
+            SecondaryTabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Generate", maxLines = 1, softWrap = false) })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Edit", maxLines = 1, softWrap = false) })
             }
             Spacer(modifier = Modifier.height(12.dp))
             OutlinedTextField(
@@ -325,10 +406,11 @@ private fun VideoStudioPanel(
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = colors.background, strokeWidth = 2.dp)
-                else Text(if (tab == 0) "Generate Shot Plan" else "Apply Edit Script", fontWeight = FontWeight.Bold)
+                else Text(if (tab == 0) "Generate Shot Plan" else "Apply Edit Script", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
             if (output.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -340,25 +422,67 @@ private fun VideoStudioPanel(
 
 @Composable
 private fun AudioStudioPanel(
+    settings: JarvisSettings,
+    speechState: SessionVisualState,
+    speechTranscript: String,
+    onDisableLocalOnly: () -> Unit,
+    onOpenProviders: () -> Unit,
     onGenerate: suspend (String, String) -> Pair<Boolean, String>,
-    onSpeakText: (String) -> Unit,
+    onSpeakStudio: suspend (String, Boolean) -> Pair<Boolean, String>,
+    onStartStudioVoice: ((String) -> Unit) -> Unit,
+    onStopStudioAudio: () -> Unit,
     onSaveArtifact: (String, String, String, String, String) -> Unit
 ) {
     val colors = JarvisTheme.colors
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
     var tab by remember { mutableIntStateOf(0) } // 0=TTS, 1=Transcribe, 2=Edit Audio
     var textInput by remember { mutableStateOf("") }
+    var useLocalTts by remember { mutableStateOf(false) }
     var output by remember { mutableStateOf("") }
+    var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            onStartStudioVoice { captured ->
+                textInput = if (textInput.isBlank()) captured else "$textInput\n$captured"
+            }
+        } else {
+            output = "Microphone permission is required to record live speech."
+            statusIsError = true
+        }
+    }
 
     JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Column(modifier = Modifier.padding(14.dp)) {
-            TabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Text-to-Speech") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Transcribe") })
-                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Edit Audio") })
+            SecondaryScrollableTabRow(
+                selectedTabIndex = tab,
+                containerColor = colors.surface,
+                contentColor = colors.accent,
+                edgePadding = 8.dp
+            ) {
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Text-to-Speech", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Transcribe", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
+                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Edit Audio", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
             }
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusPill(
+                    label = speechState.statusPill,
+                    dotColor = when (speechState) {
+                        SessionVisualState.ERROR -> colors.error
+                        SessionVisualState.SPEAKING -> colors.success
+                        SessionVisualState.LISTENING, SessionVisualState.TRANSCRIBING -> colors.accent
+                        else -> colors.textSecondary
+                    }
+                )
+                if (speechTranscript.isNotBlank() && tab == 1) {
+                    Text(speechTranscript, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             OutlinedTextField(
                 value = textInput,
                 onValueChange = { textInput = it },
@@ -366,7 +490,7 @@ private fun AudioStudioPanel(
                     Text(
                         when (tab) {
                             0 -> "Enter script to speak aloud"
-                            1 -> "Notes / transcript context"
+                            1 -> "Record speech or paste transcript notes"
                             else -> "Audio edit / cleanup instructions"
                         }
                     )
@@ -374,224 +498,146 @@ private fun AudioStudioPanel(
                 minLines = 3,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            if (tab == 0) {
+                Spacer(modifier = Modifier.height(8.dp))
+                SettingSwitchRow("Use Local Android TTS (offline fallback)", useLocalTts) { useLocalTts = it }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             when (tab) {
-                0 -> Button(
-                    onClick = {
-                        if (textInput.isNotBlank()) {
-                            onSpeakText(textInput)
-                            onSaveArtifact("AUDIO", "TTS", textInput.take(28), textInput, "Spoken via device TTS voice engine.")
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Speak via Voice Engine", fontWeight = FontWeight.Bold)
+                0 -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            if (textInput.isNotBlank() && !busy) {
+                                busy = true
+                                scope.launch {
+                                    val (ok, msg) = onSpeakStudio(textInput, useLocalTts)
+                                    output = msg
+                                    statusIsError = !ok
+                                    busy = false
+                                    if (ok) {
+                                        onSaveArtifact("AUDIO", if (useLocalTts) "Local TTS" else "Provider TTS", textInput.take(28), textInput, msg)
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        modifier = Modifier.weight(1f).testTag("audio_tts_play_btn")
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, "Speak", modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Speak Audio", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onStopStudioAudio,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        modifier = Modifier.testTag("audio_tts_stop_btn")
+                    ) {
+                        Icon(Icons.Rounded.Stop, "Stop", tint = colors.error, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Stop", maxLines = 1, softWrap = false)
+                    }
                 }
+
+                1 -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                if (speechState == SessionVisualState.LISTENING) {
+                                    onStopStudioAudio()
+                                } else {
+                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        onStartStudioVoice { captured ->
+                                            textInput = if (textInput.isBlank()) captured else "$textInput\n$captured"
+                                        }
+                                    } else {
+                                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).testTag("audio_mic_capture_btn")
+                        ) {
+                            Icon(if (speechState == SessionVisualState.LISTENING) Icons.Rounded.Stop else Icons.Rounded.Mic, "Mic", modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                if (speechState == SessionVisualState.LISTENING) "Stop Mic" else "Capture Speech",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                if (textInput.isNotBlank() && !busy) {
+                                    busy = true
+                                    scope.launch {
+                                        val (ok, res) = onGenerate(textInput, "You are Audio Studio engineer. Produce a cleanly punctuated, structured transcript with timestamps or speaker labels.")
+                                        output = res
+                                        statusIsError = !ok
+                                        busy = false
+                                        if (ok) onSaveArtifact("AUDIO", "Transcribe", textInput.take(28), textInput, res)
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (busy) CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.background, strokeWidth = 2.dp)
+                            else Text("Process Transcript", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+
                 else -> Button(
                     onClick = {
                         if (textInput.isNotBlank() && !busy) {
                             busy = true
                             scope.launch {
-                                val mode = if (tab == 1) "Transcribe" else "Edit Audio"
-                                val (ok, res) = onGenerate(textInput, "You are Audio Studio engineer. Format clean transcript or audio post-production chain.")
+                                val (ok, res) = onGenerate(textInput, "You are Audio Studio post-production engineer. Output EQ, compression, noise-gate, and mastering chain settings.")
                                 output = res
+                                statusIsError = !ok
                                 busy = false
-                                if (ok) onSaveArtifact("AUDIO", mode, textInput.take(28), textInput, res)
+                                if (ok) onSaveArtifact("AUDIO", "Edit Audio", textInput.take(28), textInput, res)
                             }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = colors.background, strokeWidth = 2.dp)
-                    else Text(if (tab == 1) "Process Transcript" else "Generate Edit Chain", fontWeight = FontWeight.Bold)
+                    else Text("Generate Edit Chain", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (output.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
-                Text(output, style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppWebStudioPanel(
-    onGenerate: suspend (String, String) -> Pair<Boolean, String>,
-    onSaveProject: (String, String, String, String, String) -> Unit,
-    onExportZip: suspend (String, String, String) -> ToolResult
-) {
-    val colors = JarvisTheme.colors
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var platformTab by remember { mutableIntStateOf(0) } // 0=App, 1=Web
-    var viewTab by remember { mutableIntStateOf(0) } // 0=Design Chat, 1=Preview, 2=Code
-    var codeOutputTab by remember { mutableIntStateOf(0) } // EXACTLY 2: 0=UI Design Code, 1=Complete Source Code
-    var projectTitle by remember { mutableStateOf("") }
-    var prompt by remember { mutableStateOf("") }
-    var uiDesignCode by remember { mutableStateOf("") }
-    var completeSourceCode by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-
-    JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            TabRow(selectedTabIndex = platformTab, containerColor = colors.surface, contentColor = colors.accent) {
-                Tab(selected = platformTab == 0, onClick = { platformTab = 0 }, text = { Text("App Builder") })
-                Tab(selected = platformTab == 1, onClick = { platformTab = 1 }, text = { Text("Web Builder") })
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            TabRow(selectedTabIndex = viewTab, containerColor = colors.raised, contentColor = colors.accent) {
-                Tab(selected = viewTab == 0, onClick = { viewTab = 0 }, text = { Text("Design Chat") })
-                Tab(selected = viewTab == 1, onClick = { viewTab = 1 }, text = { Text("Preview") })
-                Tab(selected = viewTab == 2, onClick = { viewTab = 2 }, text = { Text("Code") })
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-
-            when (viewTab) {
-                0 -> {
-                    OutlinedTextField(
-                        value = projectTitle,
-                        onValueChange = { projectTitle = it },
-                        label = { Text("Project name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                Text(output, style = MaterialTheme.typography.bodySmall, color = if (statusIsError) colors.error else colors.textPrimary)
+                if (statusIsError) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = prompt,
-                        onValueChange = { prompt = it },
-                        label = { Text(if (platformTab == 0) "Describe your Compose Android app UI & logic" else "Describe your responsive web app") },
-                        minLines = 3,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = {
-                            if (prompt.isNotBlank() && !busy) {
-                                busy = true
-                                scope.launch {
-                                    val stack = if (platformTab == 0) "Kotlin Jetpack Compose Material 3" else "HTML + Tailwind CSS + JS"
-                                    val (_, uiRes) = onGenerate(
-                                        "Generate ONLY the UI Design Code ($stack) for: $prompt",
-                                        "Return clean, ready-to-paste UI layout code only."
-                                    )
-                                    val (_, fullRes) = onGenerate(
-                                        "Generate Complete Source Code ($stack) including state management and components for: $prompt",
-                                        "Return complete, modular, buildable source code."
-                                    )
-                                    uiDesignCode = uiRes
-                                    completeSourceCode = fullRes
-                                    busy = false
-                                    viewTab = 2
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = colors.background, strokeWidth = 2.dp)
-                        else Text("Generate App/Web Code", fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                1 -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(180.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.background)
-                            .border(1.dp, colors.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                            .padding(14.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = projectTitle.ifBlank { if (platformTab == 0) "Compose Preview" else "Web Preview" },
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.accent
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = if (uiDesignCode.isBlank()) "Run Design Chat first to populate the live blueprint preview." else "Blueprint generated (${uiDesignCode.length} chars UI • ${completeSourceCode.length} chars full source).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-                }
-
-                2 -> {
-                    // EXACTLY TWO code outputs as required
-                    TabRow(selectedTabIndex = codeOutputTab, containerColor = colors.surface, contentColor = colors.accent) {
-                        Tab(selected = codeOutputTab == 0, onClick = { codeOutputTab = 0 }, text = { Text("UI Design Code") })
-                        Tab(selected = codeOutputTab == 1, onClick = { codeOutputTab = 1 }, text = { Text("Complete Source Code") })
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val codeText = if (codeOutputTab == 0) uiDesignCode else completeSourceCode
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.background)
-                            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = codeText.ifBlank { "// No code generated yet. Use Design Chat to generate." },
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = colors.textPrimary
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                val title = projectTitle.ifBlank { if (platformTab == 0) "App Blueprint" else "Web Blueprint" }
-                                onSaveProject(title, "APP_WEB", prompt.take(80), uiDesignCode, completeSourceCode)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.Save, null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Save Project")
+                        if (settings.localOnly || output.contains("Local Only", ignoreCase = true)) {
+                            Button(
+                                onClick = {
+                                    onDisableLocalOnly()
+                                    output = ""
+                                    statusIsError = false
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("Turn Off Local Only", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val title = projectTitle.ifBlank { if (platformTab == 0) "JarvisApp" else "JarvisWeb" }
-                                    val res = onExportZip(
-                                        title,
-                                        uiDesignCode.ifBlank { "// No UI Design Code generated yet." },
-                                        completeSourceCode.ifBlank { "// No Complete Source Code generated yet." }
-                                    )
-                                    val contentUriStr = res.contentUri
-                                    if (res.ok && !contentUriStr.isNullOrBlank()) {
-                                        val share = Intent(Intent.ACTION_SEND).apply {
-                                            type = "application/zip"
-                                            putExtra(Intent.EXTRA_SUBJECT, "$title Project Archive (.zip)")
-                                            putExtra(Intent.EXTRA_STREAM, Uri.parse(contentUriStr))
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(share, "Export Project ZIP"))
-                                    } else {
-                                        val share = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_SUBJECT, "$title Source")
-                                            putExtra(Intent.EXTRA_TEXT, codeText.ifBlank { res.summary })
-                                        }
-                                        context.startActivity(Intent.createChooser(share, "Export Source Code"))
-                                    }
-                                }
-                            },
-                            modifier = Modifier.weight(1f).testTag("studio_export_zip_btn")
-                        ) {
-                            Icon(Icons.Rounded.Share, null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Export")
+                        if (output.contains("AI Providers", ignoreCase = true) || output.contains("No AI provider", ignoreCase = true) || output.contains("API key", ignoreCase = true)) {
+                            OutlinedButton(
+                                onClick = onOpenProviders,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("Open AI Providers", style = MaterialTheme.typography.labelSmall, color = colors.accent, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }

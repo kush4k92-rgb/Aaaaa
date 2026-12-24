@@ -75,6 +75,7 @@ fun JarvisAppTheme(
     themeMode: ThemeMode = ThemeMode.DARK,
     accentPreset: AccentPreset = AccentPreset.CYAN,
     textScale: Float = 1f,
+    @Suppress("UNUSED_PARAMETER") dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val isDark = when (themeMode) {
@@ -121,11 +122,11 @@ fun JarvisAppTheme(
     val colorScheme = if (isDark) {
         darkColorScheme(
             primary = accent,
-            onPrimary = JarvisBgDark,
+            onPrimary = Color(0xFF06131F),
             primaryContainer = JarvisRaisedDark,
             onPrimaryContainer = accent,
             secondary = JarvisSuccess,
-            onSecondary = JarvisBgDark,
+            onSecondary = Color(0xFF06131F),
             background = JarvisBgDark,
             onBackground = JarvisTextPrimaryDark,
             surface = JarvisSurfaceDark,
@@ -135,7 +136,7 @@ fun JarvisAppTheme(
             outline = JarvisBorderDark,
             outlineVariant = JarvisBorderDark.copy(alpha = 0.6f),
             error = JarvisError,
-            onError = JarvisBgDark
+            onError = Color(0xFF06131F)
         )
     } else {
         lightColorScheme(

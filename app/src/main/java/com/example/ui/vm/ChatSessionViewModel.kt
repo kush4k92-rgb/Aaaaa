@@ -14,6 +14,7 @@ import com.example.core.VolumeDirection
 import com.example.core.tools.PlanStep
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatThreadEntity
+import com.example.data.db.ProviderProfileEntity
 import com.example.data.db.TaskEntity
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.RouterMode
@@ -21,11 +22,13 @@ import com.example.data.prefs.SpeechLanguage
 import com.example.service.BackupWorker
 import com.example.ui.PendingAttachment
 import com.example.ui.components.SessionVisualState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -52,11 +55,23 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     val threads: StateFlow<List<ChatThreadEntity>> = dao.observeThreads()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val _optimisticMessages = MutableStateFlow<List<ChatMessageEntity>>(emptyList())
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val activeMessages: StateFlow<List<ChatMessageEntity>> = settings
-        .map { it.activeThreadId }
+    private val roomMessages = settings
+        .map { it.activeThreadId.ifBlank { "default_thread" } }
         .flatMapLatest { tid -> dao.observeMessages(tid) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeMessages: StateFlow<List<ChatMessageEntity>> = combine(
+        roomMessages,
+        _optimisticMessages,
+        settings
+    ) { dbMsgs, optMsgs, s ->
+        val tid = s.activeThreadId.ifBlank { "default_thread" }
+        val dbIds = dbMsgs.map { it.id }.toSet()
+        val pendingForThread = optMsgs.filter { it.threadId == tid && it.id !in dbIds }
+        (dbMsgs + pendingForThread).sortedBy { it.timestamp }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val sessionState: StateFlow<SessionVisualState> = speechController.state
     val audioLevel: StateFlow<Float> = speechController.audioLevel
@@ -71,6 +86,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     private val _streamingPreview = MutableStateFlow("")
     val streamingPreview: StateFlow<String> = _streamingPreview.asStateFlow()
 
+    private val _isGenerating = MutableStateFlow(false)
+    val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
+
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
 
@@ -83,17 +101,25 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    private suspend fun ensureActiveThread() {
+    private suspend fun ensureActiveThread(): String {
         val currentId = settings.value.activeThreadId.ifBlank { "default_thread" }
         val existing = dao.getAllThreadsOnce()
         if (existing.none { it.id == currentId }) {
             dao.upsertThread(ChatThreadEntity(id = currentId, title = "New Conversation"))
         }
+        return currentId
     }
 
     fun showBanner(msg: String) { _bannerMessage.value = msg }
     fun clearBanner() { _bannerMessage.value = null }
     fun setPendingAttachment(att: PendingAttachment?) { _pendingAttachment.value = att }
+
+    fun disableLocalOnly() {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(localOnly = false) }
+            _bannerMessage.value = "Local Only disabled — external AI providers are now active."
+        }
+    }
 
     fun resolveDisplayName(context: Context, uri: Uri): String = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -146,6 +172,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     fun interruptAll() {
         activeGenerationJob?.cancel()
         activeGenerationJob = null
+        _isGenerating.value = false
         _streamingPreview.value = ""
         speechController.interrupt()
     }
@@ -160,109 +187,137 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
 
     fun submitUserInput(rawText: String, sourceMode: String = "TEXT", visionContext: String? = null) {
         val text = rawText.trim()
-        if (text.isEmpty() && _pendingAttachment.value == null) return
-
         val attachment = _pendingAttachment.value
+        if (text.isEmpty() && attachment == null) return
         _pendingAttachment.value = null
+
+        val threadId = settings.value.activeThreadId.ifBlank { "default_thread" }
+        val userContent = buildString {
+            if (!visionContext.isNullOrBlank()) append("[Vision Frame Context: ").append(visionContext).append("]\n")
+            append(text.ifEmpty { "Attached: ${attachment?.label}" })
+        }
+
+        val now = System.currentTimeMillis()
+        val userMessage = ChatMessageEntity(
+            id = UUID.randomUUID().toString(),
+            threadId = threadId,
+            role = "user",
+            content = userContent,
+            sourceMode = sourceMode,
+            attachmentLabel = attachment?.label,
+            attachmentUri = attachment?.uri,
+            timestamp = now
+        )
+
+        // Immediately emit optimistic user message to UI StateFlow BEFORE NLU/Tool/AI pipeline
+        _optimisticMessages.value = _optimisticMessages.value + userMessage
 
         activeGenerationJob?.cancel()
         activeGenerationJob = viewModelScope.launch {
-            ensureActiveThread()
-            val threadId = settings.value.activeThreadId
-            val userContent = buildString {
-                if (!visionContext.isNullOrBlank()) append("[Vision Frame Context: ").append(visionContext).append("]\n")
-                append(text.ifEmpty { "Attached: ${attachment?.label}" })
-            }
+            try {
+                val activeId = ensureActiveThread()
+                val persistedMsg = if (activeId == threadId) userMessage else userMessage.copy(threadId = activeId)
+                val existingThread = dao.getAllThreadsOnce().firstOrNull { it.id == activeId }
+                val threadTitle = existingThread?.title?.takeIf { it.isNotBlank() && it != "New Conversation" }
+                    ?: text.take(36).ifBlank { attachment?.label ?: "Conversation" }
 
-            dao.insertMessage(
-                ChatMessageEntity(
-                    id = UUID.randomUUID().toString(),
-                    threadId = threadId,
-                    role = "user",
-                    content = userContent,
-                    sourceMode = sourceMode,
-                    attachmentLabel = attachment?.label,
-                    attachmentUri = attachment?.uri
+                dao.upsertThread(
+                    ChatThreadEntity(
+                        id = activeId,
+                        title = threadTitle,
+                        lastMessagePreview = userContent.take(72),
+                        createdAt = existingThread?.createdAt ?: now,
+                        updatedAt = now
+                    )
                 )
-            )
-            dao.upsertThread(
-                ChatThreadEntity(
-                    id = threadId,
-                    title = text.take(36).ifBlank { attachment?.label ?: "New Conversation" },
-                    lastMessagePreview = text.take(64),
-                    updatedAt = System.currentTimeMillis()
+                dao.insertMessage(persistedMsg)
+
+                speechController.setState(SessionVisualState.UNDERSTANDING)
+                val intent = MultilingualNlu.parse(text)
+                val activeSkillIds = dao.getAllSkillsOnce().filter { it.isEnabled }.map { it.id }.toSet()
+
+                when (intent) {
+                    is NluIntent.Interrupt -> {
+                        interruptAll()
+                        emitAssistantMessage(activeId, "Paused and interrupted. Ready when you are.", sourceMode, "task.cancel", "Completed", speakReply = false)
+                    }
+                    is NluIntent.NegatedAction -> {
+                        emitAssistantMessage(activeId, "Understood — no action taken. ${intent.reason}", sourceMode, "Multilingual NLU", "Blocked")
+                    }
+                    is NluIntent.SelectReferent -> {
+                        if ("app_launcher" in activeSkillIds) {
+                            speechController.setState(SessionVisualState.EXECUTING)
+                            val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to intent.resolvedItem)))
+                            emitAssistantMessage(activeId, res.summary, sourceMode, "app.launch", res.status.label)
+                        }
+                    }
+                    is NluIntent.OpenApp -> {
+                        if ("app_launcher" !in activeSkillIds) {
+                            emitAssistantMessage(activeId, "App Launcher skill is disabled in Settings > Intelligence & Mind.", sourceMode, "app.launch", "Blocked")
+                        } else {
+                            speechController.setState(SessionVisualState.EXECUTING)
+                            val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to intent.appQuery)))
+                            emitAssistantMessage(activeId, res.summary, sourceMode, "app.launch", res.status.label)
+                        }
+                    }
+                    is NluIntent.ToggleTorch -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val res = toolRegistry.execute(PlanStep("s1", "device.torch", mapOf("enabled" to intent.enable.toString())))
+                        emitAssistantMessage(activeId, res.summary, sourceMode, "device.torch", res.status.label)
+                    }
+                    is NluIntent.AdjustVolume -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val action = when (intent.direction) {
+                            VolumeDirection.UP -> "up"
+                            VolumeDirection.DOWN -> "down"
+                            VolumeDirection.MUTE -> "mute"
+                        }
+                        val res = toolRegistry.execute(PlanStep("s1", "device.volume", mapOf("action" to action)))
+                        emitAssistantMessage(activeId, res.summary, sourceMode, "device.volume", res.status.label)
+                    }
+                    is NluIntent.OpenSystemSetting -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val res = toolRegistry.execute(PlanStep("s1", "device.settings_panel", mapOf("target" to intent.target)))
+                        emitAssistantMessage(activeId, res.summary, sourceMode, "device.settings_panel", res.status.label)
+                    }
+                    is NluIntent.CreateTask -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        dao.upsertTask(TaskEntity(id = UUID.randomUUID().toString(), title = intent.title))
+                        emitAssistantMessage(activeId, "Task added: \"${intent.title}\". Your Active Tasks progress ring is updated.", sourceMode, "Task Manager", "Completed")
+                    }
+                    is NluIntent.MathQuery -> {
+                        val res = toolRegistry.execute(PlanStep("s1", "math.evaluate", mapOf("expression" to intent.expression)))
+                        if (res.ok) emitAssistantMessage(activeId, res.summary, sourceMode, "math.evaluate", res.status.label)
+                        else routeToAiProvider(activeId, userContent, sourceMode)
+                    }
+                    is NluIntent.WebSearch -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val outcome = deviceController.openWebSearch(intent.query)
+                        emitAssistantMessage(activeId, outcome.message, sourceMode, "Web Search", outcome.status)
+                    }
+                    is NluIntent.QuotedOrTranslation,
+                    is NluIntent.QuestionOnly,
+                    is NluIntent.Conversation -> routeToAiProvider(activeId, userContent, sourceMode)
+                }
+                if (settings.value.autoBackupEnabled) {
+                    BackupWorker.enqueueCoalescedBackup(app)
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                _isGenerating.value = false
+                _streamingPreview.value = ""
+                speechController.setState(SessionVisualState.ERROR, e.localizedMessage)
+                emitAssistantMessage(
+                    threadId,
+                    "Execution error: ${e.localizedMessage ?: "Unexpected error processing request."}",
+                    sourceMode,
+                    "JARVIS Pipeline",
+                    "Error",
+                    speakReply = false
                 )
-            )
-
-            speechController.setState(SessionVisualState.UNDERSTANDING)
-            val intent = MultilingualNlu.parse(text)
-            val activeSkillIds = dao.getAllSkillsOnce().filter { it.isEnabled }.map { it.id }.toSet()
-
-            when (intent) {
-                is NluIntent.Interrupt -> {
-                    interruptAll()
-                    emitAssistantMessage(threadId, "Paused and interrupted. Ready when you are.", sourceMode, "task.cancel", "Completed", speakReply = false)
-                }
-                is NluIntent.NegatedAction -> {
-                    emitAssistantMessage(threadId, "Understood — no action taken. ${intent.reason}", sourceMode, "Multilingual NLU", "Blocked")
-                }
-                is NluIntent.SelectReferent -> {
-                    if ("app_launcher" in activeSkillIds) {
-                        speechController.setState(SessionVisualState.EXECUTING)
-                        val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to intent.resolvedItem)))
-                        emitAssistantMessage(threadId, res.summary, sourceMode, "app.launch", res.status.label)
-                    }
-                }
-                is NluIntent.OpenApp -> {
-                    if ("app_launcher" !in activeSkillIds) {
-                        emitAssistantMessage(threadId, "App Launcher skill is disabled in Settings > Intelligence & Mind.", sourceMode, "app.launch", "Blocked")
-                    } else {
-                        speechController.setState(SessionVisualState.EXECUTING)
-                        val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to intent.appQuery)))
-                        emitAssistantMessage(threadId, res.summary, sourceMode, "app.launch", res.status.label)
-                    }
-                }
-                is NluIntent.ToggleTorch -> {
-                    speechController.setState(SessionVisualState.EXECUTING)
-                    val res = toolRegistry.execute(PlanStep("s1", "device.torch", mapOf("enabled" to intent.enable.toString())))
-                    emitAssistantMessage(threadId, res.summary, sourceMode, "device.torch", res.status.label)
-                }
-                is NluIntent.AdjustVolume -> {
-                    speechController.setState(SessionVisualState.EXECUTING)
-                    val action = when (intent.direction) {
-                        VolumeDirection.UP -> "up"
-                        VolumeDirection.DOWN -> "down"
-                        VolumeDirection.MUTE -> "mute"
-                    }
-                    val res = toolRegistry.execute(PlanStep("s1", "device.volume", mapOf("action" to action)))
-                    emitAssistantMessage(threadId, res.summary, sourceMode, "device.volume", res.status.label)
-                }
-                is NluIntent.OpenSystemSetting -> {
-                    speechController.setState(SessionVisualState.EXECUTING)
-                    val res = toolRegistry.execute(PlanStep("s1", "device.settings_panel", mapOf("target" to intent.target)))
-                    emitAssistantMessage(threadId, res.summary, sourceMode, "device.settings_panel", res.status.label)
-                }
-                is NluIntent.CreateTask -> {
-                    speechController.setState(SessionVisualState.EXECUTING)
-                    dao.upsertTask(TaskEntity(id = UUID.randomUUID().toString(), title = intent.title))
-                    emitAssistantMessage(threadId, "Task added: \"${intent.title}\". Your Active Tasks progress ring is updated.", sourceMode, "Task Manager", "Completed")
-                }
-                is NluIntent.MathQuery -> {
-                    val res = toolRegistry.execute(PlanStep("s1", "math.evaluate", mapOf("expression" to intent.expression)))
-                    if (res.ok) emitAssistantMessage(threadId, res.summary, sourceMode, "math.evaluate", res.status.label)
-                    else routeToAiProvider(threadId, userContent, sourceMode)
-                }
-                is NluIntent.WebSearch -> {
-                    speechController.setState(SessionVisualState.EXECUTING)
-                    val outcome = deviceController.openWebSearch(intent.query)
-                    emitAssistantMessage(threadId, outcome.message, sourceMode, "Web Search", outcome.status)
-                }
-                is NluIntent.QuotedOrTranslation,
-                is NluIntent.QuestionOnly,
-                is NluIntent.Conversation -> routeToAiProvider(threadId, userContent, sourceMode)
-            }
-            if (settings.value.autoBackupEnabled) {
-                BackupWorker.enqueueCoalescedBackup(app)
+            } finally {
+                _optimisticMessages.value = _optimisticMessages.value.filterNot { it.id == userMessage.id }
             }
         }
     }
@@ -284,13 +339,20 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 emitAssistantMessage(threadId, msg, sourceMode, "Local Policy", "Blocked", citationHit?.first, speakReply = false)
                 return
             }
+        } else if (currentSettings.localOnly && chosen == null) {
+            speechController.setState(SessionVisualState.IDLE)
+            val msg = buildString {
+                append("Local Only mode is ON, so external AI API calls are blocked. Turn off Local Only or configure a local loopback endpoint.")
+                if (citationHit != null) append("\n\nLocal Knowledge Hit [${citationHit.first}]:\n").append(citationHit.second)
+            }
+            emitAssistantMessage(threadId, msg, sourceMode, "Local Policy", "Blocked", citationHit?.first, speakReply = false)
+            return
         }
 
         if (chosen == null) {
             speechController.setState(SessionVisualState.IDLE)
             val fallbackMsg = buildString {
-                append("No AI provider configured yet. JARVIS 2.0 uses ONLY your own API keys (encrypted in Android Keystore) — no embedded developer keys.\n\n")
-                append("Open Settings → AI Providers to add Gemini, OpenAI, Claude, Grok, DeepSeek, OpenRouter, or a Custom API endpoint.")
+                append("No AI provider configured yet. Add your own API key in Settings → AI Providers (Gemini, OpenAI, Claude, Grok, DeepSeek, OpenRouter, or Custom API).")
                 if (citationHit != null) append("\n\nLocal Knowledge Hit [${citationHit.first}]:\n").append(citationHit.second)
             }
             emitAssistantMessage(
@@ -312,19 +374,24 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         speechController.setState(SessionVisualState.THINKING)
+        _isGenerating.value = true
         _streamingPreview.value = ""
         val history = dao.getAllMessagesOnce().filter { it.threadId == threadId }
-        val result = aiClient.chat(
-            provider = chosen,
-            apiKey = apiKey,
-            systemPrompt = systemPrompt,
-            history = history,
-            routerMode = RouterMode.fromName(currentSettings.routerMode),
-            freeModelsOnly = currentSettings.freeModelsOnly,
-            localOnly = currentSettings.localOnly,
-            onPartialChunk = { partial -> _streamingPreview.value = partial }
-        )
-        _streamingPreview.value = ""
+        val result = try {
+            aiClient.chat(
+                provider = chosen,
+                apiKey = apiKey,
+                systemPrompt = systemPrompt,
+                history = history,
+                routerMode = RouterMode.fromName(currentSettings.routerMode),
+                freeModelsOnly = currentSettings.freeModelsOnly,
+                localOnly = currentSettings.localOnly,
+                onPartialChunk = { partial -> _streamingPreview.value = partial }
+            )
+        } finally {
+            _isGenerating.value = false
+            _streamingPreview.value = ""
+        }
 
         if (result.ok) {
             emitAssistantMessage(
@@ -368,9 +435,11 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         status: String? = null,
         citation: String? = null,
         speakReply: Boolean = true,
-        activeProvider: com.example.data.db.ProviderProfileEntity? = null,
+        activeProvider: ProviderProfileEntity? = null,
         apiKey: String? = null
     ) {
+        val existingThread = dao.getAllThreadsOnce().firstOrNull { it.id == threadId }
+        val now = System.currentTimeMillis()
         dao.insertMessage(
             ChatMessageEntity(
                 id = UUID.randomUUID().toString(),
@@ -380,15 +449,17 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 sourceMode = sourceMode,
                 toolName = toolName,
                 executionStatus = status,
-                citation = citation
+                citation = citation,
+                timestamp = now
             )
         )
         dao.upsertThread(
             ChatThreadEntity(
                 id = threadId,
-                title = dao.getAllThreadsOnce().firstOrNull { it.id == threadId }?.title ?: "Conversation",
+                title = existingThread?.title ?: "Conversation",
                 lastMessagePreview = content.take(72),
-                updatedAt = System.currentTimeMillis()
+                createdAt = existingThread?.createdAt ?: now,
+                updatedAt = now
             )
         )
 
