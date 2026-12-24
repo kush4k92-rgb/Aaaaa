@@ -114,7 +114,7 @@ fun AppWebStudioPanel(
                 selectedTabIndex = viewTab,
                 containerColor = colors.raised,
                 contentColor = colors.accent,
-                edgePadding = 8.dp
+                edgePadding = 4.dp
             ) {
                 Tab(
                     selected = viewTab == 0,
@@ -323,7 +323,7 @@ fun AppWebStudioPanel(
                         selectedTabIndex = codeOutputTab,
                         containerColor = colors.surface,
                         contentColor = colors.accent,
-                        edgePadding = 8.dp
+                        edgePadding = 4.dp
                     ) {
                         Tab(
                             selected = codeOutputTab == 0,
@@ -333,7 +333,7 @@ fun AppWebStudioPanel(
                         Tab(
                             selected = codeOutputTab == 1,
                             onClick = { codeOutputTab = 1 },
-                            text = { Text("Complete Source Code", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                            text = { Text("Complete Source", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))

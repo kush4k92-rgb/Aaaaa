@@ -79,6 +79,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     val speechState: StateFlow<SessionVisualState> = speechController.state
     val speechTranscript: StateFlow<String> = speechController.partialTranscript
     val voiceFallbackBanner: StateFlow<String?> = speechController.voiceFallbackBanner
+    val ttsProgress: StateFlow<String?> = speechController.ttsProgress
     val isRecordingAudio: StateFlow<Boolean> = speechController.isRecordingAudio
 
     private val _installedApps = MutableStateFlow<List<LaunchableApp>>(emptyList())

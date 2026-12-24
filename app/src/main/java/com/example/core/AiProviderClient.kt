@@ -294,6 +294,8 @@ class AiProviderClient(
         freeModelsOnly: Boolean,
         localOnly: Boolean = false,
         maxTokensOverride: Int? = null,
+        temperatureOverride: Double? = null,
+        includeFormatInstruction: Boolean = true,
         imageBase64: String? = null,
         imageMimeType: String = "image/jpeg",
         onPartialChunk: ((String) -> Unit)? = null
@@ -312,10 +314,66 @@ class AiProviderClient(
             history = history,
             routerMode = routerMode,
             maxTokens = maxTokens,
+            temperatureOverride = temperatureOverride,
+            includeFormatInstruction = includeFormatInstruction,
             imageBase64 = imageBase64,
             imageMimeType = imageMimeType,
             onPartialChunk = onPartialChunk
         )
+    }
+
+    /**
+     * Lightweight structured JSON intent parser (temperature 0.1) for multilingual, Devanagari,
+     * Hinglish, or broken-language ("tuti futi bhasha") commands that bypass fast regex rules.
+     */
+    suspend fun extractIntentJson(
+        provider: ProviderProfileEntity,
+        apiKey: String?,
+        userInput: String,
+        accessibilityEnabled: Boolean,
+        freeModelsOnly: Boolean,
+        localOnly: Boolean
+    ): JSONObject? {
+        val sys = """
+You are a strict multilingual intent extractor for an Android AI agent (Hindi, Devanagari, Hinglish, Bhojpuri, English, typos).
+Strip filler particles (ko, se, pe, par, mein, karke, kar do, karo, bhejo, bhej do, wala, जरा, को, करके).
+Return ONLY one compact JSON object with NO markdown fences and NO extra text:
+- Sending a message in an app:
+  {"intent":"app_automation","app":"WhatsApp","goal":"send_message","contact":"Vinay","message":"hello"}
+- Multi-step action in any app (e.g. Play Store download, Chrome search, settings, etc.):
+  {"intent":"app_automation","app":"Play Store","goal":"download free fire India game"}
+- Calling someone:
+  {"intent":"call_contact","contact":"Vinay"}
+- Simple app launch only:
+  {"intent":"open_app","app":"YouTube"}
+- Normal question / chat / explanation:
+  {"intent":"chat"}
+Live device state: accessibilityEnabled=$accessibilityEnabled.
+""".trimIndent()
+        val res = chat(
+            provider = provider,
+            apiKey = apiKey,
+            systemPrompt = sys,
+            history = listOf(ChatMessageEntity("intent", "intent", "user", userInput)),
+            routerMode = RouterMode.FAST,
+            freeModelsOnly = freeModelsOnly,
+            localOnly = localOnly,
+            maxTokensOverride = 220,
+            temperatureOverride = 0.1,
+            includeFormatInstruction = false
+        )
+        if (!res.ok) return null
+        return parseFirstJsonObject(res.text)
+    }
+
+    internal fun parseFirstJsonObject(raw: String): JSONObject? {
+        val trimmed = raw.trim()
+            .removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+            .removeSuffix("```").trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return runCatching { JSONObject(trimmed.substring(start, end + 1)) }.getOrNull()
     }
 
     private suspend fun generateReply(
@@ -327,6 +385,8 @@ class AiProviderClient(
         history: List<ChatMessageEntity>,
         routerMode: RouterMode,
         maxTokens: Int,
+        temperatureOverride: Double? = null,
+        includeFormatInstruction: Boolean = true,
         imageBase64: String?,
         imageMimeType: String,
         onPartialChunk: ((String) -> Unit)?
@@ -342,11 +402,13 @@ class AiProviderClient(
             val effectiveSystem = buildString {
                 if (systemPrompt.isNotBlank()) {
                     append(systemPrompt.trim())
-                    append("\n\n")
+                    if (includeFormatInstruction) append("\n\n")
                 }
-                append(ADAPTIVE_FORMAT_INSTRUCTION)
+                if (includeFormatInstruction) {
+                    append(ADAPTIVE_FORMAT_INSTRUCTION)
+                }
             }
-            val temperature = when (routerMode) {
+            val temperature = temperatureOverride ?: when (routerMode) {
                 RouterMode.FAST -> 0.4
                 RouterMode.DEEP_THINKING -> 0.25
                 RouterMode.VIP -> 0.55

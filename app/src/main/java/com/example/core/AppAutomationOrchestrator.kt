@@ -8,24 +8,28 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class PendingSendConfirmation(
     val appLabel: String,
     val contactName: String,
-    val messageText: String
+    val messageText: String,
+    val reason: String = "",
+    val confirmClickText: String = "Send"
 )
 
 data class AutomationResult(
     val ok: Boolean,
     val status: String, // "Completed", "PendingConfirm", "HandedOff", "Blocked", "Cancelled", "Error"
-    val summary: String
+    val summary: String,
+    val externalToolSuggestion: String? = null
 )
 
 /**
- * Multi-step UI automation orchestrator backed by JarvisAccessibilityService.
- * Executes open app -> search contact -> open chat -> type message -> pause for 1-tap confirmation
- * before Send (unless autoSendMessages is ON).
+ * Universal multi-step UI automation orchestrator backed by JarvisAccessibilityService.
+ * Runs Observe -> Plan -> Act -> Verify loops across ALL installed apps and browsers (max 12 steps),
+ * plus a fast deterministic message-send path when no LLM planner is needed or available.
  */
 class AppAutomationOrchestrator(
     private val context: Context,
@@ -39,8 +43,12 @@ class AppAutomationOrchestrator(
     private val _stepStatus = MutableStateFlow<String?>(null)
     val stepStatus: StateFlow<String?> = _stepStatus.asStateFlow()
 
+    @Volatile
+    private var pendingConfirmIndex: Int? = null
+
     fun cancelActiveFlow() {
         cancelled.set(true)
+        pendingConfirmIndex = null
         _pendingSend.value = null
         _stepStatus.value = "Automation stopped."
         JarvisOverlayService.stop(context)
@@ -48,23 +56,240 @@ class AppAutomationOrchestrator(
 
     fun confirmPendingSend(): AutomationResult {
         val pending = _pendingSend.value
-            ?: return AutomationResult(false, "Error", "No pending message awaiting confirmation.")
+            ?: return AutomationResult(false, "Error", "No pending action awaiting confirmation.")
+        val targetIdx = pendingConfirmIndex
+        pendingConfirmIndex = null
         _pendingSend.value = null
         val a11y = JarvisAccessibilityService.instance
-            ?: return AutomationResult(false, "Blocked", "Accessibility Service is off. Enable it in Permission Control Center or tap Send manually.")
-        val sent = a11y.clickByText("Send") || a11y.clickByText("भेजें")
+            ?: return AutomationResult(false, "Blocked", "Accessibility Service is off. Enable it in Permission Control Center or tap ${pending.confirmClickText} manually.")
+        val clicked = (targetIdx != null && a11y.clickByIndex(targetIdx)) ||
+            a11y.clickByText(pending.confirmClickText) ||
+            a11y.clickByText("Send") ||
+            a11y.clickByText("भेजें") ||
+            a11y.clickByText("Confirm") ||
+            a11y.clickByText("Pay") ||
+            a11y.clickByText("Delete")
         JarvisOverlayService.stop(context)
-        return if (sent) {
-            AutomationResult(true, "Completed", "Sent \"${pending.messageText}\" to ${pending.contactName} on ${pending.appLabel}.")
+        return if (clicked) {
+            val detail = if (pending.reason.isNotBlank()) pending.reason else "Sent \"${pending.messageText}\" to ${pending.contactName} on ${pending.appLabel}."
+            AutomationResult(true, "Completed", "Confirmed: $detail")
         } else {
-            AutomationResult(false, "HandedOff", "Message typed for ${pending.contactName}; tap Send on screen.")
+            AutomationResult(false, "HandedOff", "Ready on ${pending.appLabel}; please tap ${pending.confirmClickText} on screen to finish.")
         }
     }
 
     fun dismissPendingSend() {
+        pendingConfirmIndex = null
         _pendingSend.value = null
         _stepStatus.value = null
         JarvisOverlayService.stop(context)
+    }
+
+    /**
+     * Universal Observe -> Plan -> Act -> Verify loop working on ANY installed Android app or browser.
+     * [planNextAction] receives (goal, screenJson, stepHistorySummary) and returns an atomic JSON command:
+     *   {"action":"click","index":3,"text":"Install","label":"Tapping Install..."}
+     *   {"action":"type","index":2,"text":"Free Fire India","label":"Typing search..."}
+     *   {"action":"scroll","direction":"down"}
+     *   {"action":"press_back" | "press_home" | "press_enter" | "copy_text" | "paste_text"}
+     *   {"action":"wait","ms":1000}
+     *   {"action":"ask_user_confirm","reason":"Confirm payment/delete/send","index":5,"text":"Send"}
+     *   {"action":"need_external_tool","suggestion":"https://... or description"}
+     *   {"action":"done","summary":"Installed Free Fire India."}
+     */
+    suspend fun runGoalFlow(
+        appQuery: String,
+        goal: String,
+        autoSend: Boolean,
+        showOverlay: Boolean,
+        maxSteps: Int = 12,
+        planNextAction: suspend (goal: String, screenJson: String, history: List<String>) -> JSONObject?
+    ): AutomationResult {
+        cancelled.set(false)
+        pendingConfirmIndex = null
+        _pendingSend.value = null
+        val cleanApp = MultilingualNlu.normalizeAppQuery(appQuery)
+        val cleanGoal = goal.trim()
+
+        if (cleanGoal.isEmpty()) {
+            return AutomationResult(false, "Error", "No automation goal specified.")
+        }
+
+        val canOverlay = showOverlay && Settings.canDrawOverlays(context)
+        if (canOverlay) {
+            JarvisOverlayService.onStopRequested = { cancelActiveFlow() }
+            JarvisOverlayService.onConfirmRequested = { confirmPendingSend() }
+        }
+
+        fun report(step: String, showConfirm: Boolean = false) {
+            _stepStatus.value = step
+            if (canOverlay) {
+                JarvisOverlayService.updateStatus(context, step, showConfirm)
+            }
+        }
+
+        // Step 0: Launch target app or URL
+        report("Opening $cleanApp...")
+        val launch = if (cleanApp.startsWith("http://") || cleanApp.startsWith("https://")) {
+            deviceController.openUrlInBrowser(cleanApp)
+        } else {
+            deviceController.findAndLaunchApp(cleanApp)
+        }
+        if (launch.status == "Error") {
+            if (canOverlay) JarvisOverlayService.stop(context)
+            return AutomationResult(false, "Error", launch.message)
+        }
+        if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+
+        val a11y = JarvisAccessibilityService.instance
+        if (a11y == null) {
+            if (canOverlay) JarvisOverlayService.stop(context)
+            return AutomationResult(
+                ok = true,
+                status = "HandedOff",
+                summary = "Opened $cleanApp. To run multi-step automation (\"$cleanGoal\"), enable JARVIS Accessibility Service in Permission Control Center."
+            )
+        }
+
+        val history = mutableListOf<String>()
+        var lastCopiedText = ""
+        val effectiveGoal = if (autoSend) "$cleanGoal (autoSend=true)" else "$cleanGoal (autoSend=false: ask_user_confirm before sending messages, payments, or deleting)"
+
+        for (step in 1..maxSteps) {
+            if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+
+            report("Step $step/$maxSteps: Observing screen...")
+            val screenJson = a11y.waitForScreenStable(timeoutMs = 3500L, pollMs = 350L)
+            if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+
+            val plan = planNextAction(effectiveGoal, screenJson, history)
+                ?: return finishOverlayAndReturn(
+                    canOverlay,
+                    AutomationResult(
+                        ok = false,
+                        status = "HandedOff",
+                        summary = "Opened $cleanApp and observed the screen, but the AI planner did not return a valid next step. Complete \"$cleanGoal\" manually or check your AI Provider."
+                    )
+                )
+
+            val action = plan.optString("action").trim().lowercase()
+            val label = plan.optString("label").ifBlank { action }
+            report("Step $step/$maxSteps: $label")
+
+            when (action) {
+                "done" -> {
+                    val summary = plan.optString("summary").ifBlank { "Completed \"$cleanGoal\" in $cleanApp." }
+                    return finishOverlayAndReturn(canOverlay, AutomationResult(true, "Completed", summary))
+                }
+                "need_external_tool" -> {
+                    val suggestion = plan.optString("suggestion").ifBlank { "Open a web tool in Chrome to finish this task." }
+                    val url = if (suggestion.startsWith("http")) suggestion else null
+                    if (url != null) {
+                        deviceController.openUrlInBrowser(url)
+                    }
+                    return finishOverlayAndReturn(
+                        canOverlay,
+                        AutomationResult(
+                            ok = true,
+                            status = "HandedOff",
+                            summary = "External tool recommended: $suggestion",
+                            externalToolSuggestion = suggestion
+                        )
+                    )
+                }
+                "ask_user_confirm" -> {
+                    val reason = plan.optString("reason").ifBlank { "Confirm sensitive action in $cleanApp" }
+                    val targetText = plan.optString("text").ifBlank { "Send" }
+                    pendingConfirmIndex = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index") else null
+                    _pendingSend.value = PendingSendConfirmation(
+                        appLabel = cleanApp,
+                        contactName = cleanApp,
+                        messageText = cleanGoal,
+                        reason = reason,
+                        confirmClickText = targetText
+                    )
+                    report("Confirm required: $reason", showConfirm = true)
+                    return AutomationResult(
+                        ok = true,
+                        status = "PendingConfirm",
+                        summary = "Paused before final step: $reason. Tap Confirm to proceed or Dismiss to stop."
+                    )
+                }
+                "click" -> {
+                    val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
+                    val txt = plan.optString("text").trim()
+                    val clicked = (idx >= 0 && a11y.clickByIndex(idx)) || (txt.isNotEmpty() && a11y.clickByText(txt))
+                    history.add("Step $step: click(index=$idx, text=$txt) -> ${if (clicked) "ok" else "failed"}")
+                    delay(700)
+                }
+                "type" -> {
+                    val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
+                    val txt = plan.optString("text")
+                    val typed = if (idx >= 0) a11y.typeByIndex(idx, txt) else a11y.typeText(txt)
+                    history.add("Step $step: type(index=$idx, text=\"${txt.take(40)}\") -> ${if (typed) "ok" else "failed"}")
+                    delay(500)
+                }
+                "scroll" -> {
+                    val dir = plan.optString("direction").ifBlank { "down" }
+                    val ok = a11y.scroll(dir)
+                    history.add("Step $step: scroll($dir) -> ${if (ok) "ok" else "failed"}")
+                    delay(650)
+                }
+                "press_back" -> {
+                    val ok = a11y.performGlobal("back")
+                    history.add("Step $step: press_back -> $ok")
+                    delay(600)
+                }
+                "press_home" -> {
+                    val ok = a11y.performGlobal("home")
+                    history.add("Step $step: press_home -> $ok")
+                    delay(600)
+                }
+                "press_enter" -> {
+                    val ok = a11y.pressEnter()
+                    history.add("Step $step: press_enter -> $ok")
+                    delay(800)
+                }
+                "copy_text" -> {
+                    val copied = a11y.copyFocusedText().orEmpty()
+                    lastCopiedText = copied
+                    history.add("Step $step: copy_text -> \"${copied.take(40)}\"")
+                    delay(300)
+                }
+                "paste_text" -> {
+                    val ok = a11y.pasteIntoFocused()
+                    history.add("Step $step: paste_text (\"${lastCopiedText.take(20)}\") -> $ok")
+                    delay(350)
+                }
+                "wait" -> {
+                    val ms = plan.optLong("ms", 900L).coerceIn(250L, 4000L)
+                    delay(ms)
+                    history.add("Step $step: wait(${ms}ms)")
+                }
+                else -> {
+                    history.add("Step $step: unknown action \"$action\"")
+                    return finishOverlayAndReturn(
+                        canOverlay,
+                        AutomationResult(false, "HandedOff", "Agent stopped on unrecognized action \"$action\" while running \"$cleanGoal\".")
+                    )
+                }
+            }
+        }
+
+        return finishOverlayAndReturn(
+            canOverlay,
+            AutomationResult(
+                ok = true,
+                status = "HandedOff",
+                summary = "Completed $maxSteps steps toward \"$cleanGoal\" in $cleanApp. Verify on screen to finish."
+            )
+        )
+    }
+
+    private fun finishOverlayAndReturn(canOverlay: Boolean, result: AutomationResult): AutomationResult {
+        if (canOverlay) JarvisOverlayService.stop(context)
+        _stepStatus.value = result.summary
+        return result
     }
 
     suspend fun runSendMessageFlow(
@@ -75,10 +300,11 @@ class AppAutomationOrchestrator(
         showOverlay: Boolean
     ): AutomationResult {
         cancelled.set(false)
+        pendingConfirmIndex = null
         _pendingSend.value = null
         val cleanApp = MultilingualNlu.normalizeAppQuery(appQuery)
-        val cleanContact = contactName.trim()
-        val cleanMsg = messageText.trim()
+        val cleanContact = MultilingualNlu.stripFillerParticles(contactName).ifBlank { contactName.trim() }
+        val cleanMsg = MultilingualNlu.stripFillerParticles(messageText).ifBlank { messageText.trim() }
 
         if (cleanContact.isEmpty() || cleanMsg.isEmpty()) {
             return AutomationResult(false, "Error", "Need both contact name and message text.")
@@ -117,21 +343,20 @@ class AppAutomationOrchestrator(
             )
         }
 
-        // Step 2: Search contact
-        delay(1200)
+        // Step 2: Search contact with smart stabilization polling
+        a11y.waitForScreenStable(timeoutMs = 3000L, pollMs = 350L)
         if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
         report("Step 2/5: Searching $cleanContact...")
         val clickedSearch = a11y.clickByText("Search") || a11y.clickByText("Ask Meta AI or Search") || a11y.clickByText("खोजें")
-        delay(500)
+        delay(450)
         if (!clickedSearch) {
-            // Try typing directly if search input is already visible
             a11y.typeText(cleanContact, targetHint = "search")
         } else {
             a11y.typeText(cleanContact, targetHint = "search") || a11y.typeText(cleanContact)
         }
 
         // Step 3: Open matching chat
-        delay(1100)
+        a11y.waitForScreenStable(timeoutMs = 2500L, pollMs = 350L)
         if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
         report("Step 3/5: Opening chat with $cleanContact...")
         val openedChat = a11y.clickByText(cleanContact)
@@ -145,7 +370,7 @@ class AppAutomationOrchestrator(
         }
 
         // Step 4: Type message
-        delay(900)
+        a11y.waitForScreenStable(timeoutMs = 2500L, pollMs = 350L)
         if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
         report("Step 4/5: Typing \"$cleanMsg\"...")
         val typed = a11y.typeText(cleanMsg, targetHint = "message") || a11y.typeText(cleanMsg)
@@ -171,7 +396,7 @@ class AppAutomationOrchestrator(
                 AutomationResult(true, "HandedOff", "Typed \"$cleanMsg\" for $cleanContact. Tap Send to finish.")
             }
         } else {
-            _pendingSend.value = PendingSendConfirmation(cleanApp, cleanContact, cleanMsg)
+            _pendingSend.value = PendingSendConfirmation(cleanApp, cleanContact, cleanMsg, confirmClickText = "Send")
             report("Step 5/5: Ready to send \"$cleanMsg\" to $cleanContact", showConfirm = true)
             return AutomationResult(
                 ok = true,

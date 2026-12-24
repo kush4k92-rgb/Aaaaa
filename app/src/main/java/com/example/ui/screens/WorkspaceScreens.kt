@@ -305,9 +305,71 @@ fun PermissionsScreen(
         }.onFailure { onOpenAppSettings() }
     }
 
+    val missingCaps = capabilities.filter {
+        it.state == CapabilityState.PERMISSION_NEEDED && it.actionKey.isNotBlank()
+    }
+
+    fun triggerCapAction(actionKey: String) {
+        when (actionKey) {
+            "accessibility" -> launchSpecialSettings(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            "overlay" -> launchSpecialSettings(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, withPackageUri = true)
+            "notifications" -> launchSpecialSettings(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            "write_settings" -> launchSpecialSettings(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS, withPackageUri = true)
+            "battery" -> launchSpecialSettings(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            "contacts" -> contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
+            "phone_sms" -> phoneSmsLauncher.launch(
+                arrayOf(
+                    Manifest.permission.CALL_PHONE,
+                    Manifest.permission.SEND_SMS,
+                    Manifest.permission.READ_SMS
+                )
+            )
+            "mic" -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            "camera" -> camLauncher.launch(Manifest.permission.CAMERA)
+            "providers" -> onOpenProviders()
+            "backup" -> onOpenBackupSettings()
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
         SubScreenHeader("Permission Control Center", "Live OS status • Requested only on demand", onBack)
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (missingCaps.isNotEmpty()) {
+                JarvisCard(modifier = Modifier.fillMaxWidth().testTag("missing_permissions_banner")) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "One-Tap Setup Missing Permissions (${missingCaps.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.warning,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Not granted: ${missingCaps.joinToString(", ") { it.title }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        Button(
+                            onClick = { triggerCapAction(missingCaps.first().actionKey) },
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                            modifier = Modifier.fillMaxWidth().testTag("one_tap_setup_permissions_btn")
+                        ) {
+                            Text(
+                                "Set Up Next: ${missingCaps.first().title}",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
             capabilities.forEach { cap ->
                 val badgeColor = when (cap.state) {
                     CapabilityState.READY -> colors.success

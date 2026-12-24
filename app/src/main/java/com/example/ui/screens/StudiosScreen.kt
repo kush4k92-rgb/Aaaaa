@@ -85,6 +85,7 @@ fun StudiosScreen(
     speechState: SessionVisualState,
     speechTranscript: String,
     voiceFallbackBanner: String? = null,
+    ttsProgress: String? = null,
     isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
     onUseLocalTtsFallback: () -> Unit = {},
@@ -198,6 +199,7 @@ fun StudiosScreen(
                 speechState = speechState,
                 speechTranscript = speechTranscript,
                 voiceFallbackBanner = voiceFallbackBanner,
+                ttsProgress = ttsProgress,
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = onDisableLocalOnly,
                 onUseLocalTtsFallback = onUseLocalTtsFallback,
@@ -284,6 +286,7 @@ private fun AudioStudioPanel(
     speechState: SessionVisualState,
     speechTranscript: String,
     voiceFallbackBanner: String?,
+    ttsProgress: String?,
     isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
     onUseLocalTtsFallback: () -> Unit,
@@ -341,7 +344,16 @@ private fun AudioStudioPanel(
                         else -> colors.textSecondary
                     }
                 )
-                if (speechTranscript.isNotBlank() && tab == 1) {
+                if (!ttsProgress.isNullOrBlank() && tab == 0) {
+                    Text(
+                        ttsProgress,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).testTag("audio_tts_progress")
+                    )
+                } else if (speechTranscript.isNotBlank() && tab == 1) {
                     Text(speechTranscript, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }
             }
@@ -389,6 +401,10 @@ private fun AudioStudioPanel(
                     ) {
                         if (busy) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.background, strokeWidth = 2.dp)
+                            if (!ttsProgress.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(ttsProgress, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
                         } else {
                             Icon(Icons.Rounded.PlayArrow, "Speak", modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))

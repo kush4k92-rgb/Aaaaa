@@ -499,6 +499,77 @@ class NativeDeviceController(private val context: Context) {
         }
     }
 
+    fun setAutoRotate(enabled: Boolean): ActionOutcome {
+        if (!Settings.System.canWrite(context)) {
+            return ActionOutcome("Error", "Modify System Settings permission is not granted. Enable it in Permission Control Center.")
+        }
+        return runCatching {
+            Settings.System.putInt(
+                context.contentResolver,
+                Settings.System.ACCELEROMETER_ROTATION,
+                if (enabled) 1 else 0
+            )
+            ActionOutcome("Completed", "Auto-rotate turned ${if (enabled) "ON" else "OFF"}.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Could not update auto-rotate: ${e.localizedMessage}")
+        }
+    }
+
+    fun setDndMode(enabled: Boolean): ActionOutcome {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            ?: return ActionOutcome("Error", "NotificationManager unavailable.")
+        if (!nm.isNotificationPolicyAccessGranted) {
+            return openSystemSettings("dnd")
+        }
+        return runCatching {
+            nm.setInterruptionFilter(
+                if (enabled) android.app.NotificationManager.INTERRUPTION_FILTER_NONE
+                else android.app.NotificationManager.INTERRUPTION_FILTER_ALL
+            )
+            ActionOutcome("Completed", "Do Not Disturb turned ${if (enabled) "ON" else "OFF"}.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Could not update DND mode: ${e.localizedMessage}")
+        }
+    }
+
+    fun readRecentSms(limit: Int = 8): ActionOutcome {
+        val hasPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            return ActionOutcome("Error", "READ_SMS permission is not granted. Enable it in Permission Control Center.")
+        }
+        return runCatching {
+            val uri = Uri.parse("content://sms/inbox")
+            val projection = arrayOf("address", "body", "date")
+            val rows = mutableListOf<String>()
+            context.contentResolver.query(uri, projection, null, null, "date DESC")?.use { c ->
+                while (c.moveToNext() && rows.size < limit.coerceIn(1, 20)) {
+                    val sender = c.getString(0).orEmpty()
+                    val body = c.getString(1).orEmpty().replace('\n', ' ').take(120)
+                    rows.add("• $sender: $body")
+                }
+            }
+            if (rows.isEmpty()) ActionOutcome("Completed", "No recent SMS messages found.")
+            else ActionOutcome("Completed", "Recent SMS (${rows.size}):\n${rows.joinToString("\n")}")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Could not read SMS inbox: ${e.localizedMessage}")
+        }
+    }
+
+    fun openUrlInBrowser(url: String): ActionOutcome {
+        return runCatching {
+            val safeUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            ActionOutcome("HandedOff", "Opened $safeUrl in browser.", safeUrl)
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Unable to open URL: ${e.localizedMessage}")
+        }
+    }
+
     private fun levenshtein(a: String, b: String): Int {
         if (a == b) return 0
         if (a.isEmpty()) return b.length

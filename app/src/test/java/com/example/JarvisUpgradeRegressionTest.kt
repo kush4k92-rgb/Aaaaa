@@ -81,4 +81,89 @@ class JarvisUpgradeRegressionTest {
         assertTrue("Expected superscript ²: $formatted", formatted.contains("²"))
         assertTrue("Expected subscript ₁: $formatted", formatted.contains("₁"))
     }
+
+    @Test
+    fun `hinglish and devanagari send message strip filler particles cleanly`() {
+        val roman = MultilingualNlu.parse("open wathapp Vinay ko hello message karo")
+        assertTrue("Expected SendMessage intent, got $roman", roman is NluIntent.SendMessage)
+        val rMsg = roman as NluIntent.SendMessage
+        assertEquals("whatsapp", rMsg.appQuery)
+        assertEquals("Vinay", rMsg.contactName)
+        assertEquals("hello", rMsg.messageText)
+
+        val devanagari = MultilingualNlu.parse("व्हाट्सएप ओपन करके विनय को हेलो मैसेज करो")
+        assertTrue("Expected SendMessage intent for Devanagari, got $devanagari", devanagari is NluIntent.SendMessage)
+        val dMsg = devanagari as NluIntent.SendMessage
+        assertEquals("whatsapp", dMsg.appQuery)
+        assertEquals("विनय", dMsg.contactName)
+        assertEquals("हेलो", dMsg.messageText)
+    }
+
+    @Test
+    fun `play store download command triggers AppAutomation instead of LLM refusal`() {
+        val parsed = MultilingualNlu.parse("Play Store open karke free fire India game ko download karo")
+        assertTrue("Expected AppAutomation intent, got $parsed", parsed is NluIntent.AppAutomation)
+        val auto = parsed as NluIntent.AppAutomation
+        assertEquals("play store", auto.appQuery)
+        assertTrue("Goal should mention free fire: ${auto.goal}", auto.goal.contains("free fire", ignoreCase = true))
+        assertFalse("Filler 'ko' should be stripped: ${auto.goal}", auto.goal.split(" ").any { it.equals("ko", ignoreCase = true) })
+    }
+
+    @Test
+    fun `speech controller never invokes system TTS when offline fallback is OFF`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(0, controller.systemTtsInitCount)
+        assertEquals(0, controller.systemTtsInvokeCount)
+
+        // Calling speak with no provider and useLocalFallbackOnly = false MUST NOT touch Android TTS
+        controller.speak(
+            text = "Hello world",
+            activeProvider = null,
+            apiKey = null,
+            useLocalFallbackOnly = false
+        )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(0, controller.systemTtsInitCount)
+        assertEquals(0, controller.systemTtsInvokeCount)
+        assertEquals(SessionVisualState.ERROR, controller.state.value)
+        assertTrue(!controller.voiceFallbackBanner.value.isNullOrBlank())
+        controller.release()
+    }
+
+    @Test
+    fun `speech controller recovers cleanly from ERROR_CLIENT 5 and ERROR_RECOGNIZER_BUSY 8`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+
+        // First ERROR_CLIENT (5) triggers clean reset + single retry instead of stuck ERROR
+        controller.handleRecognizerError(android.speech.SpeechRecognizer.ERROR_CLIENT, allowRetry = true)
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+
+        // Second ERROR_CLIENT (5) with retries exhausted leaves IDLE with user-friendly hint (not stuck red ERROR)
+        controller.handleRecognizerError(android.speech.SpeechRecognizer.ERROR_CLIENT, allowRetry = false)
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+        assertTrue(controller.lastError.value?.contains("reset", ignoreCase = true) == true)
+
+        controller.handleRecognizerError(android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY, allowRetry = false)
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+        controller.release()
+    }
+
+    @Test
+    fun `long TTS scripts are split into sequential chunks under 380 chars`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        val longScript = (1..12).joinToString(" ") {
+            "Sentence number $it explains how JARVIS automates Android apps cleanly without hanging."
+        }
+        assertTrue(longScript.length > 800)
+        val chunks = controller.splitIntoTtsChunks(longScript, maxChunkChars = 380)
+        assertTrue("Expected multiple chunks, got ${chunks.size}", chunks.size >= 3)
+        assertTrue("Every chunk must be <= 380 chars", chunks.all { it.length <= 380 })
+        controller.release()
+    }
 }

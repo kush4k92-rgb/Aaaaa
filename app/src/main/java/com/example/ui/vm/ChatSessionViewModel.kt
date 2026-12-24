@@ -189,14 +189,33 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
         when (speechController.state.value) {
-            SessionVisualState.LISTENING -> speechController.stopListening()
+            SessionVisualState.LISTENING -> {
+                speechController.stopLiveVoiceSession()
+                speechController.stopListening()
+            }
             SessionVisualState.SPEAKING,
             SessionVisualState.THINKING,
             SessionVisualState.EXECUTING -> interruptAll()
             else -> {
-                val langTag = SpeechLanguage.fromName(settings.value.speechLanguage).localeTag
-                speechController.startListening(langTag, useForegroundService = true) { transcript ->
-                    submitUserInput(transcript, sourceMode = "VOICE")
+                val s = settings.value
+                val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
+                viewModelScope.launch(crashGuard) {
+                    val chosen = dao.getAllProvidersOnce().let { list ->
+                        list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+                    }
+                    val apiKey = if (chosen != null && chosen.keyAlias.isNotBlank()) {
+                        vault.readSecret(chosen.keyAlias).orEmpty()
+                    } else ""
+                    val liveStarted = if (chosen != null && !s.localOnly && apiKey.isNotBlank() && !s.useLocalTtsFallback) {
+                        val liveProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
+                        speechController.startLiveVoiceSession(liveProvider, apiKey, s.selectedVoiceId)
+                    } else false
+
+                    if (!liveStarted) {
+                        speechController.startListening(langTag, useForegroundService = true) { transcript ->
+                            submitUserInput(transcript, sourceMode = "VOICE")
+                        }
+                    }
                 }
             }
         }
@@ -307,6 +326,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                             emitAssistantMessage(activeId, res.summary, sourceMode, "app.launch", res.status.label)
                         }
                     }
+                    is NluIntent.AppAutomation -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        runUniversalAutomation(activeId, intent.appQuery, intent.goal, sourceMode)
+                    }
                     is NluIntent.SendMessage -> {
                         speechController.setState(SessionVisualState.EXECUTING)
                         val s = settings.value
@@ -366,8 +389,15 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                         emitAssistantMessage(activeId, outcome.message, sourceMode, "Web Search", outcome.status)
                     }
                     is NluIntent.QuotedOrTranslation,
-                    is NluIntent.QuestionOnly,
-                    is NluIntent.Conversation -> routeToAiProvider(activeId, userContent, sourceMode)
+                    is NluIntent.QuestionOnly -> routeToAiProvider(activeId, userContent, sourceMode)
+                    is NluIntent.Conversation -> {
+                        if (MultilingualNlu.looksLikeActionRequest(text)) {
+                            val handled = tryLlmIntentExtraction(activeId, text, sourceMode)
+                            if (!handled) routeToAiProvider(activeId, userContent, sourceMode)
+                        } else {
+                            routeToAiProvider(activeId, userContent, sourceMode)
+                        }
+                    }
                 }
                 if (settings.value.autoBackupEnabled) {
                     BackupWorker.enqueueCoalescedBackup(app)
@@ -437,8 +467,21 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
         val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val memoriesText = dao.getAllMemoriesOnce().take(12).joinToString("\n") { "- ${it.label}: ${it.value}" }
+        val accessibilityEnabled = com.example.service.JarvisAccessibilityService.isEnabledInSettings(app)
+        val installedAppsCount = runCatching { deviceController.discoverLaunchableApps().size }.getOrDefault(0)
+        val toolNamesSummary = toolRegistry.allSpecs().joinToString(", ") { it.id }
         val systemPrompt = buildString {
-            append("You are JARVIS 2.0, a concise, accurate, multilingual personal assistant (English, Hindi, Hinglish, Bhojpuri). Never invent device execution results.\n")
+            append("You are JARVIS 2.0, a concise, accurate, multilingual personal assistant (English, Hindi, Hinglish, Bhojpuri).\n")
+            append("Live device capability state:\n")
+            append("- accessibilityEnabled=$accessibilityEnabled\n")
+            append("- installedAppsCount=$installedAppsCount\n")
+            append("- availableTools=[$toolNamesSummary]\n")
+            if (accessibilityEnabled) {
+                append("IMPORTANT: You DO have live Android Accessibility UI control enabled on this device. NEVER say \"I cannot directly control your device interface\" or \"Main aapke device ka interface directly control nahi kar sakta\". When the user asks to perform an action in an app, explain that JARVIS can run the automated steps directly or ask them to phrase the target app and action clearly.\n")
+            } else {
+                append("If the user asks to automate inside another app, tell them to enable JARVIS Accessibility Service in Permission Control Center so you can operate apps automatically.\n")
+            }
+            append("Never invent device execution results.\n")
             if (currentSettings.customInstructions.isNotBlank()) append("User instructions: ").append(currentSettings.customInstructions).append("\n")
             if (memoriesText.isNotBlank()) append("Saved memory:\n").append(memoriesText).append("\n")
             if (citationHit != null) append("Relevant local knowledge from [${citationHit.first}]:\n").append(citationHit.second).append("\n")
@@ -485,6 +528,141 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
 
     fun continueLastAssistantMessage() {
         submitUserInput("Continue exactly from where you stopped without repeating previous text.", sourceMode = "TEXT")
+    }
+
+    private suspend fun tryLlmIntentExtraction(threadId: String, rawText: String, sourceMode: String): Boolean {
+        val currentSettings = settings.value
+        val chosen = dao.getAllProvidersOnce().let { list ->
+            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+        } ?: return false
+        if (currentSettings.localOnly && aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, true) != null) {
+            return false
+        }
+        val effectiveProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
+        val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        val accessibilityEnabled = com.example.service.JarvisAccessibilityService.isEnabledInSettings(app)
+
+        val json = aiClient.extractIntentJson(
+            provider = effectiveProvider,
+            apiKey = apiKey,
+            userInput = rawText,
+            accessibilityEnabled = accessibilityEnabled,
+            freeModelsOnly = currentSettings.freeModelsOnly,
+            localOnly = currentSettings.localOnly
+        ) ?: return false
+
+        val intentName = json.optString("intent").trim().lowercase()
+        val appName = json.optString("app").trim()
+        val goal = json.optString("goal").trim()
+        val contact = MultilingualNlu.stripFillerParticles(json.optString("contact"))
+        val message = MultilingualNlu.stripFillerParticles(json.optString("message"))
+
+        return when {
+            intentName == "app_automation" && goal == "send_message" && appName.isNotBlank() && contact.isNotBlank() && message.isNotBlank() -> {
+                speechController.setState(SessionVisualState.EXECUTING)
+                val res = automationOrchestrator.runSendMessageFlow(
+                    appQuery = appName,
+                    contactName = contact,
+                    messageText = message,
+                    autoSend = currentSettings.autoSendMessages,
+                    showOverlay = currentSettings.floatingOverlayEnabled
+                )
+                emitAssistantMessage(threadId, res.summary, sourceMode, "automation.send_message", res.status)
+                true
+            }
+            intentName == "app_automation" && appName.isNotBlank() && goal.isNotBlank() -> {
+                speechController.setState(SessionVisualState.EXECUTING)
+                runUniversalAutomation(threadId, appName, goal, sourceMode)
+                true
+            }
+            intentName == "call_contact" && contact.isNotBlank() -> {
+                speechController.setState(SessionVisualState.EXECUTING)
+                val out = deviceController.callContact(contact)
+                emitAssistantMessage(threadId, out.message, sourceMode, "phone.call", out.status)
+                true
+            }
+            intentName == "open_app" && appName.isNotBlank() -> {
+                speechController.setState(SessionVisualState.EXECUTING)
+                val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to appName)))
+                emitAssistantMessage(threadId, res.summary, sourceMode, "app.launch", res.status.label)
+                true
+            }
+            else -> false
+        }
+    }
+
+    private suspend fun runUniversalAutomation(
+        threadId: String,
+        appQuery: String,
+        goal: String,
+        sourceMode: String
+    ) {
+        val currentSettings = settings.value
+        val chosen = dao.getAllProvidersOnce().let { list ->
+            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+        }
+        if (chosen == null || (currentSettings.localOnly && aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, true) != null)) {
+            val launch = deviceController.findAndLaunchApp(appQuery)
+            val msg = if (launch.status == "Error") launch.message
+            else "Opened $appQuery. Configure an AI provider (and turn off Local Only) for multi-step AI automation of \"$goal\"."
+            emitAssistantMessage(threadId, msg, sourceMode, "automation.universal", launch.status)
+            return
+        }
+
+        val effectiveProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
+        val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        val plannerSys = """
+You are an Android UI Automation Agent controlling the foreground screen step-by-step.
+Return ONLY ONE compact JSON object per step (no markdown fences):
+- {"action":"click","index":3,"text":"Install","label":"Tapping Install..."}
+- {"action":"type","index":2,"text":"Free Fire India","label":"Typing search..."}
+- {"action":"scroll","direction":"down","label":"Scrolling down..."}
+- {"action":"press_enter","label":"Submitting search..."}
+- {"action":"press_back","label":"Going back..."}
+- {"action":"press_home","label":"Going home..."}
+- {"action":"copy_text","label":"Copying text..."}
+- {"action":"paste_text","label":"Pasting text..."}
+- {"action":"wait","ms":1000,"label":"Waiting for screen..."}
+- {"action":"ask_user_confirm","reason":"Confirm before sending/paying/deleting","index":5,"text":"Send"}
+- {"action":"need_external_tool","suggestion":"https://... or concise tool advice"}
+- {"action":"done","summary":"Clear outcome summary"}
+Rules:
+- Use exact element index "i" from the provided screen JSON whenever available.
+- Always press_enter after typing into a search bar if results haven't loaded yet.
+- If autoSend=false, ALWAYS return ask_user_confirm before tapping Send, Pay, Buy, or Delete.
+- Never repeat the exact same failed action more than twice; scroll or try a different node.
+""".trimIndent()
+
+        val res = automationOrchestrator.runGoalFlow(
+            appQuery = appQuery,
+            goal = goal,
+            autoSend = currentSettings.autoSendMessages,
+            showOverlay = currentSettings.floatingOverlayEnabled,
+            maxSteps = 12
+        ) { effGoal, screenJson, history ->
+            val userPrompt = buildString {
+                append("GOAL: ").append(effGoal).append("\n")
+                if (history.isNotEmpty()) {
+                    append("PREVIOUS STEPS:\n").append(history.takeLast(6).joinToString("\n")).append("\n")
+                }
+                append("CURRENT SCREEN JSON:\n").append(screenJson.take(5500))
+            }
+            val stepRes = aiClient.chat(
+                provider = effectiveProvider,
+                apiKey = apiKey,
+                systemPrompt = plannerSys,
+                history = listOf(ChatMessageEntity("agent", "agent", "user", userPrompt)),
+                routerMode = RouterMode.FAST,
+                freeModelsOnly = currentSettings.freeModelsOnly,
+                localOnly = currentSettings.localOnly,
+                maxTokensOverride = 280,
+                temperatureOverride = 0.1,
+                includeFormatInstruction = false
+            )
+            if (stepRes.ok) aiClient.parseFirstJsonObject(stepRes.text) else null
+        }
+
+        emitAssistantMessage(threadId, res.summary, sourceMode, "automation.universal", res.status)
     }
 
     /**

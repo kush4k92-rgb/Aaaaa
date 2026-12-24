@@ -72,6 +72,7 @@ fun JarvisNavGraph(
     val studioSpeechState by workspaceVm.speechState.collectAsStateWithLifecycle()
     val studioSpeechTranscript by workspaceVm.speechTranscript.collectAsStateWithLifecycle()
     val studioVoiceFallbackBanner by workspaceVm.voiceFallbackBanner.collectAsStateWithLifecycle()
+    val studioTtsProgress by workspaceVm.ttsProgress.collectAsStateWithLifecycle()
     val isRecordingAudio by workspaceVm.isRecordingAudio.collectAsStateWithLifecycle()
 
     val providers by settingsVm.providers.collectAsStateWithLifecycle()
@@ -178,6 +179,7 @@ fun JarvisNavGraph(
                 speechState = studioSpeechState,
                 speechTranscript = studioSpeechTranscript,
                 voiceFallbackBanner = studioVoiceFallbackBanner,
+                ttsProgress = studioTtsProgress,
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = { workspaceVm.disableLocalOnly() },
                 onUseLocalTtsFallback = { workspaceVm.enableLocalTtsFallback() },

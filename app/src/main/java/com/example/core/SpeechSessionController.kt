@@ -75,8 +75,9 @@ class SpeechSessionController(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     private val _state = MutableStateFlow(SessionVisualState.IDLE)
@@ -94,7 +95,19 @@ class SpeechSessionController(private val context: Context) {
     private val _voiceFallbackBanner = MutableStateFlow<String?>(null)
     val voiceFallbackBanner: StateFlow<String?> = _voiceFallbackBanner.asStateFlow()
 
-    private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
+    private val _ttsProgress = MutableStateFlow<String?>(null)
+    val ttsProgress: StateFlow<String?> = _ttsProgress.asStateFlow()
+
+    private val apiVoices = listOf(
+        VoiceOption("api_alloy", "Provider Voice • Alloy (Neutral)", "en-US", "FEMALE", isApiVoice = true),
+        VoiceOption("api_nova", "Provider Voice • Nova (Warm)", "en-US", "FEMALE", isApiVoice = true),
+        VoiceOption("api_onyx", "Provider Voice • Onyx (Deep)", "en-US", "MALE", isApiVoice = true),
+        VoiceOption("api_echo", "Provider Voice • Echo (Clear)", "en-US", "MALE", isApiVoice = true),
+        VoiceOption("api_Kore", "Gemini Voice • Kore (Clear)", "en-US", "FEMALE", isApiVoice = true),
+        VoiceOption("api_Charon", "Gemini Voice • Charon (Deep)", "en-US", "MALE", isApiVoice = true)
+    )
+
+    private val _availableVoices = MutableStateFlow<List<VoiceOption>>(apiVoices)
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
 
     private val _ttsReady = MutableStateFlow(false)
@@ -116,34 +129,42 @@ class SpeechSessionController(private val context: Context) {
     private var recordingFile: File? = null
     private var recognizer: SpeechRecognizer? = null
     private var onFinalTranscript: ((String) -> Unit)? = null
+    private var activeLanguageTag: String = ""
+    private var activeUseFgs: Boolean = false
+    private var recognizerRetryCount: Int = 0
     private var focusRequest: AudioFocusRequest? = null
+    private var liveVoiceClient: GeminiLiveVoiceClient? = null
 
+    @Volatile
+    private var playbackCancelled = false
     @Volatile
     private var lastFinalTranscript: String = ""
     @Volatile
     private var lastFinalTranscriptAtMs: Long = 0L
     @Volatile
     private var lastTtsFinishedAtMs: Long = 0L
-
-    private val apiVoices = listOf(
-        VoiceOption("api_alloy", "Provider Voice • Alloy (Neutral)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_nova", "Provider Voice • Nova (Warm)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_onyx", "Provider Voice • Onyx (Deep)", "en-US", "MALE", isApiVoice = true),
-        VoiceOption("api_echo", "Provider Voice • Echo (Clear)", "en-US", "MALE", isApiVoice = true),
-        VoiceOption("api_Kore", "Gemini Voice • Kore (Clear)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_Charon", "Gemini Voice • Charon (Deep)", "en-US", "MALE", isApiVoice = true)
-    )
+    @Volatile
+    internal var systemTtsInvokeCount: Int = 0
+    @Volatile
+    internal var systemTtsInitCount: Int = 0
 
     init {
-        initTts()
+        // ZERO unconditional Android TextToSpeech initialization!
+        // System TTS is initialized ONLY if the user explicitly enables Offline Local Android TTS.
+        _availableVoices.value = apiVoices
     }
 
-    private fun initTts() {
+    private fun ensureSystemTtsInitialized(onReady: (() -> Unit)? = null) {
+        if (tts != null) {
+            if (_ttsReady.value) onReady?.invoke()
+            return
+        }
+        systemTtsInitCount++
         runCatching {
             tts = TextToSpeech(context.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     _ttsReady.value = true
-                    loadProviderVoices()
+                    loadLocalSystemVoices()
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             stopRecognizerInternal()
@@ -165,12 +186,28 @@ class SpeechSessionController(private val context: Context) {
                             _audioLevel.value = 0f
                         }
                     })
+                    onReady?.invoke()
                 }
             }
         }
     }
 
-    private fun loadProviderVoices() {
+    /**
+     * Explicit shutdown of Android system TTS whenever offline fallback is disabled.
+     */
+    fun disableAndStopSystemTts() {
+        mainHandler.post {
+            runCatching {
+                tts?.stop()
+                tts?.shutdown()
+            }
+            tts = null
+            _ttsReady.value = false
+            _availableVoices.value = apiVoices
+        }
+    }
+
+    private fun loadLocalSystemVoices() {
         val engine = tts ?: return
         val voices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
         val priorityLocales = listOf("en", "hi", "bho")
@@ -252,16 +289,71 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun endSession() {
-        stopRecognizerInternal()
+        playbackCancelled = true
+        liveVoiceClient?.stop()
+        destroyRecognizerInternal()
         stopAudioRecording()
         stopAudioPlayback()
         abandonAudioFocus()
         runCatching { audioManager.isMicrophoneMute = false }
         _isMuted.value = false
         _partialTranscript.value = ""
+        _ttsProgress.value = null
         _audioLevel.value = 0f
         _state.value = SessionVisualState.ENDED
         JarvisSessionService.stopSession(context)
+    }
+
+    fun startLiveVoiceSession(
+        provider: ProviderProfileEntity,
+        apiKey: String,
+        voiceId: String,
+        systemInstruction: String = "You are JARVIS 2.0, a fast, natural multilingual voice assistant."
+    ): Boolean {
+        val modelLower = provider.modelId.lowercase(Locale.ROOT)
+        val isLive = (provider.protocol == "gemini" && (modelLower.contains("native-audio") || modelLower.contains("live"))) ||
+            (provider.protocol == "openai_compat" && modelLower.contains("realtime"))
+        if (!isLive || apiKey.isBlank()) return false
+
+        stopRecognizerInternal()
+        stopAudioPlayback()
+        requestAudioFocus()
+        JarvisSessionService.startVoiceSession(context)
+
+        val client = liveVoiceClient ?: GeminiLiveVoiceClient(
+            onStateChanged = { status, isSpeaking, isError ->
+                mainHandler.post {
+                    _ttsProgress.value = status
+                    _state.value = when {
+                        isError -> SessionVisualState.ERROR
+                        isSpeaking -> SessionVisualState.SPEAKING
+                        else -> SessionVisualState.LISTENING
+                    }
+                    if (isError) _lastError.value = status
+                }
+            },
+            onTranscript = { text ->
+                mainHandler.post { _partialTranscript.value = text }
+            }
+        ).also { liveVoiceClient = it }
+
+        val cleanVoice = voiceId.removePrefix("api_").ifBlank {
+            if (provider.protocol == "gemini") "Kore" else "nova"
+        }
+        if (provider.protocol == "gemini") {
+            client.startGeminiLive(provider.modelId, apiKey, cleanVoice, systemInstruction)
+        } else {
+            client.startOpenAiRealtime(provider.modelId, apiKey, cleanVoice)
+        }
+        return true
+    }
+
+    fun stopLiveVoiceSession() {
+        liveVoiceClient?.stop()
+        _ttsProgress.value = null
+        if (_state.value == SessionVisualState.LISTENING || _state.value == SessionVisualState.SPEAKING) {
+            _state.value = SessionVisualState.IDLE
+        }
     }
 
     fun onPermissionRevoked() {
@@ -272,48 +364,73 @@ class SpeechSessionController(private val context: Context) {
 
     fun startListening(languageTag: String, useForegroundService: Boolean = false, onResult: (String) -> Unit) {
         mainHandler.post {
-            if (_state.value == SessionVisualState.SPEAKING) {
+            if (liveVoiceClient?.isActive == true) {
+                liveVoiceClient?.bargeInInterrupt()
+                return@post
+            }
+            activeLanguageTag = languageTag
+            activeUseFgs = useForegroundService
+            onFinalTranscript = onResult
+            recognizerRetryCount = 0
+
+            val wasSpeaking = _state.value == SessionVisualState.SPEAKING || mediaPlayer?.isPlaying == true || audioTrack != null
+            if (wasSpeaking) {
+                playbackCancelled = true
                 stopAudioPlayback()
             }
-            if (_isMuted.value) {
-                _state.value = SessionVisualState.PAUSED
-                _lastError.value = "Microphone is muted. Unmute to listen."
-                return@post
+            val elapsedSincePlayback = System.currentTimeMillis() - lastTtsFinishedAtMs
+            val cooldownMs = when {
+                wasSpeaking -> 180L
+                elapsedSincePlayback in 0..150L -> 150L - elapsedSincePlayback
+                else -> 0L
             }
-            onFinalTranscript = onResult
-            _lastError.value = null
-            _partialTranscript.value = ""
-
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                _state.value = SessionVisualState.ERROR
-                _lastError.value = "Speech recognition service unavailable on this device."
-                return@post
+            if (cooldownMs > 0L) {
+                mainHandler.postDelayed({ startListeningSerialized(languageTag, useForegroundService) }, cooldownMs)
+            } else {
+                startListeningSerialized(languageTag, useForegroundService)
             }
+        }
+    }
 
-            requestAudioFocus()
-            if (useForegroundService) {
-                JarvisSessionService.startVoiceSession(context)
-            }
+    private fun startListeningSerialized(languageTag: String, useForegroundService: Boolean) {
+        if (_isMuted.value) {
+            _state.value = SessionVisualState.PAUSED
+            _lastError.value = "Microphone is muted. Unmute to listen."
+            return
+        }
+        _lastError.value = null
+        _partialTranscript.value = ""
 
-            runCatching {
-                if (recognizer == null) {
-                    recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-                        setRecognitionListener(createListener())
-                    }
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            _state.value = SessionVisualState.ERROR
+            _lastError.value = "Speech recognition service unavailable on this device."
+            return
+        }
+
+        requestAudioFocus()
+        if (useForegroundService) {
+            JarvisSessionService.startVoiceSession(context)
+        }
+
+        runCatching {
+            if (recognizer == null) {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                    setRecognitionListener(createListener())
                 }
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    if (languageTag.isNotBlank()) {
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-                    }
-                }
-                _state.value = SessionVisualState.LISTENING
-                recognizer?.startListening(intent)
-            }.onFailure { e ->
-                _state.value = SessionVisualState.ERROR
-                _lastError.value = e.localizedMessage ?: "Failed to start microphone."
             }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                if (languageTag.isNotBlank()) {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                }
+            }
+            _state.value = SessionVisualState.LISTENING
+            recognizer?.startListening(intent)
+        }.onFailure { e ->
+            destroyRecognizerInternal()
+            _state.value = SessionVisualState.ERROR
+            _lastError.value = e.localizedMessage ?: "Failed to start microphone."
         }
     }
 
@@ -330,6 +447,12 @@ class SpeechSessionController(private val context: Context) {
     private fun stopRecognizerInternal() {
         runCatching { recognizer?.stopListening() }
         runCatching { recognizer?.cancel() }
+    }
+
+    private fun destroyRecognizerInternal() {
+        runCatching { recognizer?.cancel() }
+        runCatching { recognizer?.destroy() }
+        recognizer = null
     }
 
     /**
@@ -529,8 +652,51 @@ class SpeechSessionController(private val context: Context) {
     }
 
     /**
+     * Splits long TTS scripts into natural sentence/paragraph chunks (<= [maxChunkChars]) so
+     * synthesis starts in ~1-2s and never hangs on long Audio Studio scripts.
+     */
+    internal fun splitIntoTtsChunks(text: String, maxChunkChars: Int = 380): List<String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (clean.length <= maxChunkChars) return listOf(clean)
+
+        val sentences = clean.split(Regex("(?<=[.!?।\\n])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val chunks = mutableListOf<String>()
+        val buf = StringBuilder()
+
+        for (sentence in sentences) {
+            if (sentence.length > maxChunkChars) {
+                if (buf.isNotEmpty()) {
+                    chunks.add(buf.toString().trim())
+                    buf.clear()
+                }
+                var start = 0
+                while (start < sentence.length) {
+                    val end = (start + maxChunkChars).coerceAtMost(sentence.length)
+                    chunks.add(sentence.substring(start, end).trim())
+                    start = end
+                }
+            } else if (buf.length + sentence.length + 1 > maxChunkChars) {
+                if (buf.isNotEmpty()) {
+                    chunks.add(buf.toString().trim())
+                    buf.clear()
+                }
+                buf.append(sentence)
+            } else {
+                if (buf.isNotEmpty()) buf.append(' ')
+                buf.append(sentence)
+            }
+        }
+        if (buf.isNotEmpty()) chunks.add(buf.toString().trim())
+        return chunks
+    }
+
+    /**
      * Speaks text strictly using the user's configured AI provider unless [useLocalFallbackOnly] is true.
-     * Reports explicit errors instead of silently switching to Android TTS.
+     * NEVER silently falls back to Android system TTS.
+     * Splits scripts > 380 chars into sequential chunks with visible progress ("Chunk 1/4...").
      */
     suspend fun speakWithResult(
         text: String,
@@ -540,11 +706,13 @@ class SpeechSessionController(private val context: Context) {
         languageTag: String = "",
         activeProvider: ProviderProfileEntity? = null,
         apiKey: String? = null,
-        useLocalFallbackOnly: Boolean = false
+        useLocalFallbackOnly: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val clean = text.trim()
         if (clean.isEmpty()) return@withContext false to "Enter text to speak."
 
+        playbackCancelled = false
         mainHandler.post { stopRecognizerInternal() }
 
         if (useLocalFallbackOnly) {
@@ -552,42 +720,66 @@ class SpeechSessionController(private val context: Context) {
             return@withContext true to "Speaking via local Android TTS."
         }
 
+        // Ensure Android system TTS is strictly muted/stopped when AI API voice is requested
+        disableAndStopSystemTts()
+
         if (activeProvider == null) {
             val msg = "No AI provider configured. Open Settings → AI Providers or enable Local Android TTS."
-            mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+            mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = true) }
             return@withContext false to msg
         }
 
         val cleanKey = apiKey.orEmpty().trim()
         if (cleanKey.isEmpty() && !activeProvider.baseUrl.contains("localhost") && !activeProvider.baseUrl.contains("127.0.0.1")) {
             val msg = "API key missing for ${activeProvider.name}. Add it in Settings → AI Providers or enable Local Android TTS."
-            mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+            mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = true) }
             return@withContext false to msg
         }
 
-        return@withContext when (activeProvider.protocol) {
-            "openai_compat" -> {
-                val apiVoice = voiceId.removePrefix("api_").takeIf {
-                    it in setOf("alloy", "nova", "onyx", "echo", "shimmer", "fable")
-                } ?: "nova"
-                playOpenAiCompatTts(activeProvider.baseUrl, cleanKey, apiVoice, clean, rate)
+        val chunks = splitIntoTtsChunks(clean, maxChunkChars = 380)
+        var lastResult: Pair<Boolean, String> = true to "Done"
+        for ((idx, chunk) in chunks.withIndex()) {
+            if (playbackCancelled) {
+                _ttsProgress.value = null
+                return@withContext false to "Playback stopped."
             }
-            "gemini" -> {
-                val geminiVoice = voiceId.removePrefix("api_").takeIf {
-                    it in setOf("Kore", "Charon", "Aoede", "Puck", "Fenrir")
-                } ?: "Kore"
-                playGeminiNativeAudioTts(activeProvider.baseUrl, activeProvider.modelId, cleanKey, geminiVoice, clean)
+            if (chunks.size > 1) {
+                val p = "Chunk ${idx + 1}/${chunks.size}..."
+                _ttsProgress.value = p
+                onProgress?.invoke(p)
+            } else {
+                _ttsProgress.value = null
             }
-            else -> {
-                val msg = "${activeProvider.vendor} does not provide a direct TTS endpoint. Configure OpenAI/Gemini or turn on Local Android TTS."
-                mainHandler.post { setState(SessionVisualState.ERROR, msg) }
-                false to msg
+            lastResult = when (activeProvider.protocol) {
+                "openai_compat" -> {
+                    val apiVoice = voiceId.removePrefix("api_").takeIf {
+                        it in setOf("alloy", "nova", "onyx", "echo", "shimmer", "fable")
+                    } ?: "nova"
+                    playOpenAiCompatTts(activeProvider.baseUrl, cleanKey, apiVoice, chunk, rate)
+                }
+                "gemini" -> {
+                    val geminiVoice = voiceId.removePrefix("api_").takeIf {
+                        it in setOf("Kore", "Charon", "Aoede", "Puck", "Fenrir")
+                    } ?: "Kore"
+                    playGeminiNativeAudioTts(activeProvider.baseUrl, activeProvider.modelId, cleanKey, geminiVoice, chunk)
+                }
+                else -> {
+                    val msg = "${activeProvider.vendor} does not provide a direct TTS endpoint. Configure OpenAI/Gemini or turn on Local Android TTS."
+                    mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = true) }
+                    false to msg
+                }
             }
+            if (!lastResult.first) break
         }
+        _ttsProgress.value = null
+        return@withContext if (lastResult.first && chunks.size > 1) {
+            true to "Finished speaking ${chunks.size} audio chunks."
+        } else lastResult
     }
 
     /**
      * Convenience fire-and-forget speak used by Chat auto-speak and Settings voice preview.
+     * STRICT GUARANTEE: NEVER falls back to Android system TTS when [useLocalFallbackOnly] is false.
      */
     fun speak(
         text: String,
@@ -604,31 +796,36 @@ class SpeechSessionController(private val context: Context) {
 
         mainHandler.post { stopRecognizerInternal() }
 
-        val shouldUseProvider = !useLocalFallbackOnly &&
-            activeProvider != null &&
-            (activeProvider.protocol == "openai_compat" || activeProvider.protocol == "gemini") &&
-            (!apiKey.isNullOrBlank() || activeProvider.baseUrl.contains("localhost") || activeProvider.baseUrl.contains("127.0.0.1"))
-
-        if (shouldUseProvider) {
-            scope.launch {
-                val (ok, msg) = speakWithResult(
-                    text = clean,
-                    voiceId = voiceId,
-                    rate = rate,
-                    pitch = pitch,
-                    languageTag = languageTag,
-                    activeProvider = activeProvider,
-                    apiKey = apiKey,
-                    useLocalFallbackOnly = false
-                )
-                if (!ok) {
-                    _lastError.value = msg
-                }
-            }
+        if (useLocalFallbackOnly) {
+            speakViaSystemTts(clean, voiceId, rate, pitch, languageTag)
             return
         }
 
-        speakViaSystemTts(clean, voiceId, rate, pitch, languageTag)
+        val shouldUseProvider = activeProvider != null &&
+            (activeProvider.protocol == "openai_compat" || activeProvider.protocol == "gemini") &&
+            (!apiKey.isNullOrBlank() || activeProvider.baseUrl.contains("localhost") || activeProvider.baseUrl.contains("127.0.0.1"))
+
+        if (!shouldUseProvider) {
+            val msg = "AI Voice API not configured for this provider. Add an API key in Settings → AI Providers or turn on Local Android TTS."
+            mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = true) }
+            return
+        }
+
+        scope.launch {
+            val (ok, msg) = speakWithResult(
+                text = clean,
+                voiceId = voiceId,
+                rate = rate,
+                pitch = pitch,
+                languageTag = languageTag,
+                activeProvider = activeProvider,
+                apiKey = apiKey,
+                useLocalFallbackOnly = false
+            )
+            if (!ok) {
+                _lastError.value = msg
+            }
+        }
     }
 
     private fun playOpenAiCompatTts(
@@ -670,6 +867,8 @@ class SpeechSessionController(private val context: Context) {
                 }
                 val tempAudio = File(context.cacheDir, "jarvis_tts_${System.currentTimeMillis()}.mp3")
                 tempAudio.writeBytes(bytes)
+                val doneLatch = java.util.concurrent.CountDownLatch(1)
+                var playError: String? = null
                 mainHandler.post {
                     runCatching {
                         stopAudioPlayback()
@@ -681,10 +880,13 @@ class SpeechSessionController(private val context: Context) {
                                 lastTtsFinishedAtMs = System.currentTimeMillis()
                                 runCatching { tempAudio.delete() }
                                 if (_state.value == SessionVisualState.SPEAKING) _state.value = SessionVisualState.IDLE
+                                doneLatch.countDown()
                             }
                             setOnErrorListener { _, _, _ ->
                                 runCatching { tempAudio.delete() }
+                                playError = "Failed to play TTS audio."
                                 latchFatalVoiceError("Failed to play TTS audio.")
+                                doneLatch.countDown()
                                 true
                             }
                             prepare()
@@ -692,10 +894,19 @@ class SpeechSessionController(private val context: Context) {
                         }
                     }.onFailure { e ->
                         runCatching { tempAudio.delete() }
-                        latchFatalVoiceError(e.localizedMessage ?: "Audio playback failed.")
+                        playError = e.localizedMessage ?: "Audio playback failed."
+                        latchFatalVoiceError(playError!!)
+                        doneLatch.countDown()
                     }
                 }
-                true to "Playing provider audio ($voice)..."
+                // Wait for chunk completion (or cancellation) up to 30s so next chunk doesn't clip this one
+                var waitedMs = 0L
+                while (waitedMs < 30_000L && !playbackCancelled) {
+                    if (doneLatch.await(200L, TimeUnit.MILLISECONDS)) break
+                    waitedMs += 200L
+                }
+                if (playError != null) false to playError!!
+                else true to "Played provider audio ($voice)."
             }
         }.getOrElse { e ->
             val msg = "Provider TTS failed: ${e.localizedMessage ?: "network error"}"
@@ -852,21 +1063,30 @@ class SpeechSessionController(private val context: Context) {
         pitch: Float,
         languageTag: String
     ) {
-        val engine = tts ?: return
-        if (!_ttsReady.value) return
-        mainHandler.post {
-            runCatching {
-                val chosen = _availableVoices.value.firstOrNull { !it.isApiVoice && it.id == voiceId }?.rawVoice
-                if (chosen != null) {
-                    engine.voice = chosen
-                } else if (languageTag.isNotBlank()) {
-                    engine.language = Locale.forLanguageTag(languageTag)
+        systemTtsInvokeCount++
+        val dispatch: () -> Unit = {
+            val engine = tts
+            if (engine != null && _ttsReady.value) {
+                mainHandler.post {
+                    runCatching {
+                        val chosen = _availableVoices.value.firstOrNull { !it.isApiVoice && it.id == voiceId }?.rawVoice
+                        if (chosen != null) {
+                            engine.voice = chosen
+                        } else if (languageTag.isNotBlank()) {
+                            engine.language = Locale.forLanguageTag(languageTag)
+                        }
+                        engine.setSpeechRate(rate.coerceIn(0.6f, 1.8f))
+                        engine.setPitch(pitch.coerceIn(0.6f, 1.6f))
+                        _state.value = SessionVisualState.SPEAKING
+                        engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+                    }
                 }
-                engine.setSpeechRate(rate.coerceIn(0.6f, 1.8f))
-                engine.setPitch(pitch.coerceIn(0.6f, 1.6f))
-                _state.value = SessionVisualState.SPEAKING
-                engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
             }
+        }
+        if (tts == null || !_ttsReady.value) {
+            ensureSystemTtsInitialized(onReady = dispatch)
+        } else {
+            dispatch()
         }
     }
 
@@ -886,8 +1106,11 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun stopSpeaking() {
+        playbackCancelled = true
         mainHandler.post {
+            liveVoiceClient?.bargeInInterrupt()
             stopAudioPlayback()
+            _ttsProgress.value = null
             if (_state.value == SessionVisualState.SPEAKING) {
                 _state.value = SessionVisualState.INTERRUPTED
             }
@@ -896,23 +1119,28 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun interrupt() {
+        playbackCancelled = true
         mainHandler.post {
+            liveVoiceClient?.bargeInInterrupt()
             stopRecognizerInternal()
             releaseRecorder()
             stopAudioPlayback()
+            _ttsProgress.value = null
             _state.value = SessionVisualState.INTERRUPTED
             _audioLevel.value = 0f
         }
     }
 
     fun release() {
+        playbackCancelled = true
         mainHandler.post {
-            runCatching { recognizer?.destroy() }
+            liveVoiceClient?.stop()
+            liveVoiceClient = null
+            destroyRecognizerInternal()
             releaseRecorder()
             stopAudioPlayback()
             runCatching { tts?.shutdown() }
             abandonAudioFocus()
-            recognizer = null
             tts = null
         }
     }
@@ -949,8 +1177,49 @@ class SpeechSessionController(private val context: Context) {
         return dup
     }
 
+    internal fun handleRecognizerError(error: Int, allowRetry: Boolean = true) {
+        if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+            destroyRecognizerInternal()
+            if (allowRetry && recognizerRetryCount < 1) {
+                recognizerRetryCount++
+                _lastError.value = null
+                _state.value = SessionVisualState.IDLE
+                _audioLevel.value = 0f
+                mainHandler.postDelayed({
+                    if (_state.value != SessionVisualState.SPEAKING && _state.value != SessionVisualState.ENDED) {
+                        startListeningSerialized(activeLanguageTag, activeUseFgs)
+                    }
+                }, 250L)
+                return
+            }
+        }
+        val msg = when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
+            SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap reactor to retry."
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
+            SpeechRecognizer.ERROR_NETWORK -> "Network required for speech recognition."
+            SpeechRecognizer.ERROR_CLIENT -> "Voice recognizer reset. Tap mic to try again."
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer busy. Tap mic to try again."
+            else -> "Voice input error ($error)."
+        }
+        _state.value = if (
+            error == SpeechRecognizer.ERROR_NO_MATCH ||
+            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+            error == SpeechRecognizer.ERROR_CLIENT ||
+            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+        ) {
+            SessionVisualState.IDLE
+        } else {
+            SessionVisualState.ERROR
+        }
+        _lastError.value = msg
+        _audioLevel.value = 0f
+    }
+
     private fun createListener() = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            recognizerRetryCount = 0
             if (_state.value != SessionVisualState.SPEAKING) {
                 _state.value = SessionVisualState.LISTENING
             }
@@ -978,24 +1247,11 @@ class SpeechSessionController(private val context: Context) {
         }
 
         override fun onError(error: Int) {
-            val msg = when (error) {
-                SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
-                SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap reactor to retry."
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
-                SpeechRecognizer.ERROR_NETWORK -> "Network required for speech recognition."
-                else -> "Voice input error ($error)."
-            }
-            _state.value = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                SessionVisualState.IDLE
-            } else {
-                SessionVisualState.ERROR
-            }
-            _lastError.value = msg
-            _audioLevel.value = 0f
+            handleRecognizerError(error, allowRetry = true)
         }
 
         override fun onResults(results: Bundle?) {
+            recognizerRetryCount = 0
             val now = System.currentTimeMillis()
             if (now - lastTtsFinishedAtMs < 350L || _state.value == SessionVisualState.SPEAKING) {
                 return

@@ -9,6 +9,7 @@ sealed class NluIntent {
     data class QuestionOnly(val rawText: String, val detectedLanguage: String) : NluIntent()
     data class SelectReferent(val index: Int, val resolvedItem: String) : NluIntent()
     data class OpenApp(val appQuery: String, val actionQuery: String? = null) : NluIntent()
+    data class AppAutomation(val appQuery: String, val goal: String, val rawCommand: String) : NluIntent()
     data class SendMessage(val appQuery: String, val contactName: String, val messageText: String) : NluIntent()
     data class CallContact(val contactName: String) : NluIntent()
     data class ToggleTorch(val enable: Boolean) : NluIntent()
@@ -61,18 +62,36 @@ object MultilingualNlu {
     )
 
     private val devanagariAppAliases = mapOf(
+        "गूगल प्ले स्टोर" to "play store",
+        "गूगल प्ले" to "play store",
+        "प्ले स्टोर" to "play store",
+        "प्लेस्टोर" to "play store",
         "यूट्यूब" to "youtube",
         "यू ट्यूब" to "youtube",
         "व्हाट्सएप" to "whatsapp",
         "व्हाट्सऐप" to "whatsapp",
         "वाट्सएप" to "whatsapp",
+        "वॉट्सऐप" to "whatsapp",
+        "इंस्टाग्राम" to "instagram",
+        "इंस्टा" to "instagram",
+        "टेलीग्राम" to "telegram",
+        "फेसबुक" to "facebook",
+        "स्पॉटिफाई" to "spotify",
         "कैमरा" to "camera",
         "कैलकुलेटर" to "calculator",
+        "गूगल मैप्स" to "maps",
+        "गूगल क्रोम" to "chrome",
         "गूगल" to "google",
         "क्रोम" to "chrome",
         "जीमेल" to "gmail",
         "मैप्स" to "maps",
-        "सेटिंग्स" to "settings"
+        "सेटिंग्स" to "settings",
+        "फाइल मैनेजर" to "files",
+        "फ़ाइल मैनेजर" to "files",
+        "फाइल" to "files",
+        "फ़ाइल" to "files",
+        "मैसेज" to "messages",
+        "डायलर" to "phone"
     )
 
     private val romanAliasNorm = mapOf(
@@ -86,34 +105,70 @@ object MultilingualNlu {
         "whtsp" to "whatsapp",
         "whatsap" to "whatsapp",
         "watsapp" to "whatsapp",
+        "watsap" to "whatsapp",
         "wathapp" to "whatsapp",
         "whastapp" to "whatsapp",
+        "whasapp" to "whatsapp",
+        "whatapp" to "whatsapp",
         "whats app" to "whatsapp",
         "whatsup" to "whatsapp",
         "wathap" to "whatsapp",
+        "playstore" to "play store",
+        "play stor" to "play store",
+        "playstoe" to "play store",
+        "googleplay" to "play store",
+        "google play" to "play store",
+        "google play store" to "play store",
+        "gplay" to "play store",
         "calc" to "calculator",
         "cam" to "camera",
         "insta" to "instagram",
         "instgram" to "instagram",
         "fb" to "facebook",
         "tele" to "telegram",
-        "telgram" to "telegram"
+        "telgram" to "telegram",
+        "filemanager" to "files",
+        "file manager" to "files",
+        "chr" to "chrome"
+    )
+
+    private val leadingFillers = setOf(
+        "ko", "se", "pe", "par", "per", "mein", "me", "to", "on", "in",
+        "karke", "kar", "do", "karo", "bhejo", "bhej", "wala", "wali", "wale",
+        "jara", "zara", "please", "pls", "bhai", "yaar", "ek", "and", "aur", "then",
+        "जरा", "को", "से", "पर", "पे", "में", "करके", "वाला", "वाली", "वाले", "ओपन", "खोलकर"
+    )
+
+    private val trailingFillers = setOf(
+        "ko", "se", "pe", "par", "per", "mein", "me",
+        "karke", "kar", "do", "karo", "bhejo", "bhej", "send", "wala", "wali", "wale",
+        "message", "msg", "text", "sms", "please", "pls", "jara", "zara",
+        "जरा", "को", "से", "पर", "पे", "में", "करके", "करो", "भेजो", "कर", "दो", "मैसेज", "मेसेज", "संदेश", "वाला"
     )
 
     private val sendMessageRegex = listOf(
-        // e.g. "open wathapp Vinay He message karo" / "open whatsapp Rahul Hello msg karo"
-        Regex("^(?:open|launch|start|kholo)\\s+(\\S+)\\s+([A-Za-z][A-Za-z0-9]*)\\s+(.+?)\\s+(?:message|msg|text)\\s+(?:karo|bhejo|send karo|send|kar do|bhej do)$", RegexOption.IGNORE_CASE),
-        // e.g. "whatsapp par Vinay ko He message karo" / "whatsapp pe Rahul ko Hello bhejo"
-        Regex("^(\\S+)\\s+(?:par|pe|per|mein|me|on|in)\\s+([A-Za-z][A-Za-z0-9]*)\\s+(?:ko|to)\\s+(.+?)\\s+(?:message|msg|text)\\s+(?:karo|bhejo|send karo|send|kar do|bhej do)$", RegexOption.IGNORE_CASE),
-        // e.g. "send message to Vinay on whatsapp saying Hello"
-        Regex("^(?:send|message|msg|text)\\s+(?:a\\s+)?(?:message|msg|text)?\\s*(?:to\\s+)?([A-Za-z][A-Za-z0-9]*)\\s+(?:on|via|in)\\s+(\\S+)\\s+(?:saying|text|:)?\\s*(.+)$", RegexOption.IGNORE_CASE),
-        // e.g. "Vinay ko whatsapp par He message karo"
-        Regex("^([A-Za-z][A-Za-z0-9]*)\\s+ko\\s+(\\S+)\\s+(?:par|pe|per|mein|me)\\s+(.+?)\\s+(?:message|msg|text|bhejo|karo|send)(?:\\s+(?:karo|bhejo|kar do))?$", RegexOption.IGNORE_CASE)
+        // 0: "open wathapp Vinay ko hello message karo" / "open whatsapp Rahul Hello msg karo"
+        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(\\S+)\\s+(?:and\\s+|aur\\s+|karke\\s+|करके\\s+)?([^\\s,]+)\\s+(?:ko\\s+|to\\s+|को\\s+)?(.+?)\\s+(?:message|msg|text|sms|मैसेज|मेसेज|संदेश)(?:\\s+(?:karo|bhejo|send\\s+karo|send|kar\\s+do|bhej\\s+do|करो|भेजो|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
+        // 1: "whatsapp open karke Vinay ko hello message karo" / "व्हाट्सएप ओपन करके विनय को हेलो मैसेज करो" / "whatsapp par Vinay ko Hello bhejo"
+        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|khol\\s+karke|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:message|msg|text|sms|मैसेज|मेसेज|संदेश)(?:\\s+(?:karo|bhejo|send\\s+karo|send|kar\\s+do|bhej\\s+do|करो|भेजो|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
+        // 2: "send message to Vinay on whatsapp saying Hello"
+        Regex("^(?:send|message|msg|text)\\s+(?:a\\s+)?(?:message|msg|text)?\\s*(?:to\\s+)?([^\\s,]+)\\s+(?:on|via|in)\\s+(.+?)\\s+(?:saying|text|:)\\s*(.+)$", RegexOption.IGNORE_CASE),
+        // 3: "Vinay ko whatsapp par hello message karo" / "विनय को व्हाट्सएप पर हेलो मैसेज करो"
+        Regex("^([^\\s,]+)\\s+(?:ko|को)\\s+(.+?)\\s+(?:par|pe|per|mein|me|पर|में|पे)\\s+(.+?)\\s+(?:message|msg|text|sms|bhejo|karo|send|मैसेज|मेसेज|संदेश|भेजो|करो)(?:\\s+(?:karo|bhejo|kar\\s+do|bhej\\s+do|करो|भेजो|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
+        // 4: "whatsapp open karke Vinay ko hello bhejo" (no explicit "message" word)
+        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|ओपन\\s+करके|खोल\\s*कर|खोलकर|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:bhejo|bhej\\s+do|send\\s+karo|भेजो|भेज\\s+दो)$", RegexOption.IGNORE_CASE)
     )
 
     private val callContactRegex = listOf(
-        Regex("^(?:call|dial|phone)\\s+([A-Za-z][A-Za-z0-9 ]{1,28})$", RegexOption.IGNORE_CASE),
-        Regex("^([A-Za-z][A-Za-z0-9 ]{1,28})\\s+ko\\s+(?:call|phone)\\s+(?:karo|lagao|kar do)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:call|dial|phone|कॉल|फोन)\\s+([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{1,28})$", RegexOption.IGNORE_CASE),
+        Regex("^([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{1,28})\\s+(?:ko|को)\\s+(?:call|phone|कॉल|फोन)\\s+(?:karo|lagao|kar\\s+do|करो|लगाओ|कर\\s+दो)$", RegexOption.IGNORE_CASE)
+    )
+
+    private val appAutomationRegex = listOf(
+        // "<app> open karke <goal>" / "Play Store open karke free fire India game ko download karo" / "प्ले स्टोर ओपन करके फ्री फायर डाउनलोड करो"
+        Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|open\\s+kar|khol\\s*kar|kholke|khol\\s+karke|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के)\\s+(.+)$", RegexOption.IGNORE_CASE),
+        // "open <app> and/aur/then <multi-step goal>"
+        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(play\\s*store|google\\s*play|प्ले\\s*स्टोर|youtube|yt|यूट्यूब|spotify|chrome|क्रोम|google|गूगल|instagram|insta|maps|music|whatsapp|wathapp|whatsap|व्हाट्सएप|wa|telegram|browser|settings|सेटिंग्स|files|file\\s*manager|gmail|जीमेल)\\s+(?:and|aur|then|karke|करके|par|pe|mein|me|on|in|पर|में|पे)\\s+(.+)$", RegexOption.IGNORE_CASE)
     )
 
     private val openAppRegex = listOf(
@@ -123,9 +178,9 @@ object MultilingualNlu {
 
     private val compoundAppActionRegex = listOf(
         // e.g. "YouTube par short video chalao" / "YouTube pe lo-fi music play karo" / "YouTube me cricket search karo"
-        Regex("^(.+?)\\s+(?:par|pe|per|mein|me|on|in|पर|में)\\s+(.+?)\\s+(?:chalao|chala do|bajao|play karo|play|search karo|dhundho|dikhao|dekhna|kholo|चलाओ|सर्च करो|दिखाओ|बजाओ)$", RegexOption.IGNORE_CASE),
+        Regex("^(.+?)\\s+(?:par|pe|per|mein|me|on|in|पर|में|पे)\\s+(.+?)\\s+(?:chalao|chala do|bajao|play karo|play|search karo|dhundho|dikhao|dekhna|kholo|download karo|install karo|download|install|चलाओ|सर्च करो|दिखाओ|बजाओ|डाउनलोड करो|इंस्टॉल करो)$", RegexOption.IGNORE_CASE),
         // e.g. "open YouTube and play short video" / "open YouTube play short video" / "open YouTube search lo-fi"
-        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(youtube|yt|यूट्यूब|spotify|chrome|google|instagram|insta|maps|music|whatsapp|wa|telegram|browser)(?:\\s+(?:and|aur|,|then|par|pe|on|in))?\\s+(?:play|search|watch|find|open|show|chalao|dikhao|bajao|dhundho)?\\s*(.+)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(youtube|yt|यूट्यूब|spotify|chrome|क्रोम|google|instagram|insta|maps|music|whatsapp|wa|telegram|browser|play\\s*store|प्ले\\s*स्टोर)(?:\\s+(?:and|aur|,|then|par|pe|on|in))?\\s+(?:play|search|watch|find|open|show|download|install|chalao|dikhao|bajao|dhundho)?\\s*(.+)$", RegexOption.IGNORE_CASE)
     )
 
     private val taskRegex = listOf(
@@ -183,14 +238,51 @@ object MultilingualNlu {
     }
 
     fun normalizeAppQuery(raw: String): String {
-        var cleaned = raw.trim().trimEnd('.', '?', '!', '।')
+        var cleaned = raw.trim().trimEnd('.', '?', '!', '।', ',')
+            .replace(Regex("\\s+"), " ")
         devanagariAppAliases.forEach { (dev, latin) ->
             if (cleaned.contains(dev)) {
                 cleaned = cleaned.replace(dev, latin)
             }
         }
+        cleaned = stripFillerParticles(cleaned)
         val lower = cleaned.lowercase(Locale.ROOT)
         return romanAliasNorm[lower] ?: lower
+    }
+
+    fun stripFillerParticles(raw: String): String {
+        val tokens = raw.trim()
+            .trim('"', '\'', '“', '”', '.', ',', '!', '?', '।')
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .toMutableList()
+        while (tokens.isNotEmpty() && tokens.first().lowercase(Locale.ROOT) in leadingFillers) {
+            tokens.removeAt(0)
+        }
+        while (tokens.isNotEmpty() && tokens.last().lowercase(Locale.ROOT) in trailingFillers) {
+            tokens.removeAt(tokens.lastIndex)
+        }
+        return tokens.joinToString(" ").trim()
+    }
+
+    /**
+     * Heuristic detecting multi-step, broken-language, or action-heavy Hindi/Hinglish/English
+     * commands that should consult the lightweight LLM JSON intent parser before plain chat.
+     */
+    fun looksLikeActionRequest(rawInput: String): Boolean {
+        val lower = rawInput.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty()) return false
+        if (negationPatterns.any { it.containsMatchIn(rawInput) }) return false
+        if (quoteTranslationPatterns.any { it.containsMatchIn(rawInput) }) return false
+        if (questionPatterns.any { it.containsMatchIn(rawInput) }) return false
+        val actionHints = listOf(
+            "download", "install", "uninstall", "click", "tap", "scroll", "type", "send", "message",
+            "msg", "call", "sms", "open", "kholo", "khol", "karke", "bhejo", "karo", "kar do",
+            "brightness", "volume", "rotate", "dnd", "notification", "wifi", "bluetooth",
+            "play store", "playstore", "whatsapp", "wathapp", "youtube", "chrome", "settings",
+            "डाउनलोड", "इंस्टॉल", "ओपन", "खोल", "करके", "भेजो", "मैसेज", "कॉल", "प्ले स्टोर", "व्हाट्सएप"
+        )
+        return actionHints.any { lower.contains(it) }
     }
 
     fun parse(rawInput: String, nowMs: Long = System.currentTimeMillis()): NluIntent {
@@ -290,35 +382,44 @@ object MultilingualNlu {
             }
         }
 
-        // 11b. Compound Messaging Intent (e.g. "open wathapp Vinay He message karo")
+        // 11b. Compound Messaging Intent (Latin + Devanagari + Hinglish + typos)
+        // Must run BEFORE generic app automation so "whatsapp open karke Vinay ko hello message karo" extracts SendMessage cleanly.
         sendMessageRegex[0].find(text)?.let { m ->
             val app = normalizeAppQuery(m.groupValues[1])
-            val contact = m.groupValues[2].trim()
-            val msg = m.groupValues[3].trim()
+            val contact = stripFillerParticles(m.groupValues[2])
+            val msg = stripFillerParticles(m.groupValues[3])
             if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
                 return NluIntent.SendMessage(app, contact, msg)
             }
         }
         sendMessageRegex[1].find(text)?.let { m ->
             val app = normalizeAppQuery(m.groupValues[1])
-            val contact = m.groupValues[2].trim()
-            val msg = m.groupValues[3].trim()
+            val contact = stripFillerParticles(m.groupValues[2])
+            val msg = stripFillerParticles(m.groupValues[3])
             if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
                 return NluIntent.SendMessage(app, contact, msg)
             }
         }
         sendMessageRegex[2].find(text)?.let { m ->
-            val contact = m.groupValues[1].trim()
+            val contact = stripFillerParticles(m.groupValues[1])
             val app = normalizeAppQuery(m.groupValues[2])
-            val msg = m.groupValues[3].trim()
+            val msg = stripFillerParticles(m.groupValues[3])
             if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
                 return NluIntent.SendMessage(app, contact, msg)
             }
         }
         sendMessageRegex[3].find(text)?.let { m ->
-            val contact = m.groupValues[1].trim()
+            val contact = stripFillerParticles(m.groupValues[1])
             val app = normalizeAppQuery(m.groupValues[2])
-            val msg = m.groupValues[3].trim()
+            val msg = stripFillerParticles(m.groupValues[3])
+            if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
+                return NluIntent.SendMessage(app, contact, msg)
+            }
+        }
+        sendMessageRegex[4].find(text)?.let { m ->
+            val app = normalizeAppQuery(m.groupValues[1])
+            val contact = stripFillerParticles(m.groupValues[2])
+            val msg = stripFillerParticles(m.groupValues[3])
             if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
                 return NluIntent.SendMessage(app, contact, msg)
             }
@@ -328,9 +429,29 @@ object MultilingualNlu {
         for (regex in callContactRegex) {
             val m = regex.find(text)
             if (m != null) {
-                val contact = m.groupValues[1].trim().trimEnd('.', '?', '!')
+                val contact = stripFillerParticles(m.groupValues[1])
                 if (contact.isNotEmpty() && !contact.equals("me", ignoreCase = true)) {
                     return NluIntent.CallContact(contact)
+                }
+            }
+        }
+
+        // 11d. Multi-step universal App Automation (e.g. "Play Store open karke free fire India game ko download karo")
+        for (regex in appAutomationRegex) {
+            val match = regex.find(text)
+            if (match != null) {
+                val appTarget = normalizeAppQuery(match.groupValues[1])
+                val rawGoal = match.groupValues[2].trim().trimEnd('.', '?', '!', '।')
+                val cleanGoal = cleanAutomationGoal(rawGoal)
+                if (appTarget.isNotEmpty() && appTarget.length <= 36 && cleanGoal.isNotEmpty()) {
+                    // For simple YouTube shorts/search keep fast deep-link path unless user asked to download/click/install
+                    val isSimpleYoutubeMedia = appTarget == "youtube" &&
+                        !Regex("\\b(download|install|click|tap|comment|like|subscribe|डाउनलोड|इंस्टॉल)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanGoal)
+                    return if (isSimpleYoutubeMedia) {
+                        NluIntent.OpenApp(appTarget, cleanGoal)
+                    } else {
+                        NluIntent.AppAutomation(appTarget, cleanGoal, text)
+                    }
                 }
             }
         }
@@ -345,7 +466,15 @@ object MultilingualNlu {
                     .replace(Regex("^(?:play|search|watch|find|for|and|aur)\\s+", RegexOption.IGNORE_CASE), "")
                     .trim()
                 if (appTarget.isNotEmpty() && appTarget.length <= 32) {
-                    return NluIntent.OpenApp(appTarget, cleanAction.ifBlank { null })
+                    val lowerFull = text.lowercase(Locale.ROOT)
+                    val isMultiStep = lowerFull.contains("download") || lowerFull.contains("install") ||
+                        lowerFull.contains("डाउनलोड") || lowerFull.contains("इंस्टॉल") ||
+                        appTarget == "play store"
+                    return if (isMultiStep) {
+                        NluIntent.AppAutomation(appTarget, cleanAutomationGoal(text.substringAfter(match.groupValues[1]).ifBlank { cleanAction }), text)
+                    } else {
+                        NluIntent.OpenApp(appTarget, cleanAction.ifBlank { null })
+                    }
                 }
             }
         }
@@ -358,7 +487,11 @@ object MultilingualNlu {
                 val (appPart, actionPart) = splitAppAndAction(rawTarget)
                 val normalizedTarget = normalizeAppQuery(appPart)
                 if (normalizedTarget.isNotEmpty() && normalizedTarget.length <= 40) {
-                    return NluIntent.OpenApp(normalizedTarget, actionPart)
+                    return if (actionPart != null && (normalizedTarget == "play store" || Regex("\\b(download|install|डाउनलोड|इंस्टॉल)\\b", RegexOption.IGNORE_CASE).containsMatchIn(actionPart))) {
+                        NluIntent.AppAutomation(normalizedTarget, cleanAutomationGoal(actionPart), text)
+                    } else {
+                        NluIntent.OpenApp(normalizedTarget, actionPart)
+                    }
                 }
             }
         }
@@ -366,10 +499,22 @@ object MultilingualNlu {
         return NluIntent.Conversation(detectLanguage(text))
     }
 
+    private fun cleanAutomationGoal(raw: String): String {
+        val cleaned = raw.trim().trimEnd('.', '?', '!', '।')
+            .replace(Regex("\\b(ko|se|pe|par|mein|me|karke|kar do|karo|bhejo|bhej do|please|pls)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("(जरा|को|करके|करो|कर दो|ओपन|खोलकर)"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.ifBlank { raw.trim() }
+    }
+
     private val knownAppPrefixes = listOf(
-        "youtube", "yt", "यूट्यूब", "whatsapp", "wa", "instagram", "insta",
-        "spotify", "chrome", "google", "maps", "gmail", "camera", "calculator",
-        "telegram", "facebook", "fb", "settings"
+        "google play store", "play store", "playstore", "प्ले स्टोर",
+        "file manager", "files", "youtube", "yt", "यूट्यूब",
+        "whatsapp", "wathapp", "whatsap", "व्हाट्सएप", "wa",
+        "instagram", "insta", "इंस्टाग्राम", "spotify", "chrome", "क्रोम",
+        "google", "maps", "gmail", "camera", "calculator",
+        "telegram", "facebook", "fb", "settings", "सेटिंग्स"
     )
 
     private fun splitAppAndAction(raw: String): Pair<String, String?> {
@@ -378,7 +523,7 @@ object MultilingualNlu {
         for (prefix in knownAppPrefixes) {
             if (lower.startsWith("$prefix ")) {
                 val tail = cleaned.substring(prefix.length).trim()
-                    .replace(Regex("^(?:and|aur|par|pe|on|in|me|mein)\\s+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("^(?:and|aur|par|pe|on|in|me|mein|karke|ओपन करके)\\s+", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("^(?:play|search|watch|find|open|show|chalao|dikhao|bajao)\\s+", RegexOption.IGNORE_CASE), "")
                     .trim()
                 return cleaned.substring(0, prefix.length) to tail.ifBlank { null }
