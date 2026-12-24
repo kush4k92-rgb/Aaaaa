@@ -25,4 +25,5 @@
     <string name="cd_attach">Attach files, images, or documents</string>
     <string name="cd_send">Send message</string>
     <string name="cd_reactor">Voice reactor. Tap to start or toggle live voice session.</string>
+    <string name="accessibility_service_description">Allows JARVIS 2.0 to read the active screen and perform taps, typing, or scrolling only when you explicitly ask it to automate an app.</string>
 </resources>

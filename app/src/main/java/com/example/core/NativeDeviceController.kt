@@ -391,6 +391,114 @@ class NativeDeviceController(private val context: Context) {
         }
     }
 
+    fun lookupContactNumber(nameQuery: String): Pair<String, String>? {
+        val hasPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return null
+        val needle = nameQuery.trim()
+        if (needle.isEmpty()) return null
+        return runCatching {
+            val projection = arrayOf(
+                android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER
+            )
+            context.contentResolver.query(
+                android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                "${android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$needle%"),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0) to cursor.getString(1)
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    fun callContact(target: String): ActionOutcome {
+        val resolved = if (target.any { it.isDigit() } && target.count { it.isDigit() } >= 5) {
+            target to target
+        } else {
+            lookupContactNumber(target)
+        }
+        val number = resolved?.second?.replace(" ", "")?.trim()
+            ?: return ActionOutcome(
+                "Error",
+                "Could not find \"$target\" in Contacts. Grant Contacts permission in Permission Control Center or provide a phone number."
+            )
+        val hasCallPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+        val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        return runCatching {
+            val intent = Intent(action, Uri.parse("tel:$number")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            ActionOutcome(
+                if (hasCallPerm) "Dispatched" else "HandedOff",
+                if (hasCallPerm) "Calling ${resolved.first} ($number)." else "Opened dialer for ${resolved.first} ($number).",
+                number
+            )
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Unable to start call: ${e.localizedMessage}")
+        }
+    }
+
+    fun sendSms(target: String, message: String): ActionOutcome {
+        val hasSmsPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.SEND_SMS
+        ) == PackageManager.PERMISSION_GRANTED
+        val resolved = if (target.any { it.isDigit() } && target.count { it.isDigit() } >= 5) {
+            target to target
+        } else {
+            lookupContactNumber(target)
+        }
+        val number = resolved?.second?.trim()
+            ?: return ActionOutcome("Error", "Could not resolve phone number for \"$target\".")
+        return if (hasSmsPerm) {
+            runCatching {
+                val sms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(android.telephony.SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.telephony.SmsManager.getDefault()
+                }
+                sms?.sendTextMessage(number, null, message, null, null)
+                ActionOutcome("Completed", "SMS sent to ${resolved.first} ($number).", number)
+            }.getOrElse { e ->
+                ActionOutcome("Error", "SMS failed: ${e.localizedMessage}")
+            }
+        } else {
+            runCatching {
+                val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$number")).apply {
+                    putExtra("sms_body", message)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                ActionOutcome("HandedOff", "Opened SMS app for ${resolved.first}. Grant SEND_SMS to send directly.", number)
+            }.getOrElse { e ->
+                ActionOutcome("Error", "Could not open SMS app: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    fun setScreenBrightnessPercent(percent: Int): ActionOutcome {
+        if (!Settings.System.canWrite(context)) {
+            return ActionOutcome("Error", "Modify System Settings permission is not granted. Enable it in Permission Control Center.")
+        }
+        return runCatching {
+            val value = ((percent.coerceIn(1, 100) / 100f) * 255f).toInt().coerceIn(1, 255)
+            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
+            ActionOutcome("Completed", "Screen brightness set to ${percent.coerceIn(1, 100)}%.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Could not update brightness: ${e.localizedMessage}")
+        }
+    }
+
     private fun levenshtein(a: String, b: String): Int {
         if (a == b) return 0
         if (a.isEmpty()) return b.length

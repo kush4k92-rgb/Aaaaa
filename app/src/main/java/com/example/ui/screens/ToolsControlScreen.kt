@@ -65,12 +65,17 @@ fun ToolsControlScreen(
     mediaVolumePercent: Int,
     skills: List<SkillEntity>,
     initialTab: Int = 0,
+    floatingOverlayEnabled: Boolean = false,
+    autoSendMessages: Boolean = false,
     onRefreshApps: () -> Unit,
     onLaunchApp: (LaunchableApp) -> Unit,
     onToggleTorch: () -> Unit,
     onSetVolume: (Int) -> Unit,
     onOpenSetting: (String) -> Unit,
     onToggleSkill: (String, Boolean) -> Unit,
+    onToggleFloatingOverlay: (Boolean) -> Unit = {},
+    onToggleAutoSend: (Boolean) -> Unit = {},
+    onOpenPermissions: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = JarvisTheme.colors
@@ -220,6 +225,45 @@ fun ToolsControlScreen(
                                 )
                             }
                         }
+                    }
+
+                    item {
+                        Text("App Automation & Overlay", style = MaterialTheme.typography.titleSmall, color = colors.textSecondary)
+                    }
+
+                    item {
+                        JarvisCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Floating Overlay HUD", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                                        Text("Shows live step status & 1-tap STOP during automation", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                                    }
+                                    Switch(
+                                        checked = floatingOverlayEnabled,
+                                        onCheckedChange = onToggleFloatingOverlay,
+                                        colors = SwitchDefaults.colors(checkedThumbColor = colors.background, checkedTrackColor = colors.accent),
+                                        modifier = Modifier.testTag("control_overlay_switch")
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Auto-Send Messages", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                                        Text("When OFF, pauses before tapping Send for safety", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                                    }
+                                    Switch(
+                                        checked = autoSendMessages,
+                                        onCheckedChange = onToggleAutoSend,
+                                        colors = SwitchDefaults.colors(checkedThumbColor = colors.background, checkedTrackColor = colors.accent),
+                                        modifier = Modifier.testTag("control_autosend_switch")
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        SettingPanelRow("Permission Control Center", Icons.Rounded.Settings, onOpenPermissions)
                     }
 
                     item {

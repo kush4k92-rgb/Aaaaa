@@ -275,11 +275,38 @@ fun PermissionsScreen(
     onBack: () -> Unit
 ) {
     val colors = JarvisTheme.colors
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                onRefreshCapabilities()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onRefreshCapabilities() }
     val camLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onRefreshCapabilities() }
+    val contactsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onRefreshCapabilities() }
+    val phoneSmsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { onRefreshCapabilities() }
+
+    fun launchSpecialSettings(action: String, withPackageUri: Boolean = false) {
+        runCatching {
+            val intent = android.content.Intent(action).apply {
+                if (withPackageUri) {
+                    data = android.net.Uri.parse("package:${context.packageName}")
+                }
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure { onOpenAppSettings() }
+    }
 
     Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
-        SubScreenHeader("Permission Control Center", "Real OS & configuration readiness", onBack)
+        SubScreenHeader("Permission Control Center", "Live OS status • Requested only on demand", onBack)
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             capabilities.forEach { cap ->
                 val badgeColor = when (cap.state) {
@@ -289,50 +316,79 @@ fun PermissionsScreen(
                     CapabilityState.RESTRICTED -> colors.warning
                     CapabilityState.UNSUPPORTED -> colors.error
                 }
+                val badgeText = when (cap.state) {
+                    CapabilityState.READY -> "Granted"
+                    CapabilityState.PERMISSION_NEEDED -> "Not Granted"
+                    else -> cap.state.label
+                }
                 JarvisCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(cap.title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(badgeColor.copy(alpha = 0.16f))
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                                ) {
-                                    Text(cap.state.label, style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.Bold)
-                                }
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                cap.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(badgeColor.copy(alpha = 0.16f))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(badgeText, style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(cap.detail, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                         }
-                        when {
-                            cap.state == CapabilityState.PERMISSION_NEEDED && cap.title.contains("Microphone", ignoreCase = true) -> {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }) { Text("Grant") }
-                            }
-                            cap.state == CapabilityState.PERMISSION_NEEDED && cap.title.contains("Camera", ignoreCase = true) -> {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(onClick = { camLauncher.launch(Manifest.permission.CAMERA) }) { Text("Grant") }
-                            }
-                            cap.state == CapabilityState.SETUP_REQUIRED && cap.title.contains("AI", ignoreCase = true) -> {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(onClick = onOpenProviders) { Text("Setup") }
-                            }
-                            cap.state == CapabilityState.SETUP_REQUIRED && cap.title.contains("Backup", ignoreCase = true) -> {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                OutlinedButton(onClick = onOpenBackupSettings) { Text("Setup") }
+                        Text(cap.detail, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                        if (cap.state != CapabilityState.READY && cap.state != CapabilityState.UNSUPPORTED && cap.actionKey.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    when (cap.actionKey) {
+                                        "accessibility" -> launchSpecialSettings(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                        "overlay" -> launchSpecialSettings(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, withPackageUri = true)
+                                        "notifications" -> launchSpecialSettings(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                        "write_settings" -> launchSpecialSettings(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS, withPackageUri = true)
+                                        "battery" -> launchSpecialSettings(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        "contacts" -> contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
+                                        "phone_sms" -> phoneSmsLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.CALL_PHONE,
+                                                Manifest.permission.SEND_SMS,
+                                                Manifest.permission.READ_SMS
+                                            )
+                                        )
+                                        "mic" -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        "camera" -> camLauncher.launch(Manifest.permission.CAMERA)
+                                        "providers" -> onOpenProviders()
+                                        "backup" -> onOpenBackupSettings()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    when (cap.actionKey) {
+                                        "accessibility", "overlay", "notifications", "write_settings", "battery" -> "Open Settings"
+                                        "providers", "backup" -> "Setup"
+                                        else -> "Grant Permission"
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
                             }
                         }
                     }
                 }
             }
             Spacer(modifier = Modifier.height(6.dp))
+            OutlinedButton(onClick = onRefreshCapabilities, modifier = Modifier.fillMaxWidth()) {
+                Text("Refresh Status")
+            }
             OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.Security, null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Open Android App Info")
             }
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }

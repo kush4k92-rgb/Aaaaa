@@ -9,6 +9,8 @@ sealed class NluIntent {
     data class QuestionOnly(val rawText: String, val detectedLanguage: String) : NluIntent()
     data class SelectReferent(val index: Int, val resolvedItem: String) : NluIntent()
     data class OpenApp(val appQuery: String, val actionQuery: String? = null) : NluIntent()
+    data class SendMessage(val appQuery: String, val contactName: String, val messageText: String) : NluIntent()
+    data class CallContact(val contactName: String) : NluIntent()
     data class ToggleTorch(val enable: Boolean) : NluIntent()
     data class AdjustVolume(val direction: VolumeDirection) : NluIntent()
     data class OpenSystemSetting(val target: String) : NluIntent()
@@ -78,14 +80,40 @@ object MultilingualNlu {
         "utube" to "youtube",
         "youtbe" to "youtube",
         "yutube" to "youtube",
+        "you tube" to "youtube",
         "wa" to "whatsapp",
+        "wtsp" to "whatsapp",
+        "whtsp" to "whatsapp",
         "whatsap" to "whatsapp",
         "watsapp" to "whatsapp",
+        "wathapp" to "whatsapp",
+        "whastapp" to "whatsapp",
+        "whats app" to "whatsapp",
+        "whatsup" to "whatsapp",
+        "wathap" to "whatsapp",
         "calc" to "calculator",
         "cam" to "camera",
         "insta" to "instagram",
+        "instgram" to "instagram",
         "fb" to "facebook",
-        "tele" to "telegram"
+        "tele" to "telegram",
+        "telgram" to "telegram"
+    )
+
+    private val sendMessageRegex = listOf(
+        // e.g. "open wathapp Vinay He message karo" / "open whatsapp Rahul Hello msg karo"
+        Regex("^(?:open|launch|start|kholo)\\s+(\\S+)\\s+([A-Za-z][A-Za-z0-9]*)\\s+(.+?)\\s+(?:message|msg|text)\\s+(?:karo|bhejo|send karo|send|kar do|bhej do)$", RegexOption.IGNORE_CASE),
+        // e.g. "whatsapp par Vinay ko He message karo" / "whatsapp pe Rahul ko Hello bhejo"
+        Regex("^(\\S+)\\s+(?:par|pe|per|mein|me|on|in)\\s+([A-Za-z][A-Za-z0-9]*)\\s+(?:ko|to)\\s+(.+?)\\s+(?:message|msg|text)\\s+(?:karo|bhejo|send karo|send|kar do|bhej do)$", RegexOption.IGNORE_CASE),
+        // e.g. "send message to Vinay on whatsapp saying Hello"
+        Regex("^(?:send|message|msg|text)\\s+(?:a\\s+)?(?:message|msg|text)?\\s*(?:to\\s+)?([A-Za-z][A-Za-z0-9]*)\\s+(?:on|via|in)\\s+(\\S+)\\s+(?:saying|text|:)?\\s*(.+)$", RegexOption.IGNORE_CASE),
+        // e.g. "Vinay ko whatsapp par He message karo"
+        Regex("^([A-Za-z][A-Za-z0-9]*)\\s+ko\\s+(\\S+)\\s+(?:par|pe|per|mein|me)\\s+(.+?)\\s+(?:message|msg|text|bhejo|karo|send)(?:\\s+(?:karo|bhejo|kar do))?$", RegexOption.IGNORE_CASE)
+    )
+
+    private val callContactRegex = listOf(
+        Regex("^(?:call|dial|phone)\\s+([A-Za-z][A-Za-z0-9 ]{1,28})$", RegexOption.IGNORE_CASE),
+        Regex("^([A-Za-z][A-Za-z0-9 ]{1,28})\\s+ko\\s+(?:call|phone)\\s+(?:karo|lagao|kar do)$", RegexOption.IGNORE_CASE)
     )
 
     private val openAppRegex = listOf(
@@ -259,6 +287,51 @@ object MultilingualNlu {
             if (match != null) {
                 val q = match.groupValues[1].trim()
                 if (q.isNotEmpty()) return NluIntent.WebSearch(q)
+            }
+        }
+
+        // 11b. Compound Messaging Intent (e.g. "open wathapp Vinay He message karo")
+        sendMessageRegex[0].find(text)?.let { m ->
+            val app = normalizeAppQuery(m.groupValues[1])
+            val contact = m.groupValues[2].trim()
+            val msg = m.groupValues[3].trim()
+            if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
+                return NluIntent.SendMessage(app, contact, msg)
+            }
+        }
+        sendMessageRegex[1].find(text)?.let { m ->
+            val app = normalizeAppQuery(m.groupValues[1])
+            val contact = m.groupValues[2].trim()
+            val msg = m.groupValues[3].trim()
+            if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
+                return NluIntent.SendMessage(app, contact, msg)
+            }
+        }
+        sendMessageRegex[2].find(text)?.let { m ->
+            val contact = m.groupValues[1].trim()
+            val app = normalizeAppQuery(m.groupValues[2])
+            val msg = m.groupValues[3].trim()
+            if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
+                return NluIntent.SendMessage(app, contact, msg)
+            }
+        }
+        sendMessageRegex[3].find(text)?.let { m ->
+            val contact = m.groupValues[1].trim()
+            val app = normalizeAppQuery(m.groupValues[2])
+            val msg = m.groupValues[3].trim()
+            if (app.isNotEmpty() && contact.isNotEmpty() && msg.isNotEmpty()) {
+                return NluIntent.SendMessage(app, contact, msg)
+            }
+        }
+
+        // 11c. Call Contact Intent
+        for (regex in callContactRegex) {
+            val m = regex.find(text)
+            if (m != null) {
+                val contact = m.groupValues[1].trim().trimEnd('.', '?', '!')
+                if (contact.isNotEmpty() && !contact.equals("me", ignoreCase = true)) {
+                    return NluIntent.CallContact(contact)
+                }
             }
         }
 

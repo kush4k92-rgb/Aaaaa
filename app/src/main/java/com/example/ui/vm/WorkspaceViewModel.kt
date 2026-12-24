@@ -78,6 +78,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     val torchEnabled: StateFlow<Boolean> = deviceController.torchState
     val speechState: StateFlow<SessionVisualState> = speechController.state
     val speechTranscript: StateFlow<String> = speechController.partialTranscript
+    val voiceFallbackBanner: StateFlow<String?> = speechController.voiceFallbackBanner
     val isRecordingAudio: StateFlow<Boolean> = speechController.isRecordingAudio
 
     private val _installedApps = MutableStateFlow<List<LaunchableApp>>(emptyList())
@@ -99,6 +100,17 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(crashGuard) {
             settingsStore.update { it.copy(localOnly = false) }
             _statusToast.value = "Local Only disabled — AI Studios can now reach your configured provider."
+        }
+    }
+
+    fun enableLocalTtsFallback() {
+        viewModelScope.launch(crashGuard) {
+            settingsStore.update { it.copy(useLocalTtsFallback = true) }
+            speechController.clearVoiceFallbackBanner()
+            if (speechController.state.value == SessionVisualState.ERROR) {
+                speechController.setState(SessionVisualState.IDLE, null)
+            }
+            _statusToast.value = "Offline Local Android TTS enabled."
         }
     }
 
@@ -220,9 +232,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 ok = false,
                 error = "No AI provider configured. Add an image-capable provider (Gemini or OpenAI) in Settings → AI Providers."
             )
+        val effectiveProvider = chosen.copy(modelId = s.imageModelId.ifBlank { chosen.modelId })
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         return mediaClient.generateImage(
-            provider = chosen,
+            provider = effectiveProvider,
             apiKey = key,
             prompt = prompt,
             aspectRatio = aspectRatio,
@@ -238,10 +251,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 ok = false,
                 error = "No AI provider configured. Add a video-capable provider (e.g. Gemini Veo) in Settings → AI Providers."
             )
+        val effectiveProvider = chosen.copy(modelId = s.videoModelId.ifBlank { chosen.modelId })
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val outDir = File(app.cacheDir, "exports/videos")
         return mediaClient.generateVideo(
-            provider = chosen,
+            provider = effectiveProvider,
             apiKey = key,
             prompt = prompt,
             outputDir = outDir,
@@ -257,7 +271,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val clean = text.trim()
         if (clean.isEmpty()) return false to "Enter text to speak."
         val s = settingsStore.settingsFlow.first()
-        if (useLocalAndroidFallback) {
+        if (useLocalAndroidFallback || s.useLocalTtsFallback) {
             return speechController.speakWithResult(
                 text = clean,
                 voiceId = s.selectedVoiceId,
@@ -271,6 +285,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             ?: return false to "No AI provider configured. Open Settings → AI Providers or toggle Local Android TTS."
         val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
         if (policyErr != null) return false to policyErr
+        val effectiveVoiceProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         return speechController.speakWithResult(
             text = clean,
@@ -278,7 +293,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             rate = s.speechRate,
             pitch = s.speechPitch,
             languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
-            activeProvider = chosen,
+            activeProvider = effectiveVoiceProvider,
             apiKey = key,
             useLocalFallbackOnly = false
         )
@@ -326,9 +341,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val currentSettings = settingsStore.settingsFlow.first()
         val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
             ?: return false to "No AI provider configured. Add one in Settings → AI Providers to run live generation."
+        val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val res = aiClient.chat(
-            provider = chosen,
+            provider = effectiveChatProvider,
             apiKey = key,
             systemPrompt = systemHint,
             history = listOf(ChatMessageEntity("s", "s", "user", prompt)),
@@ -357,11 +373,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val stack = if (isWebBuilder) "HTML5 + Tailwind CDN + vanilla JavaScript" else "Kotlin Jetpack Compose Material 3"
 
         val uiRes = aiClient.chat(
-            provider = chosen,
+            provider = effectiveChatProvider,
             apiKey = key,
             systemPrompt = "Return clean, ready-to-paste $stack UI Design Code only. No explanatory prose outside code.",
             history = listOf(ChatMessageEntity("s1", "s1", "user", "Generate ONLY the UI Design Code ($stack) for: $prompt")),
@@ -374,7 +391,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val fullRes = aiClient.chat(
-            provider = chosen,
+            provider = effectiveChatProvider,
             apiKey = key,
             systemPrompt = if (isWebBuilder) {
                 "Return a single complete, self-contained HTML5 document (with <!DOCTYPE html>, Tailwind CDN or inline <style>, and interactive <script>) implementing the requested app. Return ONLY the HTML document."
@@ -401,7 +418,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
         } else {
             val previewRes = aiClient.chat(
-                provider = chosen,
+                provider = effectiveChatProvider,
                 apiKey = key,
                 systemPrompt = "Return a single complete, self-contained mobile-sized HTML5 + CSS + vanilla JS interactive UI preview (<!DOCTYPE html>...) visually modeling the Jetpack Compose app described. Return ONLY raw HTML inside ```html ... ```.",
                 history = listOf(ChatMessageEntity("s3", "s3", "user", "Create an interactive mobile HTML5 live preview mockup for this Android app: $prompt")),

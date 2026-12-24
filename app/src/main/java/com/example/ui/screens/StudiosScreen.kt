@@ -84,8 +84,10 @@ fun StudiosScreen(
     artifacts: List<StudioArtifactEntity>,
     speechState: SessionVisualState,
     speechTranscript: String,
+    voiceFallbackBanner: String? = null,
     isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
+    onUseLocalTtsFallback: () -> Unit = {},
     onOpenProviders: () -> Unit,
     onGenerateImage: suspend (prompt: String, aspectRatio: String) -> ImageGenerationResult,
     onGenerateVideo: suspend (prompt: String, onStatus: (String) -> Unit) -> VideoGenerationResult,
@@ -195,8 +197,10 @@ fun StudiosScreen(
                 settings = settings,
                 speechState = speechState,
                 speechTranscript = speechTranscript,
+                voiceFallbackBanner = voiceFallbackBanner,
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = onDisableLocalOnly,
+                onUseLocalTtsFallback = onUseLocalTtsFallback,
                 onOpenProviders = onOpenProviders,
                 onGenerate = onGenerateWithProvider,
                 onSpeakStudio = onSpeakStudio,
@@ -279,8 +283,10 @@ private fun AudioStudioPanel(
     settings: JarvisSettings,
     speechState: SessionVisualState,
     speechTranscript: String,
+    voiceFallbackBanner: String?,
     isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
+    onUseLocalTtsFallback: () -> Unit,
     onOpenProviders: () -> Unit,
     onGenerate: suspend (String, String) -> Pair<Boolean, String>,
     onSpeakStudio: suspend (String, Boolean) -> Pair<Boolean, String>,
@@ -295,7 +301,7 @@ private fun AudioStudioPanel(
 
     var tab by remember { mutableIntStateOf(0) } // 0=TTS, 1=Transcribe, 2=Edit Audio
     var textInput by remember { mutableStateOf("") }
-    var useLocalTts by remember { mutableStateOf(false) }
+    var useLocalTts by remember(settings.useLocalTtsFallback) { mutableStateOf(settings.useLocalTtsFallback) }
     var output by remember { mutableStateOf("") }
     var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -487,6 +493,39 @@ private fun AudioStudioPanel(
                     else Text("Generate Edit Chain", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
+            AnimatedVisibility(visible = !voiceFallbackBanner.isNullOrBlank() && tab == 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.raised)
+                        .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(voiceFallbackBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                useLocalTts = true
+                                onUseLocalTtsFallback()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("audio_use_local_tts_btn")
+                        ) {
+                            Text("Use Local TTS", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenProviders,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("AI Providers", style = MaterialTheme.typography.labelSmall, color = colors.accent, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
             if (output.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(output, style = MaterialTheme.typography.bodySmall, color = if (statusIsError) colors.error else colors.textPrimary)
@@ -504,6 +543,20 @@ private fun AudioStudioPanel(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             ) {
                                 Text("Turn Off Local Only", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            }
+                        }
+                        if (output.contains("AI Voice API", ignoreCase = true) || output.contains("HTTP 404", ignoreCase = true)) {
+                            Button(
+                                onClick = {
+                                    useLocalTts = true
+                                    onUseLocalTtsFallback()
+                                    output = "Switched to Local Android TTS fallback."
+                                    statusIsError = false
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("Use Local TTS", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                         }
                         if (output.contains("AI Providers", ignoreCase = true) || output.contains("No AI provider", ignoreCase = true) || output.contains("API key", ignoreCase = true)) {

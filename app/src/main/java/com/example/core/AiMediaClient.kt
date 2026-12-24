@@ -63,7 +63,7 @@ class AiMediaClient(
             )
         }
         val base = aiClient.normalizeBaseUrl(provider.baseUrl)
-        val model = provider.modelId.trim()
+        val model = aiClient.normalizeModelId(provider.modelId, provider.protocol)
         val lowerModel = model.lowercase()
 
         if (provider.protocol == "anthropic") {
@@ -275,7 +275,7 @@ class AiMediaClient(
             return@withContext VideoGenerationResult(ok = false, error = policyErr, blockedByLocalOnly = localOnly)
         }
         val base = aiClient.normalizeBaseUrl(provider.baseUrl)
-        val model = provider.modelId.trim()
+        val model = aiClient.normalizeModelId(provider.modelId, provider.protocol)
         val lowerModel = model.lowercase()
 
         if (provider.protocol == "gemini" && lowerModel.contains("veo")) {

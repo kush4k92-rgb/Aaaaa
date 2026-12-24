@@ -52,12 +52,15 @@ fun JarvisNavGraph(
     val sessionState by chatVm.sessionState.collectAsStateWithLifecycle()
     val audioLevel by chatVm.audioLevel.collectAsStateWithLifecycle()
     val partialTranscript by chatVm.partialTranscript.collectAsStateWithLifecycle()
+    val speechError by chatVm.speechError.collectAsStateWithLifecycle()
+    val voiceFallbackBanner by chatVm.voiceFallbackBanner.collectAsStateWithLifecycle()
     val streamingPreview by chatVm.streamingPreview.collectAsStateWithLifecycle()
     val isGenerating by chatVm.isGenerating.collectAsStateWithLifecycle()
     val isTruncated by chatVm.lastResponseTruncated.collectAsStateWithLifecycle()
     val isMuted by chatVm.isMuted.collectAsStateWithLifecycle()
     val isSpeakerOn by chatVm.isSpeakerOn.collectAsStateWithLifecycle()
     val pendingLaunch by chatVm.pendingLaunch.collectAsStateWithLifecycle()
+    val pendingSend by chatVm.pendingSend.collectAsStateWithLifecycle()
     val pendingAttachment by chatVm.pendingAttachment.collectAsStateWithLifecycle()
 
     val projects by workspaceVm.projects.collectAsStateWithLifecycle()
@@ -68,6 +71,7 @@ fun JarvisNavGraph(
     val mediaVolume by workspaceVm.mediaVolume.collectAsStateWithLifecycle()
     val studioSpeechState by workspaceVm.speechState.collectAsStateWithLifecycle()
     val studioSpeechTranscript by workspaceVm.speechTranscript.collectAsStateWithLifecycle()
+    val studioVoiceFallbackBanner by workspaceVm.voiceFallbackBanner.collectAsStateWithLifecycle()
     val isRecordingAudio by workspaceVm.isRecordingAudio.collectAsStateWithLifecycle()
 
     val providers by settingsVm.providers.collectAsStateWithLifecycle()
@@ -118,6 +122,8 @@ fun JarvisNavGraph(
                 messages = messages,
                 sessionState = sessionState,
                 partialTranscript = partialTranscript,
+                speechError = speechError,
+                voiceFallbackBanner = voiceFallbackBanner,
                 streamingPreview = streamingPreview,
                 isGenerating = isGenerating,
                 isLocalOnly = settings.localOnly,
@@ -125,6 +131,7 @@ fun JarvisNavGraph(
                 isMuted = isMuted,
                 isSpeakerOn = isSpeakerOn,
                 pendingLaunch = pendingLaunch,
+                pendingSend = pendingSend,
                 pendingAttachment = pendingAttachment,
                 onSend = { chatVm.submitUserInput(it, sourceMode = "TEXT") },
                 onToggleVoice = onTriggerVoice,
@@ -137,8 +144,12 @@ fun JarvisNavGraph(
                 },
                 onContinuePendingLaunch = { chatVm.continuePendingLaunch() },
                 onDismissPendingLaunch = { chatVm.dismissPendingLaunch() },
+                onConfirmPendingSend = { chatVm.confirmPendingSend() },
+                onDismissPendingSend = { chatVm.dismissPendingSend() },
                 onContinueTruncated = { chatVm.continueLastAssistantMessage() },
                 onDisableLocalOnly = { chatVm.disableLocalOnly() },
+                onUseLocalTtsFallback = { chatVm.enableLocalTtsFallback() },
+                onDismissVoiceFallback = { chatVm.dismissVoiceFallbackBanner() },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onNewChat = { chatVm.startNewChat() },
                 onOpenHistory = { navigateSingleTop(JarvisRoutes.RECENT_CHATS) },
@@ -166,8 +177,10 @@ fun JarvisNavGraph(
                 artifacts = artifacts,
                 speechState = studioSpeechState,
                 speechTranscript = studioSpeechTranscript,
+                voiceFallbackBanner = studioVoiceFallbackBanner,
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = { workspaceVm.disableLocalOnly() },
+                onUseLocalTtsFallback = { workspaceVm.enableLocalTtsFallback() },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onGenerateImage = { prompt, aspect -> workspaceVm.generateStudioImage(prompt, aspect) },
                 onGenerateVideo = { prompt, onStatus -> workspaceVm.generateStudioVideo(prompt, onStatus) },
@@ -196,12 +209,21 @@ fun JarvisNavGraph(
                 mediaVolumePercent = mediaVolume,
                 skills = skills,
                 initialTab = toolsInitialTab,
+                floatingOverlayEnabled = settings.floatingOverlayEnabled,
+                autoSendMessages = settings.autoSendMessages,
                 onRefreshApps = { workspaceVm.refreshInstalledApps() },
                 onLaunchApp = { workspaceVm.launchApp(it) },
                 onToggleTorch = { workspaceVm.toggleTorch() },
                 onSetVolume = { workspaceVm.setMediaVolume(it) },
                 onOpenSetting = { workspaceVm.openSystemSetting(it) },
-                onToggleSkill = { id, en -> settingsVm.setSkillEnabled(id, en) }
+                onToggleSkill = { id, en -> settingsVm.setSkillEnabled(id, en) },
+                onToggleFloatingOverlay = { enabled ->
+                    settingsVm.updateSettings { it.copy(floatingOverlayEnabled = enabled) }
+                },
+                onToggleAutoSend = { enabled ->
+                    settingsVm.updateSettings { it.copy(autoSendMessages = enabled) }
+                },
+                onOpenPermissions = { navigateSingleTop(JarvisRoutes.PERMISSIONS) }
             )
         }
 

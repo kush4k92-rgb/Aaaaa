@@ -369,7 +369,10 @@ fun ProvidersSettingsScreen(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         OutlinedButton(
                             onClick = {
                                 if (!busy) {
@@ -382,8 +385,8 @@ fun ProvidersSettingsScreen(
                                     }
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f).testTag("provider_test_btn")
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("provider_test_btn")
                         ) {
                             if (busy) {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -412,8 +415,8 @@ fun ProvidersSettingsScreen(
                                     }
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f).testTag("provider_refresh_models_btn")
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("provider_refresh_models_btn")
                         ) {
                             Text(
                                 "Refresh Models",
@@ -451,6 +454,82 @@ fun ProvidersSettingsScreen(
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+            }
+
+            // Dedicated Model Capability Slots
+            JarvisCard(modifier = Modifier.fillMaxWidth()) {
+                var chatSlot by remember(settings.chatModelId) { mutableStateOf(settings.chatModelId) }
+                var voiceSlot by remember(settings.voiceLiveModelId) { mutableStateOf(settings.voiceLiveModelId) }
+                var imageSlot by remember(settings.imageModelId) { mutableStateOf(settings.imageModelId) }
+                var videoSlot by remember(settings.videoModelId) { mutableStateOf(settings.videoModelId) }
+                var slotSavedNote by remember { mutableStateOf("") }
+
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Model Capability Slots", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                    Text(
+                        "Assign separate models for chat, voice/TTS, image, and video. Duplicate \"models/\" prefixes are auto-cleaned.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = chatSlot,
+                        onValueChange = { chatSlot = it; slotSavedNote = "" },
+                        label = { Text("Chat / Vision Model ID (optional override)") },
+                        placeholder = { Text("Uses provider default model if blank") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("slot_chat_model_input")
+                    )
+                    OutlinedTextField(
+                        value = voiceSlot,
+                        onValueChange = { voiceSlot = it; slotSavedNote = "" },
+                        label = { Text("Voice / Live TTS Model ID") },
+                        placeholder = { Text("gemini-2.5-flash-preview-tts") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("slot_voice_model_input")
+                    )
+                    OutlinedTextField(
+                        value = imageSlot,
+                        onValueChange = { imageSlot = it; slotSavedNote = "" },
+                        label = { Text("Image Generation Model ID") },
+                        placeholder = { Text("imagen-3.0-generate-002") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("slot_image_model_input")
+                    )
+                    OutlinedTextField(
+                        value = videoSlot,
+                        onValueChange = { videoSlot = it; slotSavedNote = "" },
+                        label = { Text("Video Generation Model ID") },
+                        placeholder = { Text("veo-2.0-generate-001") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("slot_video_model_input")
+                    )
+                    SettingSwitchRow(
+                        "Offline TTS Fallback (use Android Voice)",
+                        settings.useLocalTtsFallback
+                    ) { enabled ->
+                        onUpdateSettings { it.copy(useLocalTtsFallback = enabled) }
+                    }
+                    if (slotSavedNote.isNotBlank()) {
+                        Text(slotSavedNote, style = MaterialTheme.typography.bodySmall, color = colors.success)
+                    }
+                    Button(
+                        onClick = {
+                            onUpdateSettings {
+                                it.copy(
+                                    chatModelId = chatSlot.trim(),
+                                    voiceLiveModelId = voiceSlot.trim().ifBlank { "gemini-2.5-flash-preview-tts" },
+                                    imageModelId = imageSlot.trim().ifBlank { "imagen-3.0-generate-002" },
+                                    videoModelId = videoSlot.trim().ifBlank { "veo-2.0-generate-001" }
+                                )
+                            }
+                            slotSavedNote = "Model capability slots saved."
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        modifier = Modifier.fillMaxWidth().testTag("save_capability_slots_btn")
+                    ) {
+                        Text("Save Capability Slots", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
                 }
             }

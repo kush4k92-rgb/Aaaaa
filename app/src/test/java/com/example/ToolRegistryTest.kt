@@ -47,10 +47,17 @@ class ToolRegistryTest {
     }
 
     @Test
-    fun `registry loads all 23 unique tools and rejects duplicate ids`() {
+    fun `registry loads all 32 unique tools and rejects duplicate ids`() {
         val specs = registry.allSpecs()
-        assertEquals(23, specs.size)
+        assertEquals(32, specs.size)
         assertEquals(specs.size, specs.map { it.id }.distinct().size)
+        val ids = specs.map { it.id }.toSet()
+        assertTrue(ids.contains("ui.read_screen"))
+        assertTrue(ids.contains("ui.click_text"))
+        assertTrue(ids.contains("ui.type_text"))
+        assertTrue(ids.contains("phone.call"))
+        assertTrue(ids.contains("sms.send"))
+        assertTrue(ids.contains("device.write_brightness"))
 
         val duplicate = object : com.example.core.tools.ToolHandler {
             override val spec = specs.first()

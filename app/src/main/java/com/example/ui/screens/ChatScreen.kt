@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -39,7 +40,6 @@ import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
@@ -84,6 +84,8 @@ fun ChatScreen(
     messages: List<ChatMessageEntity>,
     sessionState: SessionVisualState,
     partialTranscript: String,
+    speechError: String? = null,
+    voiceFallbackBanner: String? = null,
     streamingPreview: String,
     isGenerating: Boolean,
     isLocalOnly: Boolean,
@@ -91,6 +93,7 @@ fun ChatScreen(
     isMuted: Boolean,
     isSpeakerOn: Boolean,
     pendingLaunch: PendingLaunchAction?,
+    pendingSend: com.example.core.PendingSendConfirmation? = null,
     pendingAttachment: PendingAttachment?,
     onSend: (String) -> Unit,
     onToggleVoice: () -> Unit,
@@ -100,8 +103,12 @@ fun ChatScreen(
     onEndSession: () -> Unit,
     onContinuePendingLaunch: () -> Unit,
     onDismissPendingLaunch: () -> Unit,
+    onConfirmPendingSend: () -> Unit = {},
+    onDismissPendingSend: () -> Unit = {},
     onContinueTruncated: () -> Unit,
     onDisableLocalOnly: () -> Unit,
+    onUseLocalTtsFallback: () -> Unit = {},
+    onDismissVoiceFallback: () -> Unit = {},
     onOpenProviders: () -> Unit,
     onNewChat: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -200,10 +207,15 @@ fun ChatScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = partialTranscript.ifBlank { "Active voice session" },
+                        text = when {
+                            sessionState == SessionVisualState.ERROR -> speechError?.ifBlank { "Voice stopped due to an error. Tap Mic to retry." }
+                                ?: "Voice stopped due to an error. Tap Mic to retry."
+                            partialTranscript.isNotBlank() -> partialTranscript
+                            else -> "Active voice session"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                        maxLines = 1,
+                        color = if (sessionState == SessionVisualState.ERROR) colors.error else colors.textSecondary,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
@@ -296,12 +308,94 @@ fun ChatScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Rounded.OpenInNew, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Open", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
                     TextButton(onClick = onDismissPendingLaunch) {
                         Text("Dismiss", color = colors.textSecondary, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
+        // Pending automated send safety confirmation banner
+        AnimatedVisibility(visible = pendingSend != null) {
+            pendingSend?.let { ps ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.raised)
+                        .border(1.dp, colors.accent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Confirm Send (${ps.appLabel})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.accent
+                        )
+                        Text(
+                            "To ${ps.contactName}: \"${ps.messageText}\"",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Button(
+                        onClick = onConfirmPendingSend,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("chat_confirm_send_btn")
+                    ) {
+                        Text("Send", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                    TextButton(onClick = onDismissPendingSend) {
+                        Text("Cancel", color = colors.textSecondary, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
+        // Voice API Fallback Banner (Tier B)
+        AnimatedVisibility(visible = !voiceFallbackBanner.isNullOrBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.raised)
+                    .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    voiceFallbackBanner.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textPrimary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onUseLocalTtsFallback,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("chat_use_local_tts_btn")
+                    ) {
+                        Text("Use Local TTS", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenProviders,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("AI Providers", style = MaterialTheme.typography.labelSmall, color = colors.accent, maxLines = 1, softWrap = false)
+                    }
+                    TextButton(onClick = onDismissVoiceFallback) {
+                        Text("Dismiss", color = colors.textSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                     }
                 }
             }

@@ -38,7 +38,8 @@ import java.util.UUID
 data class CapabilityStatusItem(
     val title: String,
     val detail: String,
-    val state: CapabilityState
+    val state: CapabilityState,
+    val actionKey: String = ""
 )
 
 /**
@@ -336,6 +337,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val s = settings.value
         val hasMicPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCamPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasContactsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        val hasPhonePerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        val hasA11y = com.example.service.JarvisAccessibilityService.isEnabledInSettings(context)
+        val hasOverlay = android.provider.Settings.canDrawOverlays(context)
+        val hasNotifAccess = com.example.service.JarvisNotificationListenerService.isEnabledInSettings(context)
+        val hasWriteSettings = android.provider.Settings.System.canWrite(context)
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
         val hasCameraHw = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
         val hasFlashHw = runCatching {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
@@ -348,13 +358,61 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
         return listOf(
             CapabilityStatusItem(
+                title = "Accessibility Service (App Control)",
+                detail = if (hasA11y) "Enabled — screen read, tap, type & WhatsApp automation ready" else "Not Granted — required for automated in-app typing & tapping",
+                state = if (hasA11y) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "accessibility"
+            ),
+            CapabilityStatusItem(
+                title = "Display Over Other Apps (Overlay HUD)",
+                detail = if (hasOverlay) "Granted — floating mini-orb status HUD ready" else "Not Granted — needed for live automation overlay with STOP",
+                state = if (hasOverlay) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "overlay"
+            ),
+            CapabilityStatusItem(
+                title = "Notification Access",
+                detail = if (hasNotifAccess) "Granted — can read/summarize active notifications on demand" else "Not Granted — enable to read incoming messages on request",
+                state = if (hasNotifAccess) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "notifications"
+            ),
+            CapabilityStatusItem(
+                title = "Contacts",
+                detail = if (hasContactsPerm) "Granted — resolves contact names for calls & SMS" else "Not Granted — required for calling/messaging by name",
+                state = if (hasContactsPerm) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "contacts"
+            ),
+            CapabilityStatusItem(
+                title = "Phone & SMS",
+                detail = when {
+                    hasPhonePerm && hasSmsPerm -> "Granted — direct calls & SMS sending ready"
+                    hasPhonePerm -> "Phone granted • SMS not granted (falls back to Messages app)"
+                    hasSmsPerm -> "SMS granted • Phone not granted (falls back to Dialer)"
+                    else -> "Not Granted — calls/SMS safely open system Dialer/Messages"
+                },
+                state = if (hasPhonePerm && hasSmsPerm) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "phone_sms"
+            ),
+            CapabilityStatusItem(
+                title = "Modify System Settings",
+                detail = if (hasWriteSettings) "Granted — direct brightness & display toggle control" else "Not Granted — required to adjust brightness directly",
+                state = if (hasWriteSettings) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "write_settings"
+            ),
+            CapabilityStatusItem(
+                title = "Battery Optimization Exemption",
+                detail = if (ignoringBattery) "Unrestricted — background voice & automation stay reliable" else "Optimized — tap to keep JARVIS responsive in background",
+                state = if (ignoringBattery) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                actionKey = "battery"
+            ),
+            CapabilityStatusItem(
                 title = "Microphone & Voice Reactor",
                 detail = if (!speechAvail) "No Android SpeechRecognizer service available" else if (hasMicPerm) "AudioRecord & SpeechRecognizer granted" else "Tap Grant to allow voice input",
                 state = when {
                     !speechAvail -> CapabilityState.UNSUPPORTED
                     hasMicPerm -> CapabilityState.READY
                     else -> CapabilityState.PERMISSION_NEEDED
-                }
+                },
+                actionKey = "mic"
             ),
             CapabilityStatusItem(
                 title = "CameraX Live Vision",
@@ -363,7 +421,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     !hasCameraHw -> CapabilityState.UNSUPPORTED
                     hasCamPerm -> CapabilityState.READY
                     else -> CapabilityState.PERMISSION_NEEDED
-                }
+                },
+                actionKey = "camera"
             ),
             CapabilityStatusItem(
                 title = "Hardware Flashlight",
@@ -381,17 +440,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     s.localOnly -> CapabilityState.RESTRICTED
                     activeProviders.isEmpty() -> CapabilityState.SETUP_REQUIRED
                     else -> CapabilityState.READY
-                }
-            ),
-            CapabilityStatusItem(
-                title = "Screen Explanation (MediaProjection)",
-                detail = "Requires explicit user projection consent per active session",
-                state = CapabilityState.SESSION_REQUIRED
+                },
+                actionKey = "providers"
             ),
             CapabilityStatusItem(
                 title = "SAF Backup Folder",
                 detail = if (s.backupFolderUri.isNotBlank()) "Linked: ${s.backupFolderLabel}" else "Select folder in Settings → Folder Sync & Backup",
-                state = if (s.backupFolderUri.isNotBlank()) CapabilityState.READY else CapabilityState.SETUP_REQUIRED
+                state = if (s.backupFolderUri.isNotBlank()) CapabilityState.READY else CapabilityState.SETUP_REQUIRED,
+                actionKey = "backup"
             )
         )
     }

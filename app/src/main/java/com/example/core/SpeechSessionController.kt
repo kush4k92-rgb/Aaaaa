@@ -91,6 +91,9 @@ class SpeechSessionController(private val context: Context) {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _voiceFallbackBanner = MutableStateFlow<String?>(null)
+    val voiceFallbackBanner: StateFlow<String?> = _voiceFallbackBanner.asStateFlow()
+
     private val _availableVoices = MutableStateFlow<List<VoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
 
@@ -191,6 +194,26 @@ class SpeechSessionController(private val context: Context) {
                 )
             }
         _availableVoices.value = apiVoices + localVoices
+    }
+
+    fun clearVoiceFallbackBanner() {
+        _voiceFallbackBanner.value = null
+    }
+
+    /**
+     * Fatal error latch: transitions ONCE to ERROR, stops listening/recording,
+     * and never triggers automatic retry loops until user explicitly taps Mic/Reactor.
+     */
+    internal fun latchFatalVoiceError(message: String, showFallbackBanner: Boolean = false) {
+        stopRecognizerInternal()
+        releaseRecorder()
+        stopAudioPlayback()
+        _audioLevel.value = 0f
+        _lastError.value = message
+        if (showFallbackBanner) {
+            _voiceFallbackBanner.value = message
+        }
+        _state.value = SessionVisualState.ERROR
     }
 
     fun setState(newState: SessionVisualState, error: String? = null) {
@@ -455,6 +478,7 @@ class SpeechSessionController(private val context: Context) {
         audioFile: File,
         langCode: String?
     ): Pair<Boolean, String> {
+        val cleanModel = AiProviderClient.normalizeModelIdStatic(model, "gemini")
         val b64 = Base64.encodeToString(audioFile.readBytes(), Base64.NO_WRAP)
         val prompt = buildString {
             append("Transcribe the spoken audio accurately with proper punctuation. Return ONLY the transcript.")
@@ -481,7 +505,7 @@ class SpeechSessionController(private val context: Context) {
             )
         )
         val req = Request.Builder()
-            .url("$base/models/${model.trim()}:generateContent?key=$apiKey")
+            .url("$base/models/$cleanModel:generateContent?key=$apiKey")
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         httpClient.newCall(req).execute().use { resp ->
@@ -630,14 +654,18 @@ class SpeechSessionController(private val context: Context) {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val err = resp.body?.string().orEmpty().take(180)
-                    val msg = "Provider TTS HTTP ${resp.code}: $err"
-                    mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+                    val msg = if (resp.code == 404 || resp.code == 400) {
+                        "Current model doesn't support AI Voice API. Select a Voice/TTS model in AI Providers or enable Offline Fallback."
+                    } else {
+                        "Provider TTS HTTP ${resp.code}: $err"
+                    }
+                    mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = resp.code == 404 || resp.code == 400) }
                     return@runCatching false to msg
                 }
                 val bytes = resp.body?.bytes()
                 if (bytes == null || bytes.isEmpty()) {
                     val msg = "Provider TTS returned empty audio."
-                    mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+                    mainHandler.post { latchFatalVoiceError(msg) }
                     return@runCatching false to msg
                 }
                 val tempAudio = File(context.cacheDir, "jarvis_tts_${System.currentTimeMillis()}.mp3")
@@ -645,6 +673,7 @@ class SpeechSessionController(private val context: Context) {
                 mainHandler.post {
                     runCatching {
                         stopAudioPlayback()
+                        _voiceFallbackBanner.value = null
                         _state.value = SessionVisualState.SPEAKING
                         mediaPlayer = MediaPlayer().apply {
                             setDataSource(tempAudio.absolutePath)
@@ -655,8 +684,7 @@ class SpeechSessionController(private val context: Context) {
                             }
                             setOnErrorListener { _, _, _ ->
                                 runCatching { tempAudio.delete() }
-                                _state.value = SessionVisualState.ERROR
-                                _lastError.value = "Failed to play TTS audio."
+                                latchFatalVoiceError("Failed to play TTS audio.")
                                 true
                             }
                             prepare()
@@ -664,14 +692,14 @@ class SpeechSessionController(private val context: Context) {
                         }
                     }.onFailure { e ->
                         runCatching { tempAudio.delete() }
-                        setState(SessionVisualState.ERROR, e.localizedMessage ?: "Audio playback failed.")
+                        latchFatalVoiceError(e.localizedMessage ?: "Audio playback failed.")
                     }
                 }
                 true to "Playing provider audio ($voice)..."
             }
         }.getOrElse { e ->
             val msg = "Provider TTS failed: ${e.localizedMessage ?: "network error"}"
-            mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+            mainHandler.post { latchFatalVoiceError(msg) }
             false to msg
         }
     }
@@ -688,8 +716,9 @@ class SpeechSessionController(private val context: Context) {
     ): Pair<Boolean, String> {
         return runCatching {
             val base = baseUrl.trim().trimEnd('/')
-            val ttsModel = if (modelId.lowercase().contains("tts") || modelId.lowercase().contains("native-audio")) {
-                modelId.trim()
+            val normalizedInput = AiProviderClient.normalizeModelIdStatic(modelId, "gemini")
+            val ttsModel = if (normalizedInput.lowercase().contains("tts") || normalizedInput.lowercase().contains("native-audio")) {
+                normalizedInput
             } else {
                 "gemini-2.5-flash-preview-tts"
             }
@@ -725,8 +754,12 @@ class SpeechSessionController(private val context: Context) {
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val msg = "Gemini TTS HTTP ${resp.code}: ${raw.take(200)}"
-                    mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+                    val msg = if (resp.code == 404 || resp.code == 400) {
+                        "Current model doesn't support AI Voice API. Select a Voice/TTS model in AI Providers or enable Offline Fallback."
+                    } else {
+                        "Gemini TTS HTTP ${resp.code}: ${raw.take(200)}"
+                    }
+                    mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = resp.code == 404 || resp.code == 400) }
                     return@runCatching false to msg
                 }
                 val parts = JSONObject(raw)
@@ -746,17 +779,18 @@ class SpeechSessionController(private val context: Context) {
                     }
                 }
                 if (pcmB64.isBlank()) {
-                    val msg = "Gemini returned no audio data for model \"$ttsModel\"."
-                    mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+                    val msg = "Current model doesn't support AI Voice API. Select a Voice/TTS model in AI Providers or enable Offline Fallback."
+                    mainHandler.post { latchFatalVoiceError(msg, showFallbackBanner = true) }
                     return@runCatching false to msg
                 }
+                _voiceFallbackBanner.value = null
                 val pcmBytes = Base64.decode(pcmB64, Base64.DEFAULT)
                 playPcm24kMono(pcmBytes)
                 true to "Playing Gemini native audio ($voiceName)..."
             }
         }.getOrElse { e ->
             val msg = "Gemini TTS failed: ${e.localizedMessage ?: "network error"}"
-            mainHandler.post { setState(SessionVisualState.ERROR, msg) }
+            mainHandler.post { latchFatalVoiceError(msg) }
             false to msg
         }
     }

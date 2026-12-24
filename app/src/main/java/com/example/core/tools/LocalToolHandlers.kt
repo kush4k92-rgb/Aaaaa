@@ -271,6 +271,156 @@ object LocalToolHandlers {
                 if (!taskId.isNullOrBlank()) dao.deleteTask(taskId)
                 return ToolResult(spec.id, true, ExecutionStatus.COMPLETED, "Active audio, streaming, and foreground work stopped.")
             }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "ui.read_screen",
+                name = "Read Active Screen",
+                category = "Automation",
+                description = "Captures visible Accessibility nodes from the active foreground app.",
+                effect = ToolEffect.READ_ONLY
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val a11y = com.example.service.JarvisAccessibilityService.instance
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.BLOCKED, "Accessibility Service is disabled. Enable it in Permission Control Center.")
+                return ToolResult(spec.id, true, ExecutionStatus.COMPLETED, a11y.readScreenSummary())
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "ui.click_text",
+                name = "Click Screen Text",
+                category = "Automation",
+                description = "Taps a visible UI node matching text, description, or view ID via AccessibilityService.",
+                effect = ToolEffect.DEVICE_DISPATCH,
+                params = listOf(ToolParamSpec("text", "string", true, "Label or button text"))
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val a11y = com.example.service.JarvisAccessibilityService.instance
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.BLOCKED, "Accessibility Service is disabled.")
+                val text = args["text"].orEmpty()
+                val ok = a11y.clickByText(text)
+                return ToolResult(spec.id, ok, if (ok) ExecutionStatus.COMPLETED else ExecutionStatus.ERROR, if (ok) "Tapped \"$text\"." else "Could not find clickable node \"$text\".")
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "ui.type_text",
+                name = "Type Into Field",
+                category = "Automation",
+                description = "Enters text into the focused or matching editable field using ACTION_SET_TEXT.",
+                effect = ToolEffect.DEVICE_DISPATCH,
+                params = listOf(
+                    ToolParamSpec("text", "string", true, "Text to enter"),
+                    ToolParamSpec("hint", "string", false, "Optional field hint or label")
+                )
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val a11y = com.example.service.JarvisAccessibilityService.instance
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.BLOCKED, "Accessibility Service is disabled.")
+                val text = args["text"].orEmpty()
+                val ok = a11y.typeText(text, args["hint"])
+                return ToolResult(spec.id, ok, if (ok) ExecutionStatus.COMPLETED else ExecutionStatus.ERROR, if (ok) "Entered text." else "No editable input field found.")
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "ui.scroll",
+                name = "Scroll Screen",
+                category = "Automation",
+                description = "Scrolls the active scrollable container up or down.",
+                effect = ToolEffect.DEVICE_DISPATCH,
+                params = listOf(ToolParamSpec("direction", "string", false, "up or down"))
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val a11y = com.example.service.JarvisAccessibilityService.instance
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.BLOCKED, "Accessibility Service is disabled.")
+                val dir = args["direction"].orEmpty().ifBlank { "down" }
+                val ok = a11y.scroll(dir)
+                return ToolResult(spec.id, ok, if (ok) ExecutionStatus.COMPLETED else ExecutionStatus.ERROR, if (ok) "Scrolled $dir." else "No scrollable view found.")
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "ui.global_action",
+                name = "Global Navigation Action",
+                category = "Automation",
+                description = "Triggers Back, Home, Recents, Notifications, or Quick Settings via AccessibilityService.",
+                effect = ToolEffect.DEVICE_DISPATCH,
+                params = listOf(ToolParamSpec("action", "string", true, "back, home, recents, notifications, quick_settings"))
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val a11y = com.example.service.JarvisAccessibilityService.instance
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.BLOCKED, "Accessibility Service is disabled.")
+                val action = args["action"].orEmpty()
+                val ok = a11y.performGlobal(action)
+                return ToolResult(spec.id, ok, if (ok) ExecutionStatus.COMPLETED else ExecutionStatus.ERROR, if (ok) "Performed $action." else "Unsupported global action: $action")
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "contacts.lookup",
+                name = "Lookup Contact",
+                category = "Phone",
+                description = "Looks up a contact's phone number when READ_CONTACTS is granted.",
+                effect = ToolEffect.READ_ONLY,
+                params = listOf(ToolParamSpec("name", "string", true, "Contact display name"))
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val q = args["name"].orEmpty()
+                val hit = deviceController.lookupContactNumber(q)
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.ERROR, "Contact \"$q\" not found or READ_CONTACTS not granted.")
+                return ToolResult(spec.id, true, ExecutionStatus.COMPLETED, "${hit.first}: ${hit.second}", mapOf("name" to hit.first, "number" to hit.second))
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "phone.call",
+                name = "Call Contact",
+                category = "Phone",
+                description = "Places a phone call (or opens dialer if CALL_PHONE is not granted).",
+                effect = ToolEffect.EXTERNAL_HANDOFF,
+                approval = ApprovalRequirement.USER_CONFIRMATION,
+                params = listOf(ToolParamSpec("target", "string", true, "Contact name or phone number"))
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val out = deviceController.callContact(args["target"].orEmpty())
+                return ToolResult(spec.id, out.status != "Error", if (out.status == "Error") ExecutionStatus.ERROR else ExecutionStatus.DISPATCHED, out.message)
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "sms.send",
+                name = "Send SMS",
+                category = "Phone",
+                description = "Sends an SMS (or opens Messages composer if SEND_SMS is not granted).",
+                effect = ToolEffect.EXTERNAL_HANDOFF,
+                approval = ApprovalRequirement.USER_CONFIRMATION,
+                params = listOf(
+                    ToolParamSpec("target", "string", true, "Contact name or number"),
+                    ToolParamSpec("message", "string", true, "SMS body text")
+                )
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val out = deviceController.sendSms(args["target"].orEmpty(), args["message"].orEmpty())
+                return ToolResult(spec.id, out.status != "Error", if (out.status == "Error") ExecutionStatus.ERROR else ExecutionStatus.COMPLETED, out.message)
+            }
+        },
+        object : ToolHandler {
+            override val spec = ToolSpec(
+                id = "device.write_brightness",
+                name = "Set Brightness",
+                category = "Device",
+                description = "Updates screen brightness percentage using WRITE_SETTINGS.",
+                effect = ToolEffect.LOCAL_MUTATION,
+                params = listOf(ToolParamSpec("percent", "number", true, "1..100"))
+            )
+            override suspend fun execute(args: Map<String, String>): ToolResult {
+                val pct = args["percent"]?.toIntOrNull()
+                    ?: return ToolResult(spec.id, false, ExecutionStatus.ERROR, "Invalid brightness percentage.")
+                val out = deviceController.setScreenBrightnessPercent(pct)
+                return ToolResult(spec.id, out.status == "Completed", if (out.status == "Completed") ExecutionStatus.COMPLETED else ExecutionStatus.ERROR, out.message)
+            }
         }
     )
 }

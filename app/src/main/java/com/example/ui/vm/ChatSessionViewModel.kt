@@ -47,6 +47,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     private val vault = app.vault
     private val settingsStore = app.settingsStore
     private val deviceController = app.deviceController
+    private val automationOrchestrator = app.automationOrchestrator
     val speechController = app.speechController
     private val aiClient = app.aiClient
     private val toolRegistry = app.toolRegistry
@@ -78,9 +79,12 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     val sessionState: StateFlow<SessionVisualState> = speechController.state
     val audioLevel: StateFlow<Float> = speechController.audioLevel
     val partialTranscript: StateFlow<String> = speechController.partialTranscript
+    val speechError: StateFlow<String?> = speechController.lastError
+    val voiceFallbackBanner: StateFlow<String?> = speechController.voiceFallbackBanner
     val isMuted: StateFlow<Boolean> = speechController.isMuted
     val isSpeakerOn: StateFlow<Boolean> = speechController.isSpeakerOn
     val pendingLaunch: StateFlow<PendingLaunchAction?> = deviceController.pendingLaunch
+    val pendingSend: StateFlow<com.example.core.PendingSendConfirmation?> = automationOrchestrator.pendingSend
 
     private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
     val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
@@ -133,6 +137,21 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             settingsStore.update { it.copy(localOnly = false) }
             _bannerMessage.value = "Local Only disabled — external AI providers are now active."
         }
+    }
+
+    fun enableLocalTtsFallback() {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(useLocalTtsFallback = true) }
+            speechController.clearVoiceFallbackBanner()
+            if (speechController.state.value == SessionVisualState.ERROR) {
+                speechController.setState(SessionVisualState.IDLE, null)
+            }
+            _bannerMessage.value = "Switched to Local Android TTS fallback."
+        }
+    }
+
+    fun dismissVoiceFallbackBanner() {
+        speechController.clearVoiceFallbackBanner()
     }
 
     fun resolveDisplayName(context: Context, uri: Uri): String = runCatching {
@@ -198,6 +217,15 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun dismissPendingLaunch() = deviceController.clearPendingLaunch()
+
+    fun confirmPendingSend() {
+        val res = automationOrchestrator.confirmPendingSend()
+        showBanner(res.summary)
+    }
+
+    fun dismissPendingSend() {
+        automationOrchestrator.dismissPendingSend()
+    }
 
     fun submitUserInput(rawText: String, sourceMode: String = "TEXT", visionContext: String? = null) {
         val text = rawText.trim()
@@ -278,6 +306,29 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                             val res = toolRegistry.execute(PlanStep("s1", "app.launch", args))
                             emitAssistantMessage(activeId, res.summary, sourceMode, "app.launch", res.status.label)
                         }
+                    }
+                    is NluIntent.SendMessage -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val s = settings.value
+                        val res = automationOrchestrator.runSendMessageFlow(
+                            appQuery = intent.appQuery,
+                            contactName = intent.contactName,
+                            messageText = intent.messageText,
+                            autoSend = s.autoSendMessages,
+                            showOverlay = s.floatingOverlayEnabled
+                        )
+                        emitAssistantMessage(
+                            activeId,
+                            res.summary,
+                            sourceMode,
+                            "automation.send_message",
+                            res.status
+                        )
+                    }
+                    is NluIntent.CallContact -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val out = deviceController.callContact(intent.contactName)
+                        emitAssistantMessage(activeId, out.message, sourceMode, "phone.call", out.status)
                     }
                     is NluIntent.ToggleTorch -> {
                         speechController.setState(SessionVisualState.EXECUTING)
@@ -383,6 +434,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
 
+        val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
         val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val memoriesText = dao.getAllMemoriesOnce().take(12).joinToString("\n") { "- ${it.label}: ${it.value}" }
         val systemPrompt = buildString {
@@ -398,7 +450,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         val history = dao.getAllMessagesOnce().filter { it.threadId == threadId }
         val result = try {
             aiClient.chat(
-                provider = chosen,
+                provider = effectiveChatProvider,
                 apiKey = apiKey,
                 systemPrompt = systemPrompt,
                 history = history,
@@ -501,8 +553,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 val visionSystemPrompt = "Look at the attached camera image. First answer in 2–3 short, simple sentences in the user's language (Hindi/Hinglish/English): clearly state what the object/scene is and what it is used for. Do not describe camera metadata or say 'unknown' unless the image is completely blank. Only give a long detailed explanation if the user explicitly asks for details."
 
                 speechController.setState(SessionVisualState.THINKING)
+                val effectiveVisionProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
                 val result = aiClient.chat(
-                    provider = chosen,
+                    provider = effectiveVisionProvider,
                     apiKey = apiKey,
                     systemPrompt = visionSystemPrompt,
                     history = listOf(userMsg),
@@ -603,14 +656,18 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
 
         val s = settings.value
         if (speakReply && s.voiceAssistantEnabled && (s.autoSpeak || sourceMode == "VOICE")) {
+            val effectiveVoiceProvider = activeProvider?.let {
+                it.copy(modelId = s.voiceLiveModelId.ifBlank { it.modelId })
+            }
             speechController.speak(
                 text = content.take(500),
                 voiceId = s.selectedVoiceId,
                 rate = s.speechRate,
                 pitch = s.speechPitch,
                 languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
-                activeProvider = activeProvider,
-                apiKey = apiKey
+                activeProvider = effectiveVoiceProvider,
+                apiKey = apiKey,
+                useLocalFallbackOnly = s.useLocalTtsFallback
             )
         } else if (speechController.state.value != SessionVisualState.ERROR) {
             speechController.setState(SessionVisualState.IDLE)

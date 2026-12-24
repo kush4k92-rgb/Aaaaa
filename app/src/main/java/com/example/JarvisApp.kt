@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import com.example.core.AiMediaClient
 import com.example.core.AiProviderClient
+import com.example.core.AppAutomationOrchestrator
 import com.example.core.BackupManager
 import com.example.core.NativeDeviceController
 import com.example.core.SpeechSessionController
@@ -17,6 +18,7 @@ class JarvisApp : Application() {
     val vault by lazy { KeystoreVault(this) }
     val settingsStore by lazy { SettingsDataStore(this) }
     val deviceController by lazy { NativeDeviceController(this) }
+    val automationOrchestrator by lazy { AppAutomationOrchestrator(this, deviceController) }
     val speechController by lazy { SpeechSessionController(this) }
     val aiClient by lazy { AiProviderClient() }
     val mediaClient by lazy { AiMediaClient(aiClient) }
@@ -27,13 +29,17 @@ class JarvisApp : Application() {
             deviceController = deviceController,
             dao = dao,
             backupManager = backupManager,
-            onCancelActiveWork = { speechController.interrupt() }
+            onCancelActiveWork = {
+                speechController.interrupt()
+                automationOrchestrator.cancelActiveFlow()
+            }
         )
     }
 
     override fun onTerminate() {
         deviceController.release()
         speechController.release()
+        automationOrchestrator.cancelActiveFlow()
         super.onTerminate()
     }
 }

@@ -240,10 +240,10 @@ fun HomeControlCard(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = if (compact) 12.dp else 16.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                ControlQuickTile(Icons.Rounded.GridView, "App Launcher", true, { onOpenToolsHub(0) }, Modifier.weight(1f).testTag("tile_app_launcher"))
-                ControlQuickTile(Icons.Outlined.Smartphone, "Phone Controls", false, { onOpenToolsHub(1) }, Modifier.weight(1f).testTag("tile_phone_controls"))
+                ControlQuickTile(Icons.Rounded.GridView, "App\nLauncher", true, { onOpenToolsHub(0) }, Modifier.weight(1f).testTag("tile_app_launcher"))
+                ControlQuickTile(Icons.Outlined.Smartphone, "Phone\nControl", false, { onOpenToolsHub(1) }, Modifier.weight(1f).testTag("tile_phone_controls"))
                 ControlQuickTile(Icons.Rounded.Memory, "AI Brain", false, onOpenAiBrain, Modifier.weight(1f).testTag("tile_ai_brain"))
-                ControlQuickTile(Icons.Rounded.WorkspacePremium, "Skills status", false, onOpenSkills, Modifier.weight(1f).testTag("tile_skills_status"), "$activeSkillsCount active")
+                ControlQuickTile(Icons.Rounded.WorkspacePremium, "Skills", false, onOpenSkills, Modifier.weight(1f).testTag("tile_skills_status"), "$activeSkillsCount active")
             }
             Spacer(modifier = Modifier.height(14.dp))
             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(colors.border.copy(alpha = 0.7f)))
@@ -280,12 +280,30 @@ private fun ControlQuickTile(
                 .border(1.dp, if (highlight) colors.accent.copy(alpha = 0.72f) else colors.border, RoundedCornerShape(13.dp)),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, label, tint = if (highlight) colors.accent else colors.textSecondary, modifier = Modifier.size(22.dp))
+            Icon(icon, label.replace("\n", " "), tint = if (highlight) colors.accent else colors.textSecondary, modifier = Modifier.size(22.dp))
         }
-        Spacer(modifier = Modifier.height(7.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall, color = colors.textPrimary, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = androidx.compose.ui.unit.TextUnit(10.5f, androidx.compose.ui.unit.TextUnitType.Sp),
+                lineHeight = androidx.compose.ui.unit.TextUnit(13f, androidx.compose.ui.unit.TextUnitType.Sp)
+            ),
+            color = colors.textPrimary,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            maxLines = 2
+        )
         if (subtitle != null) {
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = colors.success, textAlign = TextAlign.Center, maxLines = 1)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = androidx.compose.ui.unit.TextUnit(10f, androidx.compose.ui.unit.TextUnitType.Sp)
+                ),
+                color = colors.success,
+                textAlign = TextAlign.Center,
+                maxLines = 1
+            )
         }
     }
 }

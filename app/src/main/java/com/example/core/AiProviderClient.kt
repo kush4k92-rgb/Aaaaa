@@ -238,6 +238,19 @@ class AiProviderClient(
             .trimEnd('/')
     }
 
+    /**
+     * Strips duplicate leading "models/" prefixes so Gemini endpoints never hit /models/models/... 404.
+     */
+    internal fun normalizeModelId(raw: String, protocol: String = "gemini"): String {
+        var clean = raw.trim().trimStart('/')
+        if (protocol.equals("gemini", ignoreCase = true)) {
+            while (clean.startsWith("models/", ignoreCase = true)) {
+                clean = clean.substringAfter("/").trimStart('/')
+            }
+        }
+        return clean
+    }
+
     suspend fun testConnection(
         baseUrl: String,
         protocol: String,
@@ -325,6 +338,14 @@ class AiProviderClient(
 
         runCatching {
             val cleanBase = normalizeBaseUrl(baseUrl)
+            val cleanModel = normalizeModelId(modelId, protocol)
+            val effectiveSystem = buildString {
+                if (systemPrompt.isNotBlank()) {
+                    append(systemPrompt.trim())
+                    append("\n\n")
+                }
+                append(ADAPTIVE_FORMAT_INSTRUCTION)
+            }
             val temperature = when (routerMode) {
                 RouterMode.FAST -> 0.4
                 RouterMode.DEEP_THINKING -> 0.25
@@ -335,13 +356,13 @@ class AiProviderClient(
 
             val request = when (protocol) {
                 "gemini" -> buildGeminiRequest(
-                    cleanBase, modelId, apiKey.orEmpty(), systemPrompt, history, temperature, maxTokens, imageBase64, imageMimeType
+                    cleanBase, cleanModel, apiKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
                 )
                 "anthropic" -> buildAnthropicRequest(
-                    cleanBase, modelId, apiKey.orEmpty(), systemPrompt, history, maxTokens, imageBase64, imageMimeType
+                    cleanBase, cleanModel, apiKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
                 )
                 else -> buildOpenAiRequest(
-                    cleanBase, modelId, apiKey, systemPrompt, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
+                    cleanBase, cleanModel, apiKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
                 )
             }
 
@@ -633,5 +654,25 @@ class AiProviderClient(
 
     companion object {
         const val DEFAULT_MAX_OUTPUT_TOKENS = 8192
+
+        const val ADAPTIVE_FORMAT_INSTRUCTION = """
+Formatting rules (adapt cleanly to the user's question):
+- Simple factual questions: answer directly in 2-3 crisp lines.
+- Step-by-step / how-to: numbered steps with **bold lead-ins**.
+- Comparisons: compact Markdown table.
+- Math / Science: clean step-by-step calculations using readable Unicode symbols (×, ÷, √, ², ³, π, →) and plain matrix rows instead of raw LaTeX like \mathbf or \begin{vmatrix}.
+- Code: fenced code blocks with language tags.
+- Always complete your answer fully without stopping mid-sentence.
+"""
+
+        fun normalizeModelIdStatic(raw: String, protocol: String = "gemini"): String {
+            var clean = raw.trim().trimStart('/')
+            if (protocol.equals("gemini", ignoreCase = true)) {
+                while (clean.startsWith("models/", ignoreCase = true)) {
+                    clean = clean.substringAfter("/").trimStart('/')
+                }
+            }
+            return clean
+        }
     }
 }
