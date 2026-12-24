@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">JARVIS 2.0</string>
+    <string name="jarvis_brand">JARVIS</string>
+    <string name="jarvis_version">2.0</string>
+    <string name="status_ready">SYSTEM READY</string>
+    <string name="status_listening">LISTENING...</string>
+    <string name="status_transcribing">TRANSCRIBING...</string>
+    <string name="status_understanding">UNDERSTANDING...</string>
+    <string name="status_thinking">THINKING...</string>
+    <string name="status_executing">EXECUTING...</string>
+    <string name="status_speaking">SPEAKING...</string>
+    <string name="status_interrupted">INTERRUPTED</string>
+    <string name="status_paused">PAUSED</string>
+    <string name="status_error">ERROR</string>
+    <string name="status_ended">SESSION ENDED</string>
+    <string name="home_helper">How can I help you today?</string>
+    <string name="input_placeholder">Ask JARVIS or speak...</string>
+    <string name="app_control_title">App Control</string>
+    <string name="app_control_subtitle">&amp; System Tools</string>
+    <string name="recent_projects">Recent Projects</string>
+    <string name="active_tasks">Active Tasks</string>
+    <string name="cd_menu">Open navigation drawer</string>
+    <string name="cd_history">Recent chats</string>
+    <string name="cd_settings">Settings</string>
+    <string name="cd_attach">Attach files, images, or documents</string>
+    <string name="cd_send">Send message</string>
+    <string name="cd_reactor">Voice reactor. Tap to start or toggle live voice session.</string>
+</resources>

@@ -1,0 +1,249 @@
+package com.example.data.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.jarvisDataStore: DataStore<Preferences> by preferencesDataStore(name = "jarvis_settings")
+
+enum class RouterMode(val label: String, val subtitle: String) {
+    FAST("Fast", "Low-latency replies"),
+    DEEP_THINKING("Deep Thinking", "Thorough reasoning"),
+    AUTO("Auto Mode", "Smart task routing"),
+    VIP("VIP Response", "Maximum precision");
+
+    companion object {
+        fun fromName(name: String): RouterMode = entries.firstOrNull { it.name == name } ?: AUTO
+    }
+}
+
+enum class SpeechLanguage(val label: String, val localeTag: String) {
+    AUTO("Auto Detect", ""),
+    HINDI("Hindi (हिंदी)", "hi-IN"),
+    HINGLISH("Hinglish", "en-IN"),
+    BHOJPURI("Bhojpuri (भोजपुरी)", "bho-IN"),
+    ENGLISH("English", "en-US");
+
+    companion object {
+        fun fromName(name: String): SpeechLanguage = entries.firstOrNull { it.name == name } ?: AUTO
+    }
+}
+
+data class JarvisSettings(
+    // 1. Appearance
+    val themeMode: String = "DARK",
+    val accentPreset: String = "CYAN",
+    val reactorStyle: String = "ARC_CORE",
+    val animationEnabled: Boolean = true,
+    val animationIntensity: Float = 0.85f,
+    val reduceMotion: Boolean = false,
+    val compactLayout: Boolean = false,
+    val textScale: Float = 1.0f,
+
+    // 2. Voice & Speech
+    val voiceAssistantEnabled: Boolean = true,
+    val autoSpeak: Boolean = true,
+    val liveConversation: Boolean = false,
+    val speechLanguage: String = "AUTO",
+    val voiceGender: String = "FEMALE", // MALE or FEMALE
+    val selectedVoiceId: String = "",
+    val speechRate: Float = 1.0f,
+    val speechPitch: Float = 1.0f,
+
+    // 3. AI Providers / Router
+    val routerMode: String = "AUTO",
+    val freeModelsOnly: Boolean = false,
+
+    // 4. Intelligence & Mind
+    val customInstructions: String = "",
+
+    // 5. Vision & Attachments
+    val ocrEnabled: Boolean = true,
+    val stableObjectChips: Boolean = true,
+    val autoAttachVoiceContext: Boolean = true,
+    val attachmentRetentionDays: Int = 30,
+
+    // 6. Folder Sync & Backup
+    val autoBackupEnabled: Boolean = false,
+    val backupFolderUri: String = "",
+    val backupFolderLabel: String = "",
+    val lastBackupAt: Long = 0L,
+
+    // Profile
+    val userDisplayName: String = "Operator",
+    val activeThreadId: String = "default_thread"
+)
+
+class SettingsDataStore(private val context: Context) {
+    private object Keys {
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val ACCENT_PRESET = stringPreferencesKey("accent_preset")
+        val REACTOR_STYLE = stringPreferencesKey("reactor_style")
+        val ANIMATION_ENABLED = booleanPreferencesKey("animation_enabled")
+        val ANIMATION_INTENSITY = floatPreferencesKey("animation_intensity")
+        val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
+        val COMPACT_LAYOUT = booleanPreferencesKey("compact_layout")
+        val TEXT_SCALE = floatPreferencesKey("text_scale")
+
+        val VOICE_ASSISTANT_ENABLED = booleanPreferencesKey("voice_assistant_enabled")
+        val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
+        val LIVE_CONVERSATION = booleanPreferencesKey("live_conversation")
+        val SPEECH_LANGUAGE = stringPreferencesKey("speech_language")
+        val VOICE_GENDER = stringPreferencesKey("voice_gender")
+        val SELECTED_VOICE_ID = stringPreferencesKey("selected_voice_id")
+        val SPEECH_RATE = floatPreferencesKey("speech_rate")
+        val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
+
+        val ROUTER_MODE = stringPreferencesKey("router_mode")
+        val FREE_MODELS_ONLY = booleanPreferencesKey("free_models_only")
+        val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
+
+        val OCR_ENABLED = booleanPreferencesKey("ocr_enabled")
+        val STABLE_OBJECT_CHIPS = booleanPreferencesKey("stable_object_chips")
+        val AUTO_ATTACH_VOICE_CONTEXT = booleanPreferencesKey("auto_attach_voice_context")
+        val ATTACHMENT_RETENTION_DAYS = intPreferencesKey("attachment_retention_days")
+
+        val AUTO_BACKUP_ENABLED = booleanPreferencesKey("auto_backup_enabled")
+        val BACKUP_FOLDER_URI = stringPreferencesKey("backup_folder_uri")
+        val BACKUP_FOLDER_LABEL = stringPreferencesKey("backup_folder_label")
+        val LAST_BACKUP_AT = longPreferencesKey("last_backup_at")
+
+        val USER_DISPLAY_NAME = stringPreferencesKey("user_display_name")
+        val ACTIVE_THREAD_ID = stringPreferencesKey("active_thread_id")
+    }
+
+    val settingsFlow: Flow<JarvisSettings> = context.jarvisDataStore.data.map { p ->
+        JarvisSettings(
+            themeMode = p[Keys.THEME_MODE] ?: "DARK",
+            accentPreset = p[Keys.ACCENT_PRESET] ?: "CYAN",
+            reactorStyle = p[Keys.REACTOR_STYLE] ?: "ARC_CORE",
+            animationEnabled = p[Keys.ANIMATION_ENABLED] ?: true,
+            animationIntensity = p[Keys.ANIMATION_INTENSITY] ?: 0.85f,
+            reduceMotion = p[Keys.REDUCE_MOTION] ?: false,
+            compactLayout = p[Keys.COMPACT_LAYOUT] ?: false,
+            textScale = p[Keys.TEXT_SCALE] ?: 1.0f,
+            voiceAssistantEnabled = p[Keys.VOICE_ASSISTANT_ENABLED] ?: true,
+            autoSpeak = p[Keys.AUTO_SPEAK] ?: true,
+            liveConversation = p[Keys.LIVE_CONVERSATION] ?: false,
+            speechLanguage = p[Keys.SPEECH_LANGUAGE] ?: "AUTO",
+            voiceGender = p[Keys.VOICE_GENDER] ?: "FEMALE",
+            selectedVoiceId = p[Keys.SELECTED_VOICE_ID] ?: "",
+            speechRate = p[Keys.SPEECH_RATE] ?: 1.0f,
+            speechPitch = p[Keys.SPEECH_PITCH] ?: 1.0f,
+            routerMode = p[Keys.ROUTER_MODE] ?: "AUTO",
+            freeModelsOnly = p[Keys.FREE_MODELS_ONLY] ?: false,
+            customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
+            ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
+            stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
+            autoAttachVoiceContext = p[Keys.AUTO_ATTACH_VOICE_CONTEXT] ?: true,
+            attachmentRetentionDays = p[Keys.ATTACHMENT_RETENTION_DAYS] ?: 30,
+            autoBackupEnabled = p[Keys.AUTO_BACKUP_ENABLED] ?: false,
+            backupFolderUri = p[Keys.BACKUP_FOLDER_URI] ?: "",
+            backupFolderLabel = p[Keys.BACKUP_FOLDER_LABEL] ?: "",
+            lastBackupAt = p[Keys.LAST_BACKUP_AT] ?: 0L,
+            userDisplayName = p[Keys.USER_DISPLAY_NAME] ?: "Operator",
+            activeThreadId = p[Keys.ACTIVE_THREAD_ID] ?: "default_thread"
+        )
+    }
+
+    suspend fun update(block: (JarvisSettings) -> JarvisSettings) {
+        context.jarvisDataStore.edit { p ->
+            val current = JarvisSettings(
+                themeMode = p[Keys.THEME_MODE] ?: "DARK",
+                accentPreset = p[Keys.ACCENT_PRESET] ?: "CYAN",
+                reactorStyle = p[Keys.REACTOR_STYLE] ?: "ARC_CORE",
+                animationEnabled = p[Keys.ANIMATION_ENABLED] ?: true,
+                animationIntensity = p[Keys.ANIMATION_INTENSITY] ?: 0.85f,
+                reduceMotion = p[Keys.REDUCE_MOTION] ?: false,
+                compactLayout = p[Keys.COMPACT_LAYOUT] ?: false,
+                textScale = p[Keys.TEXT_SCALE] ?: 1.0f,
+                voiceAssistantEnabled = p[Keys.VOICE_ASSISTANT_ENABLED] ?: true,
+                autoSpeak = p[Keys.AUTO_SPEAK] ?: true,
+                liveConversation = p[Keys.LIVE_CONVERSATION] ?: false,
+                speechLanguage = p[Keys.SPEECH_LANGUAGE] ?: "AUTO",
+                voiceGender = p[Keys.VOICE_GENDER] ?: "FEMALE",
+                selectedVoiceId = p[Keys.SELECTED_VOICE_ID] ?: "",
+                speechRate = p[Keys.SPEECH_RATE] ?: 1.0f,
+                speechPitch = p[Keys.SPEECH_PITCH] ?: 1.0f,
+                routerMode = p[Keys.ROUTER_MODE] ?: "AUTO",
+                freeModelsOnly = p[Keys.FREE_MODELS_ONLY] ?: false,
+                customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
+                ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
+                stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
+                autoAttachVoiceContext = p[Keys.AUTO_ATTACH_VOICE_CONTEXT] ?: true,
+                attachmentRetentionDays = p[Keys.ATTACHMENT_RETENTION_DAYS] ?: 30,
+                autoBackupEnabled = p[Keys.AUTO_BACKUP_ENABLED] ?: false,
+                backupFolderUri = p[Keys.BACKUP_FOLDER_URI] ?: "",
+                backupFolderLabel = p[Keys.BACKUP_FOLDER_LABEL] ?: "",
+                lastBackupAt = p[Keys.LAST_BACKUP_AT] ?: 0L,
+                userDisplayName = p[Keys.USER_DISPLAY_NAME] ?: "Operator",
+                activeThreadId = p[Keys.ACTIVE_THREAD_ID] ?: "default_thread"
+            )
+            val updated = block(current)
+            p[Keys.THEME_MODE] = updated.themeMode
+            p[Keys.ACCENT_PRESET] = updated.accentPreset
+            p[Keys.REACTOR_STYLE] = updated.reactorStyle
+            p[Keys.ANIMATION_ENABLED] = updated.animationEnabled
+            p[Keys.ANIMATION_INTENSITY] = updated.animationIntensity
+            p[Keys.REDUCE_MOTION] = updated.reduceMotion
+            p[Keys.COMPACT_LAYOUT] = updated.compactLayout
+            p[Keys.TEXT_SCALE] = updated.textScale
+            p[Keys.VOICE_ASSISTANT_ENABLED] = updated.voiceAssistantEnabled
+            p[Keys.AUTO_SPEAK] = updated.autoSpeak
+            p[Keys.LIVE_CONVERSATION] = updated.liveConversation
+            p[Keys.SPEECH_LANGUAGE] = updated.speechLanguage
+            p[Keys.VOICE_GENDER] = updated.voiceGender
+            p[Keys.SELECTED_VOICE_ID] = updated.selectedVoiceId
+            p[Keys.SPEECH_RATE] = updated.speechRate
+            p[Keys.SPEECH_PITCH] = updated.speechPitch
+            p[Keys.ROUTER_MODE] = updated.routerMode
+            p[Keys.FREE_MODELS_ONLY] = updated.freeModelsOnly
+            p[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
+            p[Keys.OCR_ENABLED] = updated.ocrEnabled
+            p[Keys.STABLE_OBJECT_CHIPS] = updated.stableObjectChips
+            p[Keys.AUTO_ATTACH_VOICE_CONTEXT] = updated.autoAttachVoiceContext
+            p[Keys.ATTACHMENT_RETENTION_DAYS] = updated.attachmentRetentionDays
+            p[Keys.AUTO_BACKUP_ENABLED] = updated.autoBackupEnabled
+            p[Keys.BACKUP_FOLDER_URI] = updated.backupFolderUri
+            p[Keys.BACKUP_FOLDER_LABEL] = updated.backupFolderLabel
+            p[Keys.LAST_BACKUP_AT] = updated.lastBackupAt
+            p[Keys.USER_DISPLAY_NAME] = updated.userDisplayName
+            p[Keys.ACTIVE_THREAD_ID] = updated.activeThreadId
+        }
+    }
+
+    suspend fun resetAppearance() = update {
+        it.copy(
+            themeMode = "DARK",
+            accentPreset = "CYAN",
+            reactorStyle = "ARC_CORE",
+            animationEnabled = true,
+            animationIntensity = 0.85f,
+            reduceMotion = false,
+            compactLayout = false,
+            textScale = 1.0f
+        )
+    }
+
+    suspend fun resetVoice() = update {
+        it.copy(
+            voiceAssistantEnabled = true,
+            autoSpeak = true,
+            liveConversation = false,
+            speechLanguage = "AUTO",
+            voiceGender = "FEMALE",
+            selectedVoiceId = "",
+            speechRate = 1.0f,
+            speechPitch = 1.0f
+        )
+    }
+}

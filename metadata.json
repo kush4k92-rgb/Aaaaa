@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS 2.0",
+  "description": "Multimodal AI personal assistant HUD with live voice reactor, vision, creative studios, local Room DB, encrypted API vault, and Android device control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

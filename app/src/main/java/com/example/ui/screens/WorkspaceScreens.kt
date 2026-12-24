@@ -1,0 +1,422 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.data.db.ChatThreadEntity
+import com.example.data.db.ProjectEntity
+import com.example.data.db.TaskEntity
+import com.example.data.prefs.JarvisSettings
+import com.example.ui.components.CircularProgressRing
+import com.example.ui.components.HudIconButton
+import com.example.ui.components.JarvisCard
+import com.example.ui.theme.JarvisTheme
+
+@Composable
+fun SubScreenHeader(title: String, subtitle: String? = null, onBack: () -> Unit) {
+    val colors = JarvisTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        HudIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+fun RecentChatsScreen(
+    threads: List<ChatThreadEntity>,
+    activeThreadId: String,
+    onSelect: (String) -> Unit,
+    onNewChat: () -> Unit,
+    onDelete: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    Column(modifier = Modifier.fillMaxSize().background(colors.background)) {
+        SubScreenHeader("Recent Chats", "${threads.size} conversation(s)", onBack)
+        Button(
+            onClick = onNewChat,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Start New Chat", fontWeight = FontWeight.Bold)
+        }
+        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(threads, key = { it.id }) { t ->
+                val isActive = t.id == activeThreadId
+                JarvisCard(onClick = { onSelect(t.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                t.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (isActive) colors.accent else colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                t.lastMessagePreview.ifBlank { "No messages yet" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier.minimumInteractiveComponentSize().clickable { onDelete(t.id) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, "Delete chat", tint = colors.error, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProjectsScreen(
+    projects: List<ProjectEntity>,
+    onAddProject: (title: String, studioType: String, desc: String) -> Unit,
+    onDeleteProject: (String) -> Unit,
+    onOpenStudios: () -> Unit,
+    onBack: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    var title by remember { mutableStateOf("") }
+    var desc by remember { mutableStateOf("") }
+
+    Column(modifier = Modifier.fillMaxSize().background(colors.background)) {
+        SubScreenHeader("Recent Projects", "${projects.size} saved locally", onBack)
+        JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("New project name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("Short description") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { if (title.isNotBlank()) { onAddProject(title, "APP_WEB", desc); title = ""; desc = "" } },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Create Project", fontWeight = FontWeight.Bold) }
+                    OutlinedButton(onClick = onOpenStudios, modifier = Modifier.weight(1f)) { Text("Open Studios") }
+                }
+            }
+        }
+        if (projects.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text("No projects yet. Create one above or save from AI Studios.", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+            }
+        } else {
+            LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(projects, key = { it.id }) { p ->
+                    JarvisCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(p.studioType, style = MaterialTheme.typography.labelSmall, color = colors.accent)
+                                Text(p.title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                                if (p.description.isNotBlank()) {
+                                    Text(p.description, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 2)
+                                }
+                            }
+                            Box(modifier = Modifier.minimumInteractiveComponentSize().clickable { onDeleteProject(p.id) }, contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.DeleteOutline, "Delete project", tint = colors.error, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TasksScreen(
+    tasks: List<TaskEntity>,
+    onAddTask: (String) -> Unit,
+    onToggleTask: (TaskEntity) -> Unit,
+    onDeleteTask: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    var title by remember { mutableStateOf("") }
+    val done = tasks.count { it.isCompleted }
+    val pct = if (tasks.isEmpty()) 0f else done.toFloat() / tasks.size.toFloat()
+
+    Column(modifier = Modifier.fillMaxSize().background(colors.background)) {
+        SubScreenHeader("Active Tasks", "${tasks.size - done} pending • $done completed", onBack)
+        JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressRing(progress = pct, size = 56.dp, strokeWidth = 5.dp, centerLabel = "${(pct * 100).toInt()}%")
+                Spacer(modifier = Modifier.width(12.dp))
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    placeholder = { Text("Add task...") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f).testTag("tasks_input")
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                HudIconButton(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = "Add task",
+                    highlighted = title.isNotBlank(),
+                    onClick = { if (title.isNotBlank()) { onAddTask(title); title = "" } },
+                    testTag = "tasks_add_btn"
+                )
+            }
+        }
+        if (tasks.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text("No tasks yet. Add one above or say \"Add task: Buy milk\".", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+            }
+        } else {
+            LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(tasks, key = { it.id }) { t ->
+                    JarvisCard(onClick = { onToggleTask(t) }, modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (t.isCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                contentDescription = if (t.isCompleted) "Completed" else "Pending",
+                                tint = if (t.isCompleted) colors.success else colors.accent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                t.title,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    textDecoration = if (t.isCompleted) TextDecoration.LineThrough else TextDecoration.None
+                                ),
+                                color = if (t.isCompleted) colors.textSecondary else colors.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(modifier = Modifier.minimumInteractiveComponentSize().clickable { onDeleteTask(t.id) }, contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.DeleteOutline, "Delete task", tint = colors.error, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PermissionsScreen(
+    settings: JarvisSettings,
+    onOpenAppSettings: () -> Unit,
+    onBack: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val context = LocalContext.current
+    var micGranted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) }
+    var camGranted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { micGranted = it }
+    val camLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { camGranted = it }
+
+    Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
+        SubScreenHeader("Permission Center", "Point-of-use capability status", onBack)
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            PermissionRow("Microphone (Voice & Reactor)", Icons.Rounded.Mic, micGranted) {
+                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            PermissionRow("Camera (Live Vision & Torch)", Icons.Rounded.Visibility, camGranted) {
+                camLauncher.launch(Manifest.permission.CAMERA)
+            }
+            PermissionRow("SAF Backup Folder", Icons.Rounded.FolderOpen, settings.backupFolderUri.isNotBlank()) {
+                onOpenAppSettings()
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.Security, null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Open Android App Info")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionRow(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, granted: Boolean, onRequest: () -> Unit) {
+    val colors = JarvisTheme.colors
+    JarvisCard(modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, title, tint = if (granted) colors.success else colors.warning, modifier = Modifier.size(22.dp))
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                Text(if (granted) "Granted" else "Not granted yet", style = MaterialTheme.typography.bodySmall, color = if (granted) colors.success else colors.textSecondary)
+            }
+            if (!granted) {
+                OutlinedButton(onClick = onRequest) { Text("Grant") }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProfileScreen(
+    settings: JarvisSettings,
+    projectCount: Int,
+    taskCount: Int,
+    providerCount: Int,
+    memoryCount: Int,
+    onUpdateName: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenPermissions: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    var nameDraft by remember(settings.userDisplayName) { mutableStateOf(settings.userDisplayName) }
+
+    Column(
+        modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Profile", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+        JarvisCard(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier.size(56.dp).clip(CircleShape).background(colors.accent.copy(alpha = 0.14f)).border(1.dp, colors.accent, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Person, "Operator avatar", tint = colors.accent, modifier = Modifier.size(30.dp))
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(settings.userDisplayName, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                    Text("Local-first • No forced login", style = MaterialTheme.typography.bodySmall, color = colors.success)
+                }
+            }
+        }
+        JarvisCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = nameDraft, onValueChange = { nameDraft = it }, label = { Text("Display Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Button(
+                    onClick = { onUpdateName(nameDraft.trim().ifEmpty { "Operator" }) },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Save Name", fontWeight = FontWeight.Bold) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            StatMiniCard("Projects", "$projectCount", Modifier.weight(1f))
+            StatMiniCard("Tasks", "$taskCount", Modifier.weight(1f))
+            StatMiniCard("Providers", "$providerCount", Modifier.weight(1f))
+            StatMiniCard("Memories", "$memoryCount", Modifier.weight(1f))
+        }
+        JarvisCard(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Settings, null, tint = colors.accent)
+                Spacer(modifier = Modifier.width(12.dp))
+                Text("Settings Hub (6 Destinations)", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary, modifier = Modifier.weight(1f))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = colors.textSecondary)
+            }
+        }
+        JarvisCard(onClick = onOpenPermissions, modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Security, null, tint = colors.accent)
+                Spacer(modifier = Modifier.width(12.dp))
+                Text("Permission Control Center", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary, modifier = Modifier.weight(1f))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = colors.textSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatMiniCard(label: String, value: String, modifier: Modifier = Modifier) {
+    val colors = JarvisTheme.colors
+    JarvisCard(modifier = modifier) {
+        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(value, style = MaterialTheme.typography.titleMedium, color = colors.accent, fontWeight = FontWeight.Bold)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
+        }
+    }
+}
+
+@Composable
+fun HelpAboutScreen(onBack: () -> Unit) {
+    val colors = JarvisTheme.colors
+    Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
+        SubScreenHeader("Help & About", "JARVIS 2.0 • Android Native", onBack)
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            JarvisCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Architecture Guarantees", style = MaterialTheme.typography.titleSmall, color = colors.accent)
+                    Text("• User-supplied Direct/Custom API keys encrypted in Android Keystore (AES-256-GCM).", style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
+                    Text("• Local multilingual NLU handles Hindi, Hinglish, Roman Hindi, Bhojpuri & English interruptions/negations before tool execution.", style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
+                    Text("• Truthful execution badges distinguish Dispatched, HandedOff, Completed, Blocked, and Error states.", style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
+                    Text("• Portable SAF backup archives exclude all API keys and secrets.", style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
+                }
+            }
+        }
+    }
+}

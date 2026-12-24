@@ -1,0 +1,26 @@
+package com.example
+
+import android.app.Application
+import com.example.core.AiProviderClient
+import com.example.core.BackupManager
+import com.example.core.NativeDeviceController
+import com.example.core.SpeechSessionController
+import com.example.data.db.JarvisDatabase
+import com.example.data.prefs.SettingsDataStore
+import com.example.data.security.KeystoreVault
+
+class JarvisApp : Application() {
+    val database by lazy { JarvisDatabase.getInstance(this) }
+    val dao by lazy { database.jarvisDao() }
+    val vault by lazy { KeystoreVault(this) }
+    val settingsStore by lazy { SettingsDataStore(this) }
+    val deviceController by lazy { NativeDeviceController(this) }
+    val speechController by lazy { SpeechSessionController(this) }
+    val aiClient by lazy { AiProviderClient() }
+    val backupManager by lazy { BackupManager(this, dao) }
+
+    override fun onTerminate() {
+        speechController.release()
+        super.onTerminate()
+    }
+}
