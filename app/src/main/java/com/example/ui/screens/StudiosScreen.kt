@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -56,6 +57,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.core.tools.ToolResult
 import com.example.data.db.StudioArtifactEntity
 import com.example.ui.components.JarvisCard
 import com.example.ui.theme.JarvisTheme
@@ -76,6 +78,7 @@ fun StudiosScreen(
     onSpeakText: (String) -> Unit,
     onSaveProject: (title: String, studioType: String, desc: String, uiCode: String, fullCode: String) -> Unit,
     onSaveArtifact: (studioType: String, mode: String, title: String, prompt: String, outputText: String) -> Unit,
+    onExportZip: suspend (title: String, uiCode: String, fullCode: String) -> ToolResult,
     modifier: Modifier = Modifier
 ) {
     val colors = JarvisTheme.colors
@@ -116,7 +119,7 @@ fun StudiosScreen(
             0 -> ImageStudioPanel(onGenerateWithProvider, onSaveProject, onSaveArtifact)
             1 -> VideoStudioPanel(onGenerateWithProvider, onSaveProject, onSaveArtifact)
             2 -> AudioStudioPanel(onGenerateWithProvider, onSpeakText, onSaveArtifact)
-            3 -> AppWebStudioPanel(onGenerateWithProvider, onSaveProject)
+            3 -> AppWebStudioPanel(onGenerateWithProvider, onSaveProject, onExportZip)
         }
 
         if (artifacts.isNotEmpty()) {
@@ -416,7 +419,8 @@ private fun AudioStudioPanel(
 @Composable
 private fun AppWebStudioPanel(
     onGenerate: suspend (String, String) -> Pair<Boolean, String>,
-    onSaveProject: (String, String, String, String, String) -> Unit
+    onSaveProject: (String, String, String, String, String) -> Unit,
+    onExportZip: suspend (String, String, String) -> ToolResult
 ) {
     val colors = JarvisTheme.colors
     val context = LocalContext.current
@@ -557,14 +561,33 @@ private fun AppWebStudioPanel(
                         }
                         OutlinedButton(
                             onClick = {
-                                val share = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "${projectTitle.ifBlank { "JARVIS Studio" }} Source")
-                                    putExtra(Intent.EXTRA_TEXT, codeText.ifBlank { "No generated code yet." })
+                                scope.launch {
+                                    val title = projectTitle.ifBlank { if (platformTab == 0) "JarvisApp" else "JarvisWeb" }
+                                    val res = onExportZip(
+                                        title,
+                                        uiDesignCode.ifBlank { "// No UI Design Code generated yet." },
+                                        completeSourceCode.ifBlank { "// No Complete Source Code generated yet." }
+                                    )
+                                    val contentUriStr = res.contentUri
+                                    if (res.ok && !contentUriStr.isNullOrBlank()) {
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/zip"
+                                            putExtra(Intent.EXTRA_SUBJECT, "$title Project Archive (.zip)")
+                                            putExtra(Intent.EXTRA_STREAM, Uri.parse(contentUriStr))
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(share, "Export Project ZIP"))
+                                    } else {
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "$title Source")
+                                            putExtra(Intent.EXTRA_TEXT, codeText.ifBlank { res.summary })
+                                        }
+                                        context.startActivity(Intent.createChooser(share, "Export Source Code"))
+                                    }
                                 }
-                                context.startActivity(Intent.createChooser(share, "Export Source Code"))
                             },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).testTag("studio_export_zip_btn")
                         ) {
                             Icon(Icons.Rounded.Share, null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))

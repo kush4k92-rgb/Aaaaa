@@ -1,0 +1,379 @@
+package com.example.ui.vm
+
+import android.Manifest
+import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraManager
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.speech.SpeechRecognizer
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.JarvisApp
+import com.example.core.BackupSummary
+import com.example.core.ModelDiscoveryResult
+import com.example.core.StagedImport
+import com.example.core.VoiceOption
+import com.example.core.tools.CapabilityState
+import com.example.data.db.KnowledgeDocEntity
+import com.example.data.db.MemoryItemEntity
+import com.example.data.db.ProviderProfileEntity
+import com.example.data.db.SkillEntity
+import com.example.data.prefs.JarvisSettings
+import com.example.service.BackupWorker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.util.UUID
+
+data class CapabilityStatusItem(
+    val title: String,
+    val detail: String,
+    val state: CapabilityState
+)
+
+/**
+ * Lifecycle-safe ViewModel for Settings (6 destinations), AI Providers, Keystore vault,
+ * Intelligence & Mind (Memory/Skills/Knowledge), SAF BackupWorker, and Permission Control Center.
+ */
+class SettingsViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as JarvisApp
+    private val dao = app.dao
+    private val vault = app.vault
+    private val settingsStore = app.settingsStore
+    private val speechController = app.speechController
+    private val aiClient = app.aiClient
+    private val backupManager = app.backupManager
+
+    val settings: StateFlow<JarvisSettings> = settingsStore.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, JarvisSettings())
+
+    val providers: StateFlow<List<ProviderProfileEntity>> = dao.observeProviders()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val memories: StateFlow<List<MemoryItemEntity>> = dao.observeMemories()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val skills: StateFlow<List<SkillEntity>> = dao.observeSkills()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val knowledgeDocs: StateFlow<List<KnowledgeDocEntity>> = dao.observeKnowledgeDocs()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val availableVoices: StateFlow<List<VoiceOption>> = speechController.availableVoices
+    val ttsReady: StateFlow<Boolean> = speechController.ttsReady
+
+    private val _backupSummary = MutableStateFlow<BackupSummary?>(null)
+    val backupSummary: StateFlow<BackupSummary?> = _backupSummary.asStateFlow()
+
+    private val _stagedImport = MutableStateFlow<StagedImport?>(null)
+    val stagedImport: StateFlow<StagedImport?> = _stagedImport.asStateFlow()
+
+    private val _settingsToast = MutableStateFlow<String?>(null)
+    val settingsToast: StateFlow<String?> = _settingsToast.asStateFlow()
+
+    init {
+        refreshBackupSummary()
+    }
+
+    fun clearToast() { _settingsToast.value = null }
+
+    fun updateSettings(block: (JarvisSettings) -> JarvisSettings) {
+        viewModelScope.launch {
+            settingsStore.update(block)
+            val updated = settings.value
+            BackupWorker.schedulePeriodic(app, updated.autoBackupEnabled)
+        }
+    }
+
+    fun resetAppearance() {
+        viewModelScope.launch {
+            settingsStore.resetAppearance()
+            _settingsToast.value = "Appearance reset to default Dark Navy + Neon Cyan."
+        }
+    }
+
+    fun resetVoice() {
+        viewModelScope.launch {
+            settingsStore.resetVoice()
+            _settingsToast.value = "Voice & Speech settings reset."
+        }
+    }
+
+    fun saveProviderProfile(
+        existingId: String?,
+        name: String,
+        tabType: String,
+        vendor: String,
+        baseUrl: String,
+        protocol: String,
+        modelId: String,
+        isFreeModel: Boolean,
+        apiKeyPlaintext: String,
+        makeDefault: Boolean
+    ) {
+        viewModelScope.launch {
+            val id = existingId ?: UUID.randomUUID().toString()
+            val alias = "provider_key_$id"
+            val hadKey = vault.hasSecret(alias)
+            var hasKey = hadKey
+            if (apiKeyPlaintext.isNotBlank()) {
+                hasKey = vault.storeSecret(alias, apiKeyPlaintext.trim())
+            }
+            if (makeDefault || dao.getAllProvidersOnce().isEmpty()) {
+                dao.clearDefaultProvider()
+            }
+            dao.upsertProvider(
+                ProviderProfileEntity(
+                    id = id,
+                    name = name.trim().ifEmpty { vendor },
+                    tabType = tabType,
+                    vendor = vendor,
+                    baseUrl = baseUrl.trim(),
+                    protocol = protocol,
+                    modelId = modelId.trim(),
+                    isFreeModel = isFreeModel,
+                    isDefault = makeDefault || dao.getAllProvidersOnce().isEmpty(),
+                    keyAlias = alias,
+                    hasApiKey = hasKey,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            _settingsToast.value = "Saved provider \"$name\". Key encrypted in Android Keystore."
+        }
+    }
+
+    fun setDefaultProvider(id: String) {
+        viewModelScope.launch { dao.setDefaultProvider(id) }
+    }
+
+    fun deleteProvider(provider: ProviderProfileEntity) {
+        viewModelScope.launch {
+            vault.removeSecret(provider.keyAlias)
+            dao.deleteProvider(provider.id)
+        }
+    }
+
+    fun cancelModelDiscovery() = aiClient.cancelStaleDiscovery()
+
+    suspend fun discoverModels(baseUrl: String, protocol: String, apiKey: String?): ModelDiscoveryResult {
+        return aiClient.discoverModels(baseUrl, protocol, apiKey, localOnly = settings.value.localOnly)
+    }
+
+    suspend fun testProviderConnection(baseUrl: String, protocol: String, modelId: String, apiKey: String?): Pair<Boolean, String> {
+        val r = aiClient.testConnection(baseUrl, protocol, modelId, apiKey)
+        return if (r.ok) true to "Connected: \"${r.text.take(40)}\"" else false to r.error
+    }
+
+    fun previewVoice(voice: VoiceOption) {
+        val s = settings.value
+        val activeProv = providers.value.firstOrNull { it.isDefault } ?: providers.value.firstOrNull()
+        val key = activeProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+        speechController.speak(
+            text = "JARVIS 2.0 voice check. System ready.",
+            voiceId = voice.id,
+            rate = s.speechRate,
+            pitch = s.speechPitch,
+            languageTag = voice.locale,
+            activeProvider = activeProv,
+            apiKey = key
+        )
+    }
+
+    // ---- Memory, Skills, Knowledge Base ----
+
+    fun saveMemory(label: String, value: String, category: String = "General") {
+        if (label.isBlank() || value.isBlank()) return
+        viewModelScope.launch {
+            dao.upsertMemory(MemoryItemEntity(UUID.randomUUID().toString(), label.trim(), value.trim(), category))
+            refreshBackupSummary()
+        }
+    }
+
+    fun deleteMemory(id: String) { viewModelScope.launch { dao.deleteMemory(id); refreshBackupSummary() } }
+    fun clearMemories() { viewModelScope.launch { dao.clearMemories(); refreshBackupSummary() } }
+    fun setSkillEnabled(id: String, enabled: Boolean) { viewModelScope.launch { dao.setSkillEnabled(id, enabled) } }
+
+    fun importCustomSkill(name: String, description: String, triggerHint: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            dao.upsertSkill(
+                SkillEntity(
+                    id = "custom_${UUID.randomUUID().toString().take(8)}",
+                    name = name.trim(),
+                    description = description.trim().ifEmpty { "User-imported custom skill." },
+                    category = "Custom",
+                    triggerExamples = triggerHint.trim(),
+                    isEnabled = true,
+                    isBuiltIn = false
+                )
+            )
+        }
+    }
+
+    fun deleteCustomSkill(id: String) { viewModelScope.launch { dao.deleteCustomSkill(id) } }
+
+    fun importKnowledgeUri(context: Context, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val name = resolveDisplayName(context, uri)
+                val mime = context.contentResolver.getType(uri) ?: "text/plain"
+                val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                    val bos = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0 || total > 256_000) break
+                        bos.write(buf, 0, n)
+                        total += n
+                    }
+                    bos.toByteArray()
+                } ?: ByteArray(0)
+                val text = if (mime.startsWith("text/") || name.endsWith(".md") || name.endsWith(".txt") || name.endsWith(".json")) {
+                    String(bytes, Charsets.UTF_8)
+                } else {
+                    "Indexed document ($name, ${bytes.size} bytes). Attach in Chat for multimodal Q&A."
+                }
+                val chunks = (text.length / 600).coerceAtLeast(1)
+                dao.upsertKnowledgeDoc(
+                    KnowledgeDocEntity(UUID.randomUUID().toString(), name, mime, bytes.size.toLong(), text.take(24_000), chunks)
+                )
+                refreshBackupSummary()
+                _settingsToast.value = "Indexed \"$name\" ($chunks chunk(s))."
+            }.onFailure { e ->
+                _settingsToast.value = "Import failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    fun deleteKnowledgeDoc(id: String) { viewModelScope.launch { dao.deleteKnowledgeDoc(id); refreshBackupSummary() } }
+
+    // ---- SAF Backup & Restore ----
+
+    fun refreshBackupSummary() {
+        viewModelScope.launch { _backupSummary.value = backupManager.getSummary() }
+    }
+
+    fun setBackupFolder(uri: Uri) {
+        val label = uri.lastPathSegment?.substringAfterLast(':') ?: "Selected Folder"
+        updateSettings { it.copy(backupFolderUri = uri.toString(), backupFolderLabel = label) }
+        _settingsToast.value = "Backup folder linked: $label"
+    }
+
+    fun exportAllBackup() {
+        val uri = settings.value.backupFolderUri
+        if (uri.isBlank()) {
+            _settingsToast.value = "Select a backup folder first."
+            return
+        }
+        viewModelScope.launch {
+            backupManager.exportArchiveToFolder(uri)
+                .onSuccess { msg ->
+                    updateSettings { it.copy(lastBackupAt = System.currentTimeMillis()) }
+                    _settingsToast.value = msg
+                }
+                .onFailure { e -> _settingsToast.value = "Export failed: ${e.localizedMessage}" }
+        }
+    }
+
+    fun stageImportArchive(uri: Uri) {
+        viewModelScope.launch {
+            backupManager.stageImport(uri)
+                .onSuccess { _stagedImport.value = it }
+                .onFailure { e -> _settingsToast.value = "Validation failed: ${e.localizedMessage}" }
+        }
+    }
+
+    fun confirmStagedImport() {
+        val staged = _stagedImport.value ?: return
+        viewModelScope.launch {
+            val res = backupManager.applyStagedImport(staged)
+            _stagedImport.value = null
+            refreshBackupSummary()
+            res.onSuccess { _settingsToast.value = it }
+                .onFailure { _settingsToast.value = "Restore failed: ${it.localizedMessage}" }
+        }
+    }
+
+    fun dismissStagedImport() { _stagedImport.value = null }
+
+    // ---- Real OS Capability Probes (Permission Control Center) ----
+
+    fun probeCapabilities(context: Context): List<CapabilityStatusItem> {
+        val s = settings.value
+        val hasMicPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCamPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasCameraHw = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        val hasFlashHw = runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            cm?.cameraIdList?.any {
+                cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } == true
+        }.getOrDefault(false)
+        val speechAvail = SpeechRecognizer.isRecognitionAvailable(context)
+        val activeProviders = providers.value
+
+        return listOf(
+            CapabilityStatusItem(
+                title = "Microphone & Voice Reactor",
+                detail = if (!speechAvail) "No Android SpeechRecognizer service available" else if (hasMicPerm) "AudioRecord & SpeechRecognizer granted" else "Tap Grant to allow voice input",
+                state = when {
+                    !speechAvail -> CapabilityState.UNSUPPORTED
+                    hasMicPerm -> CapabilityState.READY
+                    else -> CapabilityState.PERMISSION_NEEDED
+                }
+            ),
+            CapabilityStatusItem(
+                title = "CameraX Live Vision",
+                detail = if (!hasCameraHw) "No camera hardware on device" else if (hasCamPerm) "CameraX preview & OCR ready" else "Tap Grant when using Live Vision",
+                state = when {
+                    !hasCameraHw -> CapabilityState.UNSUPPORTED
+                    hasCamPerm -> CapabilityState.READY
+                    else -> CapabilityState.PERMISSION_NEEDED
+                }
+            ),
+            CapabilityStatusItem(
+                title = "Hardware Flashlight",
+                detail = if (hasFlashHw) "CameraManager torch hardware available" else "No camera flash hardware detected",
+                state = if (hasFlashHw) CapabilityState.READY else CapabilityState.UNSUPPORTED
+            ),
+            CapabilityStatusItem(
+                title = "AI Provider Routing",
+                detail = when {
+                    s.localOnly -> "Local Only mode active (external calls blocked)"
+                    activeProviders.isEmpty() -> "Add your Direct or Custom API key in Settings"
+                    else -> "${activeProviders.size} profile(s) encrypted in Keystore"
+                },
+                state = when {
+                    s.localOnly -> CapabilityState.RESTRICTED
+                    activeProviders.isEmpty() -> CapabilityState.SETUP_REQUIRED
+                    else -> CapabilityState.READY
+                }
+            ),
+            CapabilityStatusItem(
+                title = "Screen Explanation (MediaProjection)",
+                detail = "Requires explicit user projection consent per active session",
+                state = CapabilityState.SESSION_REQUIRED
+            ),
+            CapabilityStatusItem(
+                title = "SAF Backup Folder",
+                detail = if (s.backupFolderUri.isNotBlank()) "Linked: ${s.backupFolderLabel}" else "Select folder in Settings → Folder Sync & Backup",
+                state = if (s.backupFolderUri.isNotBlank()) CapabilityState.READY else CapabilityState.SETUP_REQUIRED
+            )
+        )
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment ?: "Document"
+}

@@ -11,6 +11,11 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Foreground service permissions for active voice & MediaProjection sessions (Android 12-15+) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -21,7 +26,7 @@
         android:name="android.hardware.microphone"
         android:required="false" />
 
-    <!-- Android 11+ package visibility for dynamic App Launcher discovery -->
+    <!-- Android 11+ scoped package visibility for dynamic App Launcher discovery -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -46,6 +51,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication"
         android:usesCleartextTraffic="true">
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -58,6 +64,23 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Scoped FileProvider for safe PDF, ZIP, code, and backup sharing -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- Active Voice & MediaProjection Foreground Service -->
+        <service
+            android:name=".service.JarvisSessionService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaProjection" />
     </application>
 
 </manifest>

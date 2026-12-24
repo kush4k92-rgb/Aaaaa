@@ -1,0 +1,96 @@
+package com.example
+
+import com.example.core.MultilingualNlu
+import com.example.core.NluIntent
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class MultilingualNluTest {
+
+    @Before
+    fun setup() {
+        MultilingualNlu.clearReferents()
+    }
+
+    @After
+    fun tearDown() {
+        MultilingualNlu.clearReferents()
+    }
+
+    @Test
+    fun `romanized and devanagari speech aliases normalize to youtube`() {
+        val roman = MultilingualNlu.parse("YT kholo")
+        assertTrue(roman is NluIntent.OpenApp)
+        assertEquals("youtube", (roman as NluIntent.OpenApp).appQuery)
+
+        val devanagari = MultilingualNlu.parse("यूट्यूब खोलो")
+        assertTrue(devanagari is NluIntent.OpenApp)
+        assertEquals("youtube", (devanagari as NluIntent.OpenApp).appQuery)
+    }
+
+    @Test
+    fun `negations do not dispatch app launches`() {
+        val hinglish = MultilingualNlu.parse("YouTube mat kholo")
+        assertTrue(hinglish is NluIntent.NegatedAction)
+
+        val bhojpuri = MultilingualNlu.parse("YouTube na kholi")
+        assertTrue(bhojpuri is NluIntent.NegatedAction)
+
+        val english = MultilingualNlu.parse("Don't open Chrome")
+        assertTrue(english is NluIntent.NegatedAction)
+    }
+
+    @Test
+    fun `quotes and translation requests never trigger device tools`() {
+        val quoted = MultilingualNlu.parse("Translate 'open YouTube'")
+        assertTrue(quoted is NluIntent.QuotedOrTranslation)
+
+        val hindiMeaning = MultilingualNlu.parse("What does \"Torch on\" mean?")
+        assertTrue(hindiMeaning is NluIntent.QuotedOrTranslation)
+    }
+
+    @Test
+    fun `questions without command verbs stay QuestionOnly`() {
+        val q = MultilingualNlu.parse("How does YouTube work?")
+        assertTrue(q is NluIntent.QuestionOnly)
+
+        val qHi = MultilingualNlu.parse("Kya main YouTube khol sakta hoon?")
+        assertTrue(qHi is NluIntent.QuestionOnly)
+    }
+
+    @Test
+    fun `interrupt tokens take highest priority`() {
+        assertEquals(NluIntent.Interrupt, MultilingualNlu.parse("Ruko"))
+        assertEquals(NluIntent.Interrupt, MultilingualNlu.parse("Stop!"))
+        assertEquals(NluIntent.Interrupt, MultilingualNlu.parse("रुको"))
+    }
+
+    @Test
+    fun `referent selection works when active and ignores stale or cleared list`() {
+        val clearedIntent = MultilingualNlu.parse("dusra wala")
+        assertTrue(clearedIntent !is NluIntent.SelectReferent)
+
+        val now = 1_000_000L
+        MultilingualNlu.setReferentList(listOf("Chrome", "YouTube", "Gmail"), nowMs = now)
+        val selected = MultilingualNlu.parse("dusra wala", nowMs = now)
+        assertTrue(selected is NluIntent.SelectReferent)
+        assertEquals(1, (selected as NluIntent.SelectReferent).index)
+        assertEquals("YouTube", selected.resolvedItem)
+
+        // Expired after TTL (120s)
+        assertTrue(MultilingualNlu.currentReferents(nowMs = now + 130_000L).isEmpty())
+    }
+
+    @Test
+    fun `deterministic currency and gst math parser evaluates accurately`() {
+        val intent = MultilingualNlu.parse("₹2,500 - 20% + 18% GST")
+        assertTrue(intent is NluIntent.MathQuery)
+        val result = MultilingualNlu.evaluateMath((intent as NluIntent.MathQuery).expression)
+        assertNotNull(result)
+        assertEquals(2360.0, result!!, 0.0001)
+    }
+}

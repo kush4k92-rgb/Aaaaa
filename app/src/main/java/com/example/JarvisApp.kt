@@ -5,6 +5,7 @@ import com.example.core.AiProviderClient
 import com.example.core.BackupManager
 import com.example.core.NativeDeviceController
 import com.example.core.SpeechSessionController
+import com.example.core.ToolRegistry
 import com.example.data.db.JarvisDatabase
 import com.example.data.prefs.SettingsDataStore
 import com.example.data.security.KeystoreVault
@@ -18,8 +19,18 @@ class JarvisApp : Application() {
     val speechController by lazy { SpeechSessionController(this) }
     val aiClient by lazy { AiProviderClient() }
     val backupManager by lazy { BackupManager(this, dao) }
+    val toolRegistry: ToolRegistry by lazy {
+        ToolRegistry.createDefault(
+            context = this,
+            deviceController = deviceController,
+            dao = dao,
+            backupManager = backupManager,
+            onCancelActiveWork = { speechController.interrupt() }
+        )
+    }
 
     override fun onTerminate() {
+        deviceController.release()
         speechController.release()
         super.onTerminate()
     }

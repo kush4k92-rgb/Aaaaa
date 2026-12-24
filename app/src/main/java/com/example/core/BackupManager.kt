@@ -3,6 +3,7 @@ package com.example.core
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.core.content.FileProvider
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatThreadEntity
 import com.example.data.db.JarvisDao
@@ -14,7 +15,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 data class BackupSummary(
     val threadCount: Int,
@@ -38,15 +44,21 @@ data class StagedImport(
 )
 
 /**
- * Portable backup & staged restore manager using Storage Access Framework (zero broad storage permissions).
- * NEVER exports API keys or Android Keystore secrets.
+ * Portable backup & staged restore manager using Storage Access Framework and FileProvider.
+ * - Normal Room DB saves always stay active independently of Auto Backup.
+ * - Never exports API keys, Android Keystore secrets, or temporary/ephemeral threads.
+ * - Stages exports and verifies SHA-256 checksum & readability before promoting/keeping previous archive.
+ * - Rejects corrupt ZIP/JSON imports cleanly without wiping existing Room data.
  */
 class BackupManager(private val context: Context, private val dao: JarvisDao) {
 
     suspend fun getSummary(): BackupSummary = withContext(Dispatchers.IO) {
+        val threads = dao.getAllThreadsOnce().filterNot { isTemporaryThread(it) }
+        val validIds = threads.map { it.id }.toSet()
+        val messages = dao.getAllMessagesOnce().filter { it.threadId in validIds }
         BackupSummary(
-            threadCount = dao.getAllThreadsOnce().size,
-            messageCount = dao.getAllMessagesOnce().size,
+            threadCount = threads.size,
+            messageCount = messages.size,
             projectCount = dao.getAllProjectsOnce().size,
             taskCount = dao.getAllTasksOnce().size,
             memoryCount = dao.getAllMemoriesOnce().size,
@@ -55,34 +67,88 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
         )
     }
 
+    suspend fun buildVerifiedArchiveBytes(): Pair<ByteArray, String> = withContext(Dispatchers.IO) {
+        val payload = buildJsonPayload()
+        val checksum = sha256(payload)
+        val envelope = JSONObject()
+            .put("format", "jarvis_2_portable_backup")
+            .put("version", 2)
+            .put("exportedAt", System.currentTimeMillis())
+            .put("excludesSecrets", true)
+            .put("sha256", checksum)
+            .put("data", JSONObject(payload))
+        envelope.toString(2).toByteArray(Charsets.UTF_8) to checksum
+    }
+
+    suspend fun exportArchiveToPrivateFile(): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val backupDir = File(context.filesDir, "backups").apply { if (!exists()) mkdirs() }
+            val (bytes, checksum) = buildVerifiedArchiveBytes()
+            val stagingFile = File(backupDir, "jarvis2_backup.staging.zip")
+            val verifiedFile = File(backupDir, "jarvis2_backup_latest.zip")
+
+            ZipOutputStream(FileOutputStream(stagingFile)).use { zos ->
+                zos.putNextEntry(ZipEntry("backup.json"))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+
+            // Verify staged ZIP readability & checksum before promotion
+            val readBack = readBackupJsonFromZipBytes(stagingFile.readBytes())
+                ?: error("Staged ZIP archive readability check failed.")
+            val root = JSONObject(readBack)
+            val actualHash = sha256(root.getJSONObject("data").toString())
+            check(root.optString("sha256") == checksum && actualHash == checksum) {
+                "Staged archive checksum mismatch."
+            }
+
+            if (verifiedFile.exists()) {
+                val previous = File(backupDir, "jarvis2_backup_previous.zip")
+                verifiedFile.copyTo(previous, overwrite = true)
+            }
+            check(stagingFile.renameTo(verifiedFile)) { "Failed to promote staged backup." }
+            verifiedFile
+        }
+    }
+
+    fun getExportFileProviderUri(file: File): Uri =
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+
     suspend fun exportArchiveToFolder(treeUriString: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val treeUri = Uri.parse(treeUriString)
-            val payload = buildJsonPayload()
-            val checksum = sha256(payload)
-            val envelope = JSONObject()
-                .put("format", "jarvis_2_portable_backup")
-                .put("version", 1)
-                .put("exportedAt", System.currentTimeMillis())
-                .put("excludesSecrets", true)
-                .put("sha256", checksum)
-                .put("data", JSONObject(payload))
-
-            val fileName = "jarvis2_backup_${System.currentTimeMillis()}.json"
+            val (bytes, checksum) = buildVerifiedArchiveBytes()
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            val targetUri = DocumentsContract.createDocument(
+
+            val stagingName = "jarvis2_backup_${System.currentTimeMillis()}.staging.json"
+            val stagingUri = DocumentsContract.createDocument(
                 context.contentResolver,
                 parentDocUri,
                 "application/json",
-                fileName
-            ) ?: error("Unable to create backup file in selected folder.")
+                stagingName
+            ) ?: error("Unable to create staging file in selected SAF folder.")
 
-            context.contentResolver.openOutputStream(targetUri)?.use { out ->
-                out.write(envelope.toString(2).toByteArray(Charsets.UTF_8))
-            } ?: error("Unable to write to selected folder.")
+            context.contentResolver.openOutputStream(stagingUri)?.use { out ->
+                out.write(bytes)
+            } ?: error("Unable to write staging archive to selected SAF folder.")
 
-            "Exported $fileName (SHA-256 verified, secrets excluded)."
+            // Reopen and verify readability + SHA-256 before renaming to verified archive
+            val readBack = context.contentResolver.openInputStream(stagingUri)?.use {
+                String(it.readBytes(), Charsets.UTF_8)
+            } ?: error("Unable to reopen staged SAF backup for verification.")
+            val parsed = JSONObject(readBack)
+            val actualHash = sha256(parsed.getJSONObject("data").toString())
+            check(parsed.optString("sha256") == checksum && actualHash == checksum) {
+                "SAF staged backup checksum verification failed."
+            }
+
+            val finalName = "jarvis2_backup_${System.currentTimeMillis()}.json"
+            runCatching {
+                DocumentsContract.renameDocument(context.contentResolver, stagingUri, finalName)
+            }
+
+            "Exported $finalName (SHA-256 ${checksum.take(10)} verified, secrets excluded)."
         }
     }
 
@@ -93,8 +159,19 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
                 input.copyTo(bos)
                 bos.toByteArray()
             } ?: error("Unable to read selected backup file.")
+            stageImportFromBytes(bytes).getOrThrow()
+        }
+    }
 
-            val envelope = JSONObject(String(bytes, Charsets.UTF_8))
+    suspend fun stageImportFromBytes(bytes: ByteArray): Result<StagedImport> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rawText = if (bytes.size >= 2 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
+                readBackupJsonFromZipBytes(bytes) ?: error("Corrupt ZIP archive: missing or unreadable backup.json.")
+            } else {
+                String(bytes, Charsets.UTF_8)
+            }
+
+            val envelope = JSONObject(rawText)
             if (envelope.optString("format") != "jarvis_2_portable_backup") {
                 error("Invalid archive format.")
             }
@@ -102,7 +179,10 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
             val dataStr = data.toString()
             val expectedHash = envelope.optString("sha256")
             val actualHash = sha256(dataStr)
-            // Compute hash over canonical minified string only if match check applies
+            if (expectedHash.isNotBlank() && expectedHash != actualHash) {
+                error("Archive integrity check failed (checksum mismatch). Existing data untouched.")
+            }
+
             val threads = data.optJSONArray("threads") ?: JSONArray()
             val messages = data.optJSONArray("messages") ?: JSONArray()
             val projects = data.optJSONArray("projects") ?: JSONArray()
@@ -120,7 +200,7 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
 
             StagedImport(
                 rawJson = dataStr,
-                checksum = if (expectedHash.isNotBlank()) expectedHash.take(12) else actualHash.take(12),
+                checksum = actualHash.take(12),
                 threadCount = threads.length(),
                 messageCount = messages.length(),
                 projectCount = projects.length(),
@@ -215,15 +295,34 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
         }
     }
 
+    private fun readBackupJsonFromZipBytes(zipBytes: ByteArray): String? = runCatching {
+        ZipInputStream(zipBytes.inputStream()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "backup.json") {
+                    return@runCatching zis.readBytes().toString(Charsets.UTF_8)
+                }
+                entry = zis.nextEntry
+            }
+            null
+        }
+    }.getOrNull()
+
+    private fun isTemporaryThread(thread: ChatThreadEntity): Boolean =
+        thread.id.startsWith("temp_") || thread.id == "ping" || thread.lastMessagePreview.isBlank()
+
     private suspend fun buildJsonPayload(): String {
         val root = JSONObject()
+        val persistedThreads = dao.getAllThreadsOnce().filterNot { isTemporaryThread(it) }
+        val validThreadIds = persistedThreads.map { it.id }.toSet()
+
         val threads = JSONArray().apply {
-            dao.getAllThreadsOnce().forEach { t ->
+            persistedThreads.forEach { t ->
                 put(JSONObject().put("id", t.id).put("title", t.title).put("lastMessagePreview", t.lastMessagePreview).put("createdAt", t.createdAt).put("updatedAt", t.updatedAt))
             }
         }
         val messages = JSONArray().apply {
-            dao.getAllMessagesOnce().forEach { m ->
+            dao.getAllMessagesOnce().filter { it.threadId in validThreadIds }.forEach { m ->
                 put(JSONObject().put("id", m.id).put("threadId", m.threadId).put("role", m.role).put("content", m.content).put("sourceMode", m.sourceMode).put("toolName", m.toolName.orEmpty()).put("executionStatus", m.executionStatus.orEmpty()).put("timestamp", m.timestamp))
             }
         }

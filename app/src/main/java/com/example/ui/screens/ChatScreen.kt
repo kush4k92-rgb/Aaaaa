@@ -31,16 +31,24 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -58,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.core.PendingLaunchAction
 import com.example.data.db.ChatMessageEntity
 import com.example.ui.PendingAttachment
 import com.example.ui.components.HudIconButton
@@ -70,10 +79,19 @@ fun ChatScreen(
     messages: List<ChatMessageEntity>,
     sessionState: SessionVisualState,
     partialTranscript: String,
+    streamingPreview: String,
+    isMuted: Boolean,
+    isSpeakerOn: Boolean,
+    pendingLaunch: PendingLaunchAction?,
     pendingAttachment: PendingAttachment?,
     onSend: (String) -> Unit,
     onToggleVoice: () -> Unit,
-    onInterrupt: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onPauseSession: () -> Unit,
+    onEndSession: () -> Unit,
+    onContinuePendingLaunch: () -> Unit,
+    onDismissPendingLaunch: () -> Unit,
     onNewChat: () -> Unit,
     onOpenHistory: () -> Unit,
     onAttachPicked: (PendingAttachment?) -> Unit,
@@ -92,7 +110,7 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(messages.size, streamingPreview) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -122,49 +140,141 @@ fun ChatScreen(
             HudIconButton(Icons.Rounded.AddComment, "New chat", onNewChat, testTag = "chat_new_btn")
         }
 
-        // Live Session Bar when not IDLE
-        AnimatedVisibility(visible = sessionState != SessionVisualState.IDLE) {
-            Row(
+        // Live Session Bar when active (Mute, Speaker, Pause, End)
+        AnimatedVisibility(visible = sessionState != SessionVisualState.IDLE && sessionState != SessionVisualState.ENDED) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(colors.surface)
                     .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
-                StatusPill(
-                    label = sessionState.statusPill,
-                    dotColor = when (sessionState) {
-                        SessionVisualState.ERROR -> colors.error
-                        SessionVisualState.SPEAKING -> colors.success
-                        SessionVisualState.THINKING, SessionVisualState.EXECUTING -> colors.warning
-                        else -> colors.accent
-                    }
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = partialTranscript.ifBlank { "Active session" },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clickable { onInterrupt() },
-                    contentAlignment = Alignment.Center
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Rounded.Stop, "Stop session", tint = colors.error, modifier = Modifier.size(20.dp))
+                    StatusPill(
+                        label = sessionState.statusPill,
+                        dotColor = when (sessionState) {
+                            SessionVisualState.ERROR -> colors.error
+                            SessionVisualState.SPEAKING -> colors.success
+                            SessionVisualState.THINKING, SessionVisualState.EXECUTING, SessionVisualState.UNDERSTANDING -> colors.warning
+                            else -> colors.accent
+                        }
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = partialTranscript.ifBlank { "Active voice session" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_mute_btn")
+                            .clickable(onClick = onToggleMute),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                            if (isMuted) "Unmute microphone" else "Mute microphone",
+                            tint = if (isMuted) colors.warning else colors.textPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_speaker_btn")
+                            .clickable(onClick = onToggleSpeaker),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (isSpeakerOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                            if (isSpeakerOn) "Speakerphone on" else "Speakerphone off",
+                            tint = if (isSpeakerOn) colors.accent else colors.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_pause_btn")
+                            .clickable(onClick = onPauseSession),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Pause, "Pause session", tint = colors.warning, modifier = Modifier.size(20.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_end_btn")
+                            .clickable(onClick = onEndSession),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Stop, "End session", tint = colors.error, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+
+        // Android 12+ background launch continuation banner
+        AnimatedVisibility(visible = pendingLaunch != null) {
+            pendingLaunch?.let { pending ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.raised)
+                        .border(1.dp, colors.warning.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Pending App Launch: ${pending.label}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.warning
+                        )
+                        Text(
+                            pending.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Button(
+                        onClick = onContinuePendingLaunch,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Open", fontWeight = FontWeight.Bold)
+                    }
+                    TextButton(onClick = onDismissPendingLaunch) {
+                        Text("Dismiss", color = colors.textSecondary)
+                    }
                 }
             }
         }
 
         // Messages list
-        if (messages.isEmpty()) {
+        if (messages.isEmpty() && streamingPreview.isBlank()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -195,6 +305,20 @@ fun ChatScreen(
             ) {
                 items(messages, key = { it.id }) { msg ->
                     ChatBubble(msg)
+                }
+                if (streamingPreview.isNotBlank()) {
+                    item(key = "streaming_preview") {
+                        ChatBubble(
+                            ChatMessageEntity(
+                                id = "streaming",
+                                threadId = "streaming",
+                                role = "assistant",
+                                content = streamingPreview,
+                                toolName = "Streaming",
+                                executionStatus = "Thinking"
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -324,12 +448,16 @@ private fun ChatBubble(message: ChatMessageEntity) {
                     )
                 )
                 .background(bubbleBg)
-                .border(1.dp, borderColor, RoundedCornerShape(
-                    topStart = 16.dp,
-                    topEnd = 16.dp,
-                    bottomStart = if (isUser) 16.dp else 4.dp,
-                    bottomEnd = if (isUser) 4.dp else 16.dp
-                ))
+                .border(
+                    1.dp,
+                    borderColor,
+                    RoundedCornerShape(
+                        topStart = 16.dp,
+                        topEnd = 16.dp,
+                        bottomStart = if (isUser) 16.dp else 4.dp,
+                        bottomEnd = if (isUser) 4.dp else 16.dp
+                    )
+                )
                 .padding(12.dp)
         ) {
             if (!isUser && (message.toolName != null || message.executionStatus != null)) {
@@ -351,8 +479,8 @@ private fun ChatBubble(message: ChatMessageEntity) {
                     message.executionStatus?.let { st ->
                         val stColor = when (st) {
                             "Completed" -> colors.success
-                            "Dispatched", "HandedOff" -> colors.accent
-                            "Blocked" -> colors.warning
+                            "Dispatched", "HandedOff", "Thinking" -> colors.accent
+                            "Blocked", "PendingLaunch", "NeedsChoice" -> colors.warning
                             else -> colors.error
                         }
                         Box(

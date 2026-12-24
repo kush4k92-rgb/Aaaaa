@@ -1,5 +1,6 @@
 package com.example.core
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,9 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 
 data class LaunchableApp(
@@ -17,24 +21,47 @@ data class LaunchableApp(
     val activityName: String
 )
 
+data class AppResolution(
+    val exactMatch: LaunchableApp?,
+    val candidates: List<LaunchableApp>
+)
+
 data class ActionOutcome(
-    val status: String, // "Dispatched", "HandedOff", "Completed", "Error"
+    val status: String, // "Dispatched", "HandedOff", "Completed", "NeedsChoice", "PendingLaunch", "Error"
     val message: String,
-    val target: String = ""
+    val target: String = "",
+    val candidates: List<String> = emptyList()
+)
+
+data class PendingLaunchAction(
+    val packageName: String,
+    val label: String,
+    val reason: String
 )
 
 /**
  * Executes real Android native actions via PackageManager, Intent, AudioManager, and CameraManager.
- * Truthfully reports Dispatched / HandedOff / Error rather than faking completion.
+ * - Ranks app candidates: exact -> alias/transliterated -> normalized prefix -> fuzzy.
+ * - Returns NeedsChoice on ambiguous matches instead of launching a random app.
+ * - Registers CameraManager.TorchCallback to observe real hardware torch state.
+ * - Handles Android 12+ background activity launch restrictions gracefully by saving PendingLaunchAction.
  */
 class NativeDeviceController(private val context: Context) {
     private val packageManager: PackageManager = context.packageManager
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
 
+    private val _torchState = MutableStateFlow(false)
+    val torchState: StateFlow<Boolean> = _torchState.asStateFlow()
+
+    private val _pendingLaunch = MutableStateFlow<PendingLaunchAction?>(null)
+    val pendingLaunch: StateFlow<PendingLaunchAction?> = _pendingLaunch.asStateFlow()
+
     private val aliasMap = mapOf(
         "yt" to listOf("youtube"),
+        "youtube" to listOf("youtube", "yt"),
         "wa" to listOf("whatsapp"),
+        "whatsapp" to listOf("whatsapp", "whatsapp business"),
         "calc" to listOf("calculator"),
         "cam" to listOf("camera"),
         "msg" to listOf("messages", "messaging"),
@@ -44,6 +71,26 @@ class NativeDeviceController(private val context: Context) {
         "maps" to listOf("maps", "google maps"),
         "play store" to listOf("play store", "google play")
     )
+
+    private val torchCallback = object : CameraManager.TorchCallback() {
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+            _torchState.value = enabled
+        }
+
+        override fun onTorchModeUnavailable(cameraId: String) {
+            _torchState.value = false
+        }
+    }
+
+    init {
+        runCatching {
+            cameraManager?.registerTorchCallback(torchCallback, null)
+        }
+    }
+
+    fun release() {
+        runCatching { cameraManager?.unregisterTorchCallback(torchCallback) }
+    }
 
     @Suppress("DEPRECATION")
     fun discoverLaunchableApps(): List<LaunchableApp> {
@@ -64,35 +111,116 @@ class NativeDeviceController(private val context: Context) {
             .sortedBy { it.label.lowercase(Locale.ROOT) }
     }
 
-    fun launchAppByPackage(packageName: String, label: String): ActionOutcome {
-        return runCatching {
-            val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-                ?: return ActionOutcome("Error", "No launchable entry found for $label.", packageName)
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(launchIntent)
-            ActionOutcome("Dispatched", "Launch intent dispatched for $label ($packageName). Verify on screen.", packageName)
-        }.getOrElse { e ->
-            ActionOutcome("Error", "Unable to launch $label: ${e.localizedMessage ?: "unknown error"}", packageName)
+    fun resolveAppCandidates(query: String): AppResolution {
+        val apps = discoverLaunchableApps()
+        val normalized = MultilingualNlu.normalizeAppQuery(query).lowercase(Locale.ROOT)
+        if (normalized.isBlank()) return AppResolution(null, emptyList())
+
+        // 1. Exact label match
+        val exact = apps.filter { it.label.lowercase(Locale.ROOT) == normalized }
+        if (exact.size == 1) return AppResolution(exact.first(), emptyList())
+        if (exact.size > 1) return AppResolution(null, exact)
+
+        // 2. Alias match
+        val aliases = aliasMap[normalized].orEmpty()
+        if (aliases.isNotEmpty()) {
+            val aliasHits = apps.filter { app ->
+                val l = app.label.lowercase(Locale.ROOT)
+                aliases.any { l == it }
+            }
+            if (aliasHits.size == 1) return AppResolution(aliasHits.first(), emptyList())
+            if (aliasHits.size > 1) return AppResolution(null, aliasHits)
+        }
+
+        // 3. Normalized prefix / contains match
+        val prefixHits = apps.filter { app ->
+            val l = app.label.lowercase(Locale.ROOT)
+            val p = app.packageName.lowercase(Locale.ROOT)
+            l.startsWith(normalized) || p.contains(".$normalized")
+        }
+        if (prefixHits.size == 1) return AppResolution(prefixHits.first(), emptyList())
+        if (prefixHits.size > 1) return AppResolution(null, prefixHits.take(5))
+
+        // 4. Fuzzy contains / edit-distance <= 2
+        val fuzzyHits = apps.filter { app ->
+            val l = app.label.lowercase(Locale.ROOT)
+            l.contains(normalized) || levenshtein(l, normalized) <= 2
+        }
+        if (fuzzyHits.size == 1) return AppResolution(fuzzyHits.first(), emptyList())
+        return AppResolution(null, fuzzyHits.take(5))
+    }
+
+    private fun isProcessForeground(): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+        val procs = am.runningAppProcesses ?: return true
+        val myPkg = context.packageName
+        return procs.any {
+            it.processName == myPkg &&
+                it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
         }
     }
 
-    fun findAndLaunchApp(query: String): ActionOutcome {
-        val apps = discoverLaunchableApps()
-        val normalized = query.trim().lowercase(Locale.ROOT)
-        val expandedTerms = buildList {
-            add(normalized)
-            aliasMap[normalized]?.let { addAll(it) }
-        }
-        val match = apps.firstOrNull { app ->
-            val l = app.label.lowercase(Locale.ROOT)
-            expandedTerms.any { l == it }
-        } ?: apps.firstOrNull { app ->
-            val l = app.label.lowercase(Locale.ROOT)
-            val p = app.packageName.lowercase(Locale.ROOT)
-            expandedTerms.any { l.contains(it) || p.contains(it) }
-        } ?: return ActionOutcome("Error", "App \"$query\" was not found among installed launcher apps.")
+    fun launchAppByPackage(packageName: String, label: String): ActionOutcome {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+            ?: return ActionOutcome("Error", "No launchable entry found for $label.", packageName)
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-        return launchAppByPackage(match.packageName, match.label)
+        // Android 12+ background activity launch restriction handling
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isProcessForeground()) {
+            _pendingLaunch.value = PendingLaunchAction(
+                packageName = packageName,
+                label = label,
+                reason = "Android blocked background activity start. Tap Continue to open $label."
+            )
+            return ActionOutcome(
+                status = "PendingLaunch",
+                message = "Launch queued for $label — tap Continue in JARVIS to open safely.",
+                target = packageName
+            )
+        }
+
+        return runCatching {
+            context.startActivity(launchIntent)
+            _pendingLaunch.value = null
+            ActionOutcome("Dispatched", "Launch intent dispatched for $label ($packageName). Verify on screen.", packageName)
+        }.getOrElse { e ->
+            _pendingLaunch.value = PendingLaunchAction(packageName, label, e.localizedMessage ?: "Launch blocked")
+            ActionOutcome("PendingLaunch", "Launch paused by OS (${e.localizedMessage ?: "restricted"}). Tap Continue to open $label.", packageName)
+        }
+    }
+
+    fun clearPendingLaunch() {
+        _pendingLaunch.value = null
+    }
+
+    fun findAndLaunchApp(query: String): ActionOutcome {
+        val resolution = resolveAppCandidates(query)
+        return when {
+            resolution.exactMatch != null -> launchAppByPackage(resolution.exactMatch.packageName, resolution.exactMatch.label)
+            resolution.candidates.isNotEmpty() -> {
+                val labels = resolution.candidates.map { it.label }
+                MultilingualNlu.setReferentList(labels)
+                ActionOutcome(
+                    status = "NeedsChoice",
+                    message = "Multiple apps match \"$query\": ${labels.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString(", ")}. Say \"dusra wala\" or tap one.",
+                    candidates = resolution.candidates.map { "${it.label}|${it.packageName}" }
+                )
+            }
+            else -> ActionOutcome("Error", "App \"$query\" was not found among installed launcher apps.")
+        }
+    }
+
+    fun goToAndroidHome(): ActionOutcome {
+        return runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(homeIntent)
+            ActionOutcome("Dispatched", "Dispatched Android System Home intent.", "android.intent.category.HOME")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Unable to return to Android Home: ${e.localizedMessage}")
+        }
     }
 
     fun setTorch(enabled: Boolean): ActionOutcome {
@@ -102,6 +230,7 @@ class NativeDeviceController(private val context: Context) {
                 cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             } ?: return ActionOutcome("Error", "No camera flash hardware detected on this device.")
             cm.setTorchMode(flashCamId, enabled)
+            _torchState.value = enabled
             ActionOutcome("Completed", if (enabled) "Device flashlight turned ON." else "Device flashlight turned OFF.", flashCamId)
         }.getOrElse { e ->
             ActionOutcome("Error", "Flashlight control failed: ${e.localizedMessage ?: "camera in use or unavailable"}")
@@ -148,6 +277,7 @@ class NativeDeviceController(private val context: Context) {
         val action = when (target.lowercase(Locale.ROOT)) {
             "wifi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS
             "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "dnd" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS else Settings.ACTION_SOUND_SETTINGS
             "display" -> Settings.ACTION_DISPLAY_SETTINGS
             "sound" -> Settings.ACTION_SOUND_SETTINGS
             "app_details" -> Settings.ACTION_APPLICATION_DETAILS_SETTINGS
@@ -178,5 +308,23 @@ class NativeDeviceController(private val context: Context) {
         }.getOrElse { e ->
             ActionOutcome("Error", "No browser available for web search: ${e.localizedMessage}")
         }
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = dp[0]
+            dp[0] = i
+            for (j in 1..b.length) {
+                val cur = dp[j]
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+                prev = cur
+            }
+        }
+        return dp[b.length]
     }
 }

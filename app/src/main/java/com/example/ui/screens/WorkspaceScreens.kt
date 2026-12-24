@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -31,13 +30,10 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -54,13 +50,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import com.example.core.tools.CapabilityState
 import com.example.data.db.ChatThreadEntity
 import com.example.data.db.ProjectEntity
 import com.example.data.db.TaskEntity
@@ -69,6 +64,7 @@ import com.example.ui.components.CircularProgressRing
 import com.example.ui.components.HudIconButton
 import com.example.ui.components.JarvisCard
 import com.example.ui.theme.JarvisTheme
+import com.example.ui.vm.CapabilityStatusItem
 
 @Composable
 fun SubScreenHeader(title: String, subtitle: String? = null, onBack: () -> Unit) {
@@ -271,52 +267,71 @@ fun TasksScreen(
 
 @Composable
 fun PermissionsScreen(
-    settings: JarvisSettings,
+    capabilities: List<CapabilityStatusItem>,
+    onRefreshCapabilities: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenBackupSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onBack: () -> Unit
 ) {
     val colors = JarvisTheme.colors
-    val context = LocalContext.current
-    var micGranted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) }
-    var camGranted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
-    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { micGranted = it }
-    val camLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { camGranted = it }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onRefreshCapabilities() }
+    val camLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onRefreshCapabilities() }
 
     Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
-        SubScreenHeader("Permission Center", "Point-of-use capability status", onBack)
+        SubScreenHeader("Permission Control Center", "Real OS & configuration readiness", onBack)
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            PermissionRow("Microphone (Voice & Reactor)", Icons.Rounded.Mic, micGranted) {
-                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-            PermissionRow("Camera (Live Vision & Torch)", Icons.Rounded.Visibility, camGranted) {
-                camLauncher.launch(Manifest.permission.CAMERA)
-            }
-            PermissionRow("SAF Backup Folder", Icons.Rounded.FolderOpen, settings.backupFolderUri.isNotBlank()) {
-                onOpenAppSettings()
+            capabilities.forEach { cap ->
+                val badgeColor = when (cap.state) {
+                    CapabilityState.READY -> colors.success
+                    CapabilityState.PERMISSION_NEEDED, CapabilityState.SETUP_REQUIRED -> colors.warning
+                    CapabilityState.SESSION_REQUIRED -> colors.accent
+                    CapabilityState.RESTRICTED -> colors.warning
+                    CapabilityState.UNSUPPORTED -> colors.error
+                }
+                JarvisCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(cap.title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(badgeColor.copy(alpha = 0.16f))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(cap.state.label, style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(cap.detail, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                        }
+                        when {
+                            cap.state == CapabilityState.PERMISSION_NEEDED && cap.title.contains("Microphone", ignoreCase = true) -> {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(onClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }) { Text("Grant") }
+                            }
+                            cap.state == CapabilityState.PERMISSION_NEEDED && cap.title.contains("Camera", ignoreCase = true) -> {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(onClick = { camLauncher.launch(Manifest.permission.CAMERA) }) { Text("Grant") }
+                            }
+                            cap.state == CapabilityState.SETUP_REQUIRED && cap.title.contains("AI", ignoreCase = true) -> {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(onClick = onOpenProviders) { Text("Setup") }
+                            }
+                            cap.state == CapabilityState.SETUP_REQUIRED && cap.title.contains("Backup", ignoreCase = true) -> {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(onClick = onOpenBackupSettings) { Text("Setup") }
+                            }
+                        }
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(6.dp))
             OutlinedButton(onClick = onOpenAppSettings, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.Security, null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Open Android App Info")
-            }
-        }
-    }
-}
-
-@Composable
-private fun PermissionRow(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, granted: Boolean, onRequest: () -> Unit) {
-    val colors = JarvisTheme.colors
-    JarvisCard(modifier = Modifier.fillMaxWidth()) {
-        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, title, tint = if (granted) colors.success else colors.warning, modifier = Modifier.size(22.dp))
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                Text(if (granted) "Granted" else "Not granted yet", style = MaterialTheme.typography.bodySmall, color = if (granted) colors.success else colors.textSecondary)
-            }
-            if (!granted) {
-                OutlinedButton(onClick = onRequest) { Text("Grant") }
             }
         }
     }

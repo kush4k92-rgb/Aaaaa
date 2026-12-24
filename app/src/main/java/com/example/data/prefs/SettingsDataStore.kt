@@ -62,6 +62,7 @@ data class JarvisSettings(
     // 3. AI Providers / Router
     val routerMode: String = "AUTO",
     val freeModelsOnly: Boolean = false,
+    val localOnly: Boolean = false,
 
     // 4. Intelligence & Mind
     val customInstructions: String = "",
@@ -105,6 +106,7 @@ class SettingsDataStore(private val context: Context) {
 
         val ROUTER_MODE = stringPreferencesKey("router_mode")
         val FREE_MODELS_ONLY = booleanPreferencesKey("free_models_only")
+        val LOCAL_ONLY = booleanPreferencesKey("local_only")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
 
         val OCR_ENABLED = booleanPreferencesKey("ocr_enabled")
@@ -141,6 +143,7 @@ class SettingsDataStore(private val context: Context) {
             speechPitch = p[Keys.SPEECH_PITCH] ?: 1.0f,
             routerMode = p[Keys.ROUTER_MODE] ?: "AUTO",
             freeModelsOnly = p[Keys.FREE_MODELS_ONLY] ?: false,
+            localOnly = p[Keys.LOCAL_ONLY] ?: false,
             customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
             ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
             stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
@@ -176,6 +179,7 @@ class SettingsDataStore(private val context: Context) {
                 speechPitch = p[Keys.SPEECH_PITCH] ?: 1.0f,
                 routerMode = p[Keys.ROUTER_MODE] ?: "AUTO",
                 freeModelsOnly = p[Keys.FREE_MODELS_ONLY] ?: false,
+                localOnly = p[Keys.LOCAL_ONLY] ?: false,
                 customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
                 ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
                 stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
@@ -207,6 +211,7 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.SPEECH_PITCH] = updated.speechPitch
             p[Keys.ROUTER_MODE] = updated.routerMode
             p[Keys.FREE_MODELS_ONLY] = updated.freeModelsOnly
+            p[Keys.LOCAL_ONLY] = updated.localOnly
             p[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
             p[Keys.OCR_ENABLED] = updated.ocrEnabled
             p[Keys.STABLE_OBJECT_CHIPS] = updated.stableObjectChips

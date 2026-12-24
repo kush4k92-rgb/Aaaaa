@@ -6,6 +6,8 @@ sealed class NluIntent {
     data object Interrupt : NluIntent()
     data class NegatedAction(val rawText: String, val reason: String) : NluIntent()
     data class QuotedOrTranslation(val rawText: String) : NluIntent()
+    data class QuestionOnly(val rawText: String, val detectedLanguage: String) : NluIntent()
+    data class SelectReferent(val index: Int, val resolvedItem: String) : NluIntent()
     data class OpenApp(val appQuery: String) : NluIntent()
     data class ToggleTorch(val enable: Boolean) : NluIntent()
     data class AdjustVolume(val direction: VolumeDirection) : NluIntent()
@@ -19,36 +21,76 @@ sealed class NluIntent {
 enum class VolumeDirection { UP, DOWN, MUTE }
 
 /**
- * Local multilingual NLU pre-parser supporting Hindi, Hinglish, Roman Hindi, Bhojpuri, and English.
- * Handles interruptions ("Ruko"), negations ("YouTube mat kholo"), and quotes/translations
- * locally BEFORE any device tool can be triggered.
+ * Hardened multilingual NLU pre-parser supporting Hindi, Hinglish, Roman Hindi, Bhojpuri, and English.
+ * - Highest priority: "Ruko" / "Stop" interrupts active TTS, streaming, and running tasks immediately.
+ * - Strictly separates quotes, translations ("Translate 'open YouTube'"), questions, and negations
+ *   ("YouTube mat kholo") from device tool dispatch -> ZERO app launches.
+ * - Safely manages referent lists (e.g. "dusra wala") without acting on stale or cleared lists.
+ * - Deterministic local math & currency/GST parser (no eval).
  */
 object MultilingualNlu {
     private val interruptTokens = setOf(
         "ruko", "ruk ja", "ruk jao", "stop", "chup", "band karo", "bas karo",
-        "pause", "wait", "halt", "cancel", "thamo", "ruka", "रुको", "बंद करो", "बस"
+        "pause", "wait", "halt", "cancel", "thamo", "ruka", "रुको", "रुक जाओ", "बंद करो", "बस"
     )
 
     private val negationPatterns = listOf(
         Regex("\\bmat\\b", RegexOption.IGNORE_CASE),
-        Regex("\\bna\\s+(kholo|kholi|chalao|bajao|karo|bhejo)\\b", RegexOption.IGNORE_CASE),
-        Regex("\\bnahi\\s+(kholna|chahiye|karna|chala)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\bna\\s+(kholo|kholi|kholna|chalao|bajao|karo|bhejo)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\bnahi\\s+(kholna|kholo|chahiye|karna|chala)\\b", RegexOption.IGNORE_CASE),
         Regex("\\bdon'?t\\s+(open|launch|start|turn|play|send|call)\\b", RegexOption.IGNORE_CASE),
         Regex("\\bdo not\\s+(open|launch|start|turn|play|send|call)\\b", RegexOption.IGNORE_CASE),
         Regex("\\bnever\\s+(open|launch|start)\\b", RegexOption.IGNORE_CASE),
-        Regex("मत\\s*(खोलो|चलाओ|करो|बजाओ)"),
-        Regex("नहीं\\s*(खोलना|चाहिए|करना)")
+        Regex("मत\\s*(खोलो|खोलना|चलाओ|करो|बजाओ)"),
+        Regex("नहीं\\s*(खोलना|चाहिए|करना)"),
+        Regex("ना\\s*(खोली|खोलो)")
     )
 
     private val quoteTranslationPatterns = listOf(
-        Regex("^[\"“'].+[\"”']$"),
-        Regex("\\b(translate|anuvad|translation|matlab|arth|meaning of|how do you say)\\b", RegexOption.IGNORE_CASE),
-        Regex("(अनुवाद|मतलब|अर्थ)")
+        Regex("[\"“'][^\"”']+[\"”']"),
+        Regex("\\b(translate|anuvad|translation|matlab|arth|meaning of|how do you say|bolte hain)\\b", RegexOption.IGNORE_CASE),
+        Regex("(अनुवाद|मतलब|अर्थ|कैसे बोलते)")
+    )
+
+    private val questionPatterns = listOf(
+        Regex("\\?\\s*$"),
+        Regex("^(what|why|how|when|where|who|which|is|are|can|could|should|do|does|did|kya|kaise|kyon|kab|kahan|kaun|kaha)\\b", RegexOption.IGNORE_CASE),
+        Regex("^(क्या|कैसे|क्यों|कब|कहाँ|कौन)\\b")
+    )
+
+    private val devanagariAppAliases = mapOf(
+        "यूट्यूब" to "youtube",
+        "यू ट्यूब" to "youtube",
+        "व्हाट्सएप" to "whatsapp",
+        "व्हाट्सऐप" to "whatsapp",
+        "वाट्सएप" to "whatsapp",
+        "कैमरा" to "camera",
+        "कैलकुलेटर" to "calculator",
+        "गूगल" to "google",
+        "क्रोम" to "chrome",
+        "जीमेल" to "gmail",
+        "मैप्स" to "maps",
+        "सेटिंग्स" to "settings"
+    )
+
+    private val romanAliasNorm = mapOf(
+        "yt" to "youtube",
+        "utube" to "youtube",
+        "youtbe" to "youtube",
+        "yutube" to "youtube",
+        "wa" to "whatsapp",
+        "whatsap" to "whatsapp",
+        "watsapp" to "whatsapp",
+        "calc" to "calculator",
+        "cam" to "camera",
+        "insta" to "instagram",
+        "fb" to "facebook",
+        "tele" to "telegram"
     )
 
     private val openAppRegex = listOf(
-        Regex("^(?:open|launch|start|kholo|chalu karo|khol do|kholi)\\s+(.+?)$", RegexOption.IGNORE_CASE),
-        Regex("^(.+?)\\s+(?:open karo|kholo|khol do|chalu karo|kholi)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:open|launch|start|kholo|chalu karo|khol do|kholi|khol|खोलो|खोल दो|चलाओ)\\s+(.+?)$", RegexOption.IGNORE_CASE),
+        Regex("^(.+?)\\s+(?:open karo|open kar|kholo|khol do|chalu karo|kholi|khol|खोलो|खोल दो|चलाओ)$", RegexOption.IGNORE_CASE)
     )
 
     private val taskRegex = listOf(
@@ -59,14 +101,43 @@ object MultilingualNlu {
         Regex("^(?:search for|google|web search|search karo|dhundho)[:\\s]+(.+)$", RegexOption.IGNORE_CASE)
     )
 
-    private val mathRegex = Regex("^[\\d\\s+\\-*/().^%]+$")
+    private val ordinalMap = mapOf(
+        "first" to 0, "1st" to 0, "pehla" to 0, "pehla wala" to 0, "1" to 0, "एक" to 0, "पहला" to 0,
+        "second" to 1, "2nd" to 1, "dusra" to 1, "doosra" to 1, "dusra wala" to 1, "doosra wala" to 1, "2" to 1, "दो" to 1, "दूसरा" to 1,
+        "third" to 2, "3rd" to 2, "tisra" to 2, "teesra" to 2, "tisra wala" to 2, "3" to 2, "तीन" to 2, "तीसरा" to 2,
+        "fourth" to 3, "4th" to 3, "chautha" to 3, "chautha wala" to 3, "4" to 3
+    )
+
+    // Referent state guarded by epoch & TTL so stale/cleared lists are never acted on
+    private var activeReferents: List<String> = emptyList()
+    private var referentCreatedAtMs: Long = 0L
+    private const val REFERENT_TTL_MS = 120_000L
+
+    fun setReferentList(items: List<String>, nowMs: Long = System.currentTimeMillis()) {
+        activeReferents = items.toList()
+        referentCreatedAtMs = nowMs
+    }
+
+    fun clearReferents() {
+        activeReferents = emptyList()
+        referentCreatedAtMs = 0L
+    }
+
+    fun currentReferents(nowMs: Long = System.currentTimeMillis()): List<String> {
+        if (activeReferents.isEmpty()) return emptyList()
+        if (nowMs - referentCreatedAtMs > REFERENT_TTL_MS) {
+            clearReferents()
+            return emptyList()
+        }
+        return activeReferents
+    }
 
     fun detectLanguage(input: String): String {
         val text = input.trim()
         val hasDevanagari = text.any { it in '\u0900'..'\u097F' }
         val lower = text.lowercase(Locale.ROOT)
-        val bhojpuriHints = listOf("hamar", "tohar", "baani", "kahi", "kaisan", "rauwa", "na kholi", "hamaar")
-        val hinglishHints = listOf("kholo", "ruko", "mat ", "karo", "mera", "kaise", "hai", "kya", "nahi", "chalu", "band", "yaad", "awaz", "batao")
+        val bhojpuriHints = listOf("hamar", "tohar", "baani", "kahi", "kaisan", "rauwa", "na kholi", "hamaar", "ka haal ba")
+        val hinglishHints = listOf("kholo", "ruko", "mat ", "karo", "mera", "kaise", "hai", "kya", "nahi", "chalu", "band", "yaad", "awaz", "batao", "wala")
         return when {
             hasDevanagari && (text.contains("बा") || text.contains("रउआ") || text.contains("का हाल")) -> "Bhojpuri"
             hasDevanagari -> "Hindi"
@@ -76,22 +147,40 @@ object MultilingualNlu {
         }
     }
 
-    fun parse(rawInput: String): NluIntent {
+    fun normalizeAppQuery(raw: String): String {
+        var cleaned = raw.trim().trimEnd('.', '?', '!', '।')
+        devanagariAppAliases.forEach { (dev, latin) ->
+            if (cleaned.contains(dev)) {
+                cleaned = cleaned.replace(dev, latin)
+            }
+        }
+        val lower = cleaned.lowercase(Locale.ROOT)
+        return romanAliasNorm[lower] ?: cleaned
+    }
+
+    fun parse(rawInput: String, nowMs: Long = System.currentTimeMillis()): NluIntent {
         val text = rawInput.trim()
         if (text.isEmpty()) return NluIntent.Conversation("English")
         val lower = text.lowercase(Locale.ROOT)
+        val cleanInterrupt = lower.trimEnd('.', '!', '?', ',', '।', ';', ':').trim()
 
         // 1. Interruption check (highest priority)
-        if (interruptTokens.any { lower == it || lower == "$it jarvis" || lower == "jarvis $it" }) {
+        if (interruptTokens.any {
+                cleanInterrupt == it ||
+                    cleanInterrupt == "$it jarvis" ||
+                    cleanInterrupt == "jarvis $it" ||
+                    cleanInterrupt.startsWith("$it ")
+            }
+        ) {
             return NluIntent.Interrupt
         }
 
-        // 2. Quoted or translation check (never execute quoted actions)
+        // 2. Quoted or translation check (MUST NOT execute quoted actions)
         if (quoteTranslationPatterns.any { it.containsMatchIn(text) }) {
             return NluIntent.QuotedOrTranslation(text)
         }
 
-        // 3. Negation safety gate (e.g. "YouTube mat kholo")
+        // 3. Negation safety gate (e.g. "YouTube mat kholo", "यूट्यूब मत खोलो")
         if (negationPatterns.any { it.containsMatchIn(text) }) {
             return NluIntent.NegatedAction(
                 rawText = text,
@@ -99,7 +188,23 @@ object MultilingualNlu {
             )
         }
 
-        // 4. Flashlight / Torch
+        // 4. Question check (questions like "kya youtube kholu?" or "should I open youtube?" do not auto-launch)
+        if (questionPatterns.any { it.containsMatchIn(text) } && !looksLikePureMath(text)) {
+            return NluIntent.QuestionOnly(text, detectLanguage(text))
+        }
+
+        // 5. Referent selection ("dusra wala", "second one") — ONLY when valid non-stale list exists
+        val refs = currentReferents(nowMs)
+        val ordinalMatch = ordinalMap.entries.firstOrNull { (k, _) ->
+            lower == k || lower == "$k wala" || lower == "$k open karo" || lower == "open $k"
+        }
+        if (ordinalMatch != null && refs.isNotEmpty() && ordinalMatch.value in refs.indices) {
+            val chosen = refs[ordinalMatch.value]
+            clearReferents()
+            return NluIntent.SelectReferent(ordinalMatch.value, chosen)
+        }
+
+        // 6. Flashlight / Torch
         if (lower.contains("torch on") || lower.contains("flashlight on") || lower.contains("light chalu") || lower.contains("flash on") || lower.contains("torch chalu")) {
             return NluIntent.ToggleTorch(true)
         }
@@ -107,7 +212,7 @@ object MultilingualNlu {
             return NluIntent.ToggleTorch(false)
         }
 
-        // 5. Volume controls
+        // 7. Volume controls
         if (lower.contains("volume up") || lower.contains("awaz badhao") || lower.contains("sound badhao") || lower.contains("increase volume")) {
             return NluIntent.AdjustVolume(VolumeDirection.UP)
         }
@@ -118,15 +223,16 @@ object MultilingualNlu {
             return NluIntent.AdjustVolume(VolumeDirection.MUTE)
         }
 
-        // 6. System Settings Panels
+        // 8. System Settings Panels
         when {
             lower.contains("wifi setting") || lower.contains("open wifi") || lower.contains("wifi kholo") -> return NluIntent.OpenSystemSetting("wifi")
             lower.contains("bluetooth setting") || lower.contains("open bluetooth") || lower.contains("bluetooth kholo") -> return NluIntent.OpenSystemSetting("bluetooth")
+            lower.contains("dnd setting") || lower.contains("do not disturb") -> return NluIntent.OpenSystemSetting("dnd")
             lower.contains("display setting") || lower.contains("brightness setting") -> return NluIntent.OpenSystemSetting("display")
             lower.contains("sound setting") -> return NluIntent.OpenSystemSetting("sound")
         }
 
-        // 7. Create Task
+        // 9. Create Task
         for (regex in taskRegex) {
             val match = regex.find(text)
             if (match != null) {
@@ -135,12 +241,12 @@ object MultilingualNlu {
             }
         }
 
-        // 8. Pure Math Expression
-        if (text.any { it in "+-*/^" } && mathRegex.matches(text) && text.length >= 3) {
+        // 10. Pure Math / Currency / Percentage Expression (e.g. "₹2,500 - 20% + 18% GST")
+        if (looksLikePureMath(text) && evaluateMath(text) != null) {
             return NluIntent.MathQuery(text)
         }
 
-        // 9. Web Search
+        // 11. Web Search
         for (regex in webSearchRegex) {
             val match = regex.find(text)
             if (match != null) {
@@ -149,13 +255,14 @@ object MultilingualNlu {
             }
         }
 
-        // 10. Open App intent
+        // 12. Open App intent (handles English, Hinglish, Hindi Devanagari, and speech typos/aliases)
         for (regex in openAppRegex) {
             val match = regex.find(text)
             if (match != null) {
-                val target = match.groupValues[1].trim().trimEnd('.', '?', '!')
-                if (target.isNotEmpty() && target.length <= 40) {
-                    return NluIntent.OpenApp(target)
+                val rawTarget = match.groupValues[1].trim()
+                val normalizedTarget = normalizeAppQuery(rawTarget)
+                if (normalizedTarget.isNotEmpty() && normalizedTarget.length <= 40) {
+                    return NluIntent.OpenApp(normalizedTarget)
                 }
             }
         }
@@ -163,11 +270,34 @@ object MultilingualNlu {
         return NluIntent.Conversation(detectLanguage(text))
     }
 
+    private fun looksLikePureMath(text: String): Boolean {
+        val cleaned = sanitizeMathString(text)
+        return cleaned.isNotEmpty() &&
+            cleaned.any { it.isDigit() } &&
+            cleaned.any { it in "+-*/^%" } &&
+            cleaned.all { it.isDigit() || it in "+-*/().^%" }
+    }
+
+    private fun sanitizeMathString(raw: String): String {
+        return raw
+            .replace("₹", "")
+            .replace("$", "")
+            .replace("€", "")
+            .replace(",", "")
+            .replace("×", "*")
+            .replace("÷", "/")
+            .replace(Regex("\\b(gst|tax|discount|off|rs|inr|equals|=)\\b", RegexOption.IGNORE_CASE), "")
+            .replace(" ", "")
+            .trim()
+    }
+
     /**
-     * Safe recursive-descent math evaluator without eval/script engines.
+     * Safe recursive-descent math evaluator supporting currency & sequential percentage adjustments
+     * (e.g. "₹2,500 - 20% + 18% GST" -> 2360.0) without any eval/script engine.
      */
     fun evaluateMath(raw: String): Double? {
-        val expr = raw.replace(" ", "").replace("×", "*").replace("÷", "/")
+        val expr = sanitizeMathString(raw)
+        if (expr.isEmpty()) return null
         return runCatching {
             val parser = MathParser(expr)
             val result = parser.parseExpression()
@@ -175,43 +305,54 @@ object MultilingualNlu {
         }.getOrNull()
     }
 
+    private data class TermResult(val value: Double, val isPercent: Boolean)
+
     private class MathParser(private val expr: String) {
         var pos = 0
 
         private fun peek(): Char? = expr.getOrNull(pos)
 
         fun parseExpression(): Double {
-            var x = parseTerm()
+            val first = parseTerm()
+            var x = if (first.isPercent) first.value / 100.0 else first.value
             while (peek() == '+' || peek() == '-') {
                 val op = expr[pos++]
                 val rhs = parseTerm()
-                x = if (op == '+') x + rhs else x - rhs
-            }
-            return x
-        }
-
-        private fun parseTerm(): Double {
-            var x = parseFactor()
-            while (peek() == '*' || peek() == '/' || peek() == '%') {
-                val op = expr[pos++]
-                val rhs = parseFactor()
-                x = when (op) {
-                    '*' -> x * rhs
-                    '/' -> x / rhs
-                    else -> x % rhs
+                x = if (rhs.isPercent) {
+                    val delta = x * (rhs.value / 100.0)
+                    if (op == '+') x + delta else x - delta
+                } else {
+                    if (op == '+') x + rhs.value else x - rhs.value
                 }
             }
             return x
         }
 
-        private fun parseFactor(): Double {
+        private fun parseTerm(): TermResult {
+            var x = parseFactor()
+            while (peek() == '*' || peek() == '/') {
+                val op = expr[pos++]
+                val rhs = parseFactor()
+                val lhsVal = if (x.isPercent) x.value / 100.0 else x.value
+                val rhsVal = if (rhs.isPercent) rhs.value / 100.0 else rhs.value
+                x = TermResult(if (op == '*') lhsVal * rhsVal else lhsVal / rhsVal, false)
+            }
+            return x
+        }
+
+        private fun parseFactor(): TermResult {
             if (peek() == '+') { pos++; return parseFactor() }
-            if (peek() == '-') { pos++; return -parseFactor() }
+            if (peek() == '-') {
+                pos++
+                val inner = parseFactor()
+                return TermResult(-inner.value, inner.isPercent)
+            }
             if (peek() == '(') {
                 pos++
                 val v = parseExpression()
                 if (peek() == ')') pos++
-                return v
+                val isPct = if (peek() == '%') { pos++; true } else false
+                return TermResult(v, isPct)
             }
             val start = pos
             while (peek()?.isDigit() == true || peek() == '.') pos++
@@ -219,9 +360,11 @@ object MultilingualNlu {
             var base = expr.substring(start, pos).toDouble()
             if (peek() == '^') {
                 pos++
-                base = Math.pow(base, parseFactor())
+                val exp = parseFactor()
+                base = Math.pow(base, if (exp.isPercent) exp.value / 100.0 else exp.value)
             }
-            return base
+            val isPct = if (peek() == '%') { pos++; true } else false
+            return TermResult(base, isPct)
         }
     }
 }

@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/jarvis_launcher_fg_1798086005668"
+        android:drawable="@drawable/jarvis_launcher_fg"
         android:gravity="center" />
 </layer-list>
