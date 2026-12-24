@@ -102,12 +102,28 @@ class NativeDeviceController(private val context: Context) {
         } else {
             packageManager.queryIntentActivities(intent, 0)
         }
-        return resolved.mapNotNull { info ->
+        val dedupByPackage = resolved.mapNotNull { info ->
             val ai = info.activityInfo ?: return@mapNotNull null
             val label = info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
             if (label.isEmpty() || ai.packageName == context.packageName) return@mapNotNull null
             LaunchableApp(label = label, packageName = ai.packageName, activityName = ai.name)
         }.distinctBy { it.packageName }
+
+        // Deduplicate identical normalized labels (prefer canonical official package if duplicated)
+        val canonicalPackages = setOf(
+            "com.google.android.youtube",
+            "com.whatsapp",
+            "com.android.chrome",
+            "com.google.android.apps.maps",
+            "com.google.android.gm"
+        )
+        return dedupByPackage
+            .groupBy { it.label.lowercase(Locale.ROOT).trim() }
+            .values
+            .map { group ->
+                group.firstOrNull { it.packageName in canonicalPackages }
+                    ?: group.minByOrNull { it.packageName.length }!!
+            }
             .sortedBy { it.label.lowercase(Locale.ROOT) }
     }
 
@@ -193,20 +209,85 @@ class NativeDeviceController(private val context: Context) {
         _pendingLaunch.value = null
     }
 
-    fun findAndLaunchApp(query: String): ActionOutcome {
+    fun findAndLaunchApp(query: String, actionQuery: String? = null): ActionOutcome {
+        val normalizedQuery = MultilingualNlu.normalizeAppQuery(query).lowercase(Locale.ROOT)
+        val cleanAction = actionQuery?.trim().orEmpty()
+
+        // Compound YouTube action (e.g. "open YouTube play short video", "YouTube par short video chalao")
+        if ((normalizedQuery == "youtube" || normalizedQuery == "yt") && cleanAction.isNotEmpty()) {
+            return launchYouTubeAction(cleanAction)
+        }
+
+        // Exact package-name match launches immediately
+        val apps = discoverLaunchableApps()
+        val exactPkg = apps.firstOrNull { it.packageName.equals(query.trim(), ignoreCase = true) }
+        if (exactPkg != null) {
+            return launchAppByPackage(exactPkg.packageName, exactPkg.label)
+        }
+
         val resolution = resolveAppCandidates(query)
         return when {
-            resolution.exactMatch != null -> launchAppByPackage(resolution.exactMatch.packageName, resolution.exactMatch.label)
+            resolution.exactMatch != null -> {
+                if (resolution.exactMatch.packageName == "com.google.android.youtube" && cleanAction.isNotEmpty()) {
+                    launchYouTubeAction(cleanAction)
+                } else {
+                    launchAppByPackage(resolution.exactMatch.packageName, resolution.exactMatch.label)
+                }
+            }
             resolution.candidates.isNotEmpty() -> {
-                val labels = resolution.candidates.map { it.label }
-                MultilingualNlu.setReferentList(labels)
-                ActionOutcome(
-                    status = "NeedsChoice",
-                    message = "Multiple apps match \"$query\": ${labels.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString(", ")}. Say \"dusra wala\" or tap one.",
-                    candidates = resolution.candidates.map { "${it.label}|${it.packageName}" }
-                )
+                val uniqueCandidates = resolution.candidates.distinctBy { it.label.lowercase(Locale.ROOT) }
+                if (uniqueCandidates.size == 1) {
+                    launchAppByPackage(uniqueCandidates.first().packageName, uniqueCandidates.first().label)
+                } else {
+                    val labels = uniqueCandidates.map { it.label }
+                    MultilingualNlu.setReferentList(labels)
+                    ActionOutcome(
+                        status = "NeedsChoice",
+                        message = "Multiple apps match \"$query\": ${labels.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString(", ")}. Say \"dusra wala\" or tap one.",
+                        candidates = uniqueCandidates.map { "${it.label}|${it.packageName}" }
+                    )
+                }
             }
             else -> ActionOutcome("Error", "App \"$query\" was not found among installed launcher apps.")
+        }
+    }
+
+    private fun launchYouTubeAction(actionQuery: String): ActionOutcome {
+        val lower = actionQuery.lowercase(Locale.ROOT)
+        val isShorts = lower == "shorts" || lower == "short" || lower.contains("short video") || lower.contains("shorts video")
+        val targetUrl = if (isShorts) {
+            "https://www.youtube.com/shorts"
+        } else {
+            "https://www.youtube.com/results?search_query=${Uri.encode(actionQuery)}"
+        }
+        val ytInstalled = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo("com.google.android.youtube", PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo("com.google.android.youtube", 0)
+            }
+            true
+        }.getOrDefault(false)
+
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                if (ytInstalled) setPackage("com.google.android.youtube")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            ActionOutcome(
+                status = "Dispatched",
+                message = if (isShorts) "Opened YouTube Shorts." else "Opened YouTube search for \"$actionQuery\".",
+                target = if (ytInstalled) "com.google.android.youtube" else targetUrl
+            )
+        }.getOrElse { e ->
+            // Fallback to plain YouTube app launch if deep link failed
+            if (ytInstalled) {
+                launchAppByPackage("com.google.android.youtube", "YouTube")
+            } else {
+                ActionOutcome("Error", "Unable to open YouTube action: ${e.localizedMessage}")
+            }
         }
     }
 

@@ -54,6 +54,7 @@ fun JarvisNavGraph(
     val partialTranscript by chatVm.partialTranscript.collectAsStateWithLifecycle()
     val streamingPreview by chatVm.streamingPreview.collectAsStateWithLifecycle()
     val isGenerating by chatVm.isGenerating.collectAsStateWithLifecycle()
+    val isTruncated by chatVm.lastResponseTruncated.collectAsStateWithLifecycle()
     val isMuted by chatVm.isMuted.collectAsStateWithLifecycle()
     val isSpeakerOn by chatVm.isSpeakerOn.collectAsStateWithLifecycle()
     val pendingLaunch by chatVm.pendingLaunch.collectAsStateWithLifecycle()
@@ -67,6 +68,7 @@ fun JarvisNavGraph(
     val mediaVolume by workspaceVm.mediaVolume.collectAsStateWithLifecycle()
     val studioSpeechState by workspaceVm.speechState.collectAsStateWithLifecycle()
     val studioSpeechTranscript by workspaceVm.speechTranscript.collectAsStateWithLifecycle()
+    val isRecordingAudio by workspaceVm.isRecordingAudio.collectAsStateWithLifecycle()
 
     val providers by settingsVm.providers.collectAsStateWithLifecycle()
     val memories by settingsVm.memories.collectAsStateWithLifecycle()
@@ -119,6 +121,7 @@ fun JarvisNavGraph(
                 streamingPreview = streamingPreview,
                 isGenerating = isGenerating,
                 isLocalOnly = settings.localOnly,
+                isTruncated = isTruncated,
                 isMuted = isMuted,
                 isSpeakerOn = isSpeakerOn,
                 pendingLaunch = pendingLaunch,
@@ -134,6 +137,7 @@ fun JarvisNavGraph(
                 },
                 onContinuePendingLaunch = { chatVm.continuePendingLaunch() },
                 onDismissPendingLaunch = { chatVm.dismissPendingLaunch() },
+                onContinueTruncated = { chatVm.continueLastAssistantMessage() },
                 onDisableLocalOnly = { chatVm.disableLocalOnly() },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
                 onNewChat = { chatVm.startNewChat() },
@@ -147,11 +151,12 @@ fun JarvisNavGraph(
             VisionScreen(
                 settings = settings,
                 sessionState = sessionState,
-                onAskVision = { question, ctxNote ->
-                    chatVm.submitUserInput(question, sourceMode = "VISION", visionContext = ctxNote)
-                    navigateSingleTop(JarvisRoutes.CHAT)
+                onAskVision = { question, imageBytes, onResult ->
+                    chatVm.askVisionQuestion(question, imageBytes, onResult)
                 },
-                onToggleVoice = onTriggerVoice
+                onToggleVoice = onTriggerVoice,
+                onDisableLocalOnly = { chatVm.disableLocalOnly() },
+                onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) }
             )
         }
 
@@ -161,12 +166,16 @@ fun JarvisNavGraph(
                 artifacts = artifacts,
                 speechState = studioSpeechState,
                 speechTranscript = studioSpeechTranscript,
+                isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = { workspaceVm.disableLocalOnly() },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
+                onGenerateImage = { prompt, aspect -> workspaceVm.generateStudioImage(prompt, aspect) },
+                onGenerateVideo = { prompt, onStatus -> workspaceVm.generateStudioVideo(prompt, onStatus) },
                 onGenerateWithProvider = { p, sys -> workspaceVm.generateWithActiveProvider(p, sys) },
                 onGenerateAppWeb = { isWeb, prompt -> workspaceVm.generateAppWebBlueprint(isWeb, prompt) },
                 onSpeakStudio = { txt, useLocal -> workspaceVm.speakStudioText(txt, useLocal) },
-                onStartStudioVoice = { cb -> workspaceVm.startStudioVoiceCapture(cb) },
+                onStartStudioRecording = { workspaceVm.startStudioRecording() },
+                onStopAndTranscribeRecording = { workspaceVm.stopAndTranscribeStudioAudio() },
                 onStopStudioAudio = { workspaceVm.stopStudioAudio() },
                 onSaveProject = { title, type, desc, ui, full ->
                     workspaceVm.saveProject(title, type, desc, ui, full)

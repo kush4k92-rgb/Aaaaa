@@ -4,7 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JarvisApp
+import com.example.core.ImageGenerationResult
 import com.example.core.LaunchableApp
+import com.example.core.VideoGenerationResult
 import com.example.core.tools.PlanStep
 import com.example.core.tools.ToolResult
 import com.example.data.db.ChatMessageEntity
@@ -16,6 +18,8 @@ import com.example.data.prefs.RouterMode
 import com.example.data.prefs.SpeechLanguage
 import com.example.service.BackupWorker
 import com.example.ui.components.SessionVisualState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -24,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.UUID
 
 data class AppWebGenerationResult(
@@ -31,13 +36,14 @@ data class AppWebGenerationResult(
     val uiDesignCode: String = "",
     val completeSourceCode: String = "",
     val previewHtml: String = "",
+    val previewError: String = "",
     val error: String = "",
     val blockedByLocalOnly: Boolean = false,
     val missingProvider: Boolean = false
 )
 
 /**
- * Lifecycle-safe ViewModel for Projects, Tasks, Studios (including WebView live preview & Audio Studio),
+ * Lifecycle-safe ViewModel for Projects, Tasks, Studios (Real Image/Video/Audio/App&Web),
  * and Device Control Hub.
  */
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
@@ -48,7 +54,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val deviceController = app.deviceController
     val speechController = app.speechController
     private val aiClient = app.aiClient
+    private val mediaClient = app.mediaClient
     private val toolRegistry = app.toolRegistry
+
+    private val crashGuard = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            _statusToast.value = "Recovered from error: ${throwable.localizedMessage ?: "unexpected failure"}"
+        }
+    }
 
     val settings: StateFlow<JarvisSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, JarvisSettings())
@@ -65,6 +78,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     val torchEnabled: StateFlow<Boolean> = deviceController.torchState
     val speechState: StateFlow<SessionVisualState> = speechController.state
     val speechTranscript: StateFlow<String> = speechController.partialTranscript
+    val isRecordingAudio: StateFlow<Boolean> = speechController.isRecordingAudio
 
     private val _installedApps = MutableStateFlow<List<LaunchableApp>>(emptyList())
     val installedApps: StateFlow<List<LaunchableApp>> = _installedApps.asStateFlow()
@@ -82,14 +96,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearToast() { _statusToast.value = null }
 
     fun disableLocalOnly() {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             settingsStore.update { it.copy(localOnly = false) }
             _statusToast.value = "Local Only disabled — AI Studios can now reach your configured provider."
         }
     }
 
     fun refreshInstalledApps() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + crashGuard) {
             _installedApps.value = deviceController.discoverLaunchableApps()
         }
     }
@@ -118,21 +132,21 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun addTask(title: String, priority: String = "Normal", notes: String = "") {
         if (title.isBlank()) return
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.upsertTask(TaskEntity(id = UUID.randomUUID().toString(), title = title.trim(), priority = priority, notes = notes.trim()))
             triggerCoalescedBackupIfEnabled()
         }
     }
 
     fun toggleTask(task: TaskEntity) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.updateTask(task.copy(isCompleted = !task.isCompleted))
             triggerCoalescedBackupIfEnabled()
         }
     }
 
     fun deleteTask(id: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.deleteTask(id)
             triggerCoalescedBackupIfEnabled()
         }
@@ -147,7 +161,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         previewUri: String? = null
     ) {
         if (title.isBlank()) return
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.upsertProject(
                 ProjectEntity(
                     id = UUID.randomUUID().toString(),
@@ -165,7 +179,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun deleteProject(id: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.deleteProject(id)
             triggerCoalescedBackupIfEnabled()
         }
@@ -182,7 +196,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun saveStudioArtifact(studioType: String, mode: String, title: String, prompt: String, outputText: String, mediaUri: String? = null) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.insertStudioArtifact(
                 StudioArtifactEntity(
                     id = UUID.randomUUID().toString(),
@@ -197,39 +211,104 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    // ---- Real Image & Video Studio Generation (ZERO text/SVG fallbacks) ----
+
+    suspend fun generateStudioImage(prompt: String, aspectRatio: String): ImageGenerationResult {
+        val s = settingsStore.settingsFlow.first()
+        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
+            ?: return ImageGenerationResult(
+                ok = false,
+                error = "No AI provider configured. Add an image-capable provider (Gemini or OpenAI) in Settings → AI Providers."
+            )
+        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        return mediaClient.generateImage(
+            provider = chosen,
+            apiKey = key,
+            prompt = prompt,
+            aspectRatio = aspectRatio,
+            freeModelsOnly = s.freeModelsOnly,
+            localOnly = s.localOnly
+        )
+    }
+
+    suspend fun generateStudioVideo(prompt: String, onStatus: (String) -> Unit): VideoGenerationResult {
+        val s = settingsStore.settingsFlow.first()
+        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
+            ?: return VideoGenerationResult(
+                ok = false,
+                error = "No AI provider configured. Add a video-capable provider (e.g. Gemini Veo) in Settings → AI Providers."
+            )
+        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        val outDir = File(app.cacheDir, "exports/videos")
+        return mediaClient.generateVideo(
+            provider = chosen,
+            apiKey = key,
+            prompt = prompt,
+            outputDir = outDir,
+            freeModelsOnly = s.freeModelsOnly,
+            localOnly = s.localOnly,
+            onStatus = onStatus
+        )
+    }
+
+    // ---- Audio Studio (Provider-first TTS & Real MediaRecorder STT) ----
+
     suspend fun speakStudioText(text: String, useLocalAndroidFallback: Boolean): Pair<Boolean, String> {
         val clean = text.trim()
         if (clean.isEmpty()) return false to "Enter text to speak."
         val s = settingsStore.settingsFlow.first()
         if (useLocalAndroidFallback) {
-            speechController.speak(
+            return speechController.speakWithResult(
                 text = clean,
                 voiceId = s.selectedVoiceId,
                 rate = s.speechRate,
                 pitch = s.speechPitch,
-                languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
+                languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
+                useLocalFallbackOnly = true
             )
-            return true to "Speaking via local Android TTS."
         }
         val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return false to "No AI provider configured. Open Settings → AI Providers or select Local Android TTS."
+            ?: return false to "No AI provider configured. Open Settings → AI Providers or toggle Local Android TTS."
         val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
         if (policyErr != null) return false to policyErr
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
-        if (chosen.protocol != "openai_compat" || key.isNullOrBlank()) {
-            return false to "Active provider (${chosen.vendor}) requires an OpenAI-compatible audio endpoint + API key, or switch to Local Android TTS."
-        }
-        val apiVoice = s.selectedVoiceId.takeIf { it.startsWith("api_") } ?: "api_nova"
-        speechController.speak(
+        return speechController.speakWithResult(
             text = clean,
-            voiceId = apiVoice,
+            voiceId = s.selectedVoiceId,
             rate = s.speechRate,
             pitch = s.speechPitch,
             languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag,
             activeProvider = chosen,
-            apiKey = key
+            apiKey = key,
+            useLocalFallbackOnly = false
         )
-        return true to "Generating speech via ${chosen.name}..."
+    }
+
+    fun startStudioRecording(): Pair<Boolean, String> {
+        return speechController.startAudioRecording()
+    }
+
+    suspend fun stopAndTranscribeStudioAudio(): Pair<Boolean, String> {
+        val recordedFile = speechController.stopAudioRecording()
+            ?: return false to "Recording was empty or failed. Please try again."
+        val s = settingsStore.settingsFlow.first()
+        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
+            ?: run {
+                recordedFile.delete()
+                return false to "No AI provider configured for transcription. Add Gemini or OpenAI/Groq in Settings → AI Providers."
+            }
+        val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
+        if (policyErr != null) {
+            recordedFile.delete()
+            return false to policyErr
+        }
+        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        return speechController.transcribeAudioWithProvider(
+            provider = chosen,
+            apiKey = key,
+            audioFile = recordedFile,
+            languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
+        )
     }
 
     fun startStudioVoiceCapture(onTranscript: (String) -> Unit) {
@@ -239,6 +318,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun stopStudioAudio() {
         speechController.stopListening()
+        speechController.stopAudioRecording()?.delete()
         speechController.stopSpeaking()
     }
 
@@ -310,26 +390,43 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return AppWebGenerationResult(ok = false, error = fullRes.error)
         }
 
-        val previewHtml = if (isWebBuilder) {
-            extractHtmlDocument(fullRes.text)
+        var previewHtml = ""
+        var previewError = ""
+        if (isWebBuilder) {
+            val extracted = extractHtmlDocument(fullRes.text)
+            if (extracted.isNotBlank()) {
+                previewHtml = extracted
+            } else {
+                previewError = "Provider did not return a valid HTML5 document (missing <!DOCTYPE html> or <html>). Try regenerating."
+            }
         } else {
             val previewRes = aiClient.chat(
                 provider = chosen,
                 apiKey = key,
-                systemPrompt = "Return a single complete, self-contained mobile-sized HTML5 + CSS + vanilla JS interactive UI preview (<!DOCTYPE html>...) visually modeling the Jetpack Compose app described. Return ONLY HTML.",
+                systemPrompt = "Return a single complete, self-contained mobile-sized HTML5 + CSS + vanilla JS interactive UI preview (<!DOCTYPE html>...) visually modeling the Jetpack Compose app described. Return ONLY raw HTML inside ```html ... ```.",
                 history = listOf(ChatMessageEntity("s3", "s3", "user", "Create an interactive mobile HTML5 live preview mockup for this Android app: $prompt")),
                 routerMode = RouterMode.fromName(currentSettings.routerMode),
                 freeModelsOnly = currentSettings.freeModelsOnly,
                 localOnly = currentSettings.localOnly
             )
-            if (previewRes.ok) extractHtmlDocument(previewRes.text) else ""
+            if (previewRes.ok) {
+                val extracted = extractHtmlDocument(previewRes.text)
+                if (extracted.isNotBlank()) {
+                    previewHtml = extracted
+                } else {
+                    previewError = "Preview HTML extraction failed: model output did not contain an HTML document."
+                }
+            } else {
+                previewError = "Preview generation failed: ${previewRes.error}"
+            }
         }
 
         return AppWebGenerationResult(
             ok = true,
             uiDesignCode = stripCodeFences(uiRes.text),
             completeSourceCode = stripCodeFences(fullRes.text),
-            previewHtml = previewHtml
+            previewHtml = previewHtml,
+            previewError = previewError
         )
     }
 
@@ -340,11 +437,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun extractHtmlDocument(raw: String): String {
-        val cleaned = stripCodeFences(raw)
-        val start = cleaned.indexOf("<!DOCTYPE", ignoreCase = true)
+        val htmlFence = Regex("```html\\s*\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE).find(raw)
+        val candidate = (htmlFence?.groupValues?.get(1) ?: stripCodeFences(raw)).trim()
+        val start = candidate.indexOf("<!DOCTYPE", ignoreCase = true)
             .takeIf { it >= 0 }
-            ?: cleaned.indexOf("<html", ignoreCase = true)
-        return if (start >= 0) cleaned.substring(start) else cleaned
+            ?: candidate.indexOf("<html", ignoreCase = true)
+        if (start < 0) return ""
+        val sliced = candidate.substring(start).trim()
+        return if (sliced.contains("<body", ignoreCase = true) || sliced.contains("<div", ignoreCase = true) || sliced.contains("<html", ignoreCase = true)) {
+            sliced
+        } else ""
     }
 
     private suspend fun triggerCoalescedBackupIfEnabled() {

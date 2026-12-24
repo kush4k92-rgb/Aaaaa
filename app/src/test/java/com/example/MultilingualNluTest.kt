@@ -93,4 +93,19 @@ class MultilingualNluTest {
         assertNotNull(result)
         assertEquals(2360.0, result!!, 0.0001)
     }
+
+    @Test
+    fun `compound app plus action commands separate appQuery and actionQuery`() {
+        val en = MultilingualNlu.parse("open YouTube play short video")
+        assertTrue(en is NluIntent.OpenApp)
+        val enOpen = en as NluIntent.OpenApp
+        assertEquals("youtube", enOpen.appQuery)
+        assertTrue(enOpen.actionQuery?.contains("short", ignoreCase = true) == true)
+
+        val hi = MultilingualNlu.parse("YouTube par short video chalao")
+        assertTrue(hi is NluIntent.OpenApp)
+        val hiOpen = hi as NluIntent.OpenApp
+        assertEquals("youtube", hiOpen.appQuery)
+        assertTrue(hiOpen.actionQuery?.contains("short", ignoreCase = true) == true)
+    }
 }

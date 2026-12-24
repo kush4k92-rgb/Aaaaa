@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import com.example.core.AiMediaClient
 import com.example.core.AiProviderClient
 import com.example.core.BackupManager
 import com.example.core.NativeDeviceController
@@ -18,6 +19,7 @@ class JarvisApp : Application() {
     val deviceController by lazy { NativeDeviceController(this) }
     val speechController by lazy { SpeechSessionController(this) }
     val aiClient by lazy { AiProviderClient() }
+    val mediaClient by lazy { AiMediaClient(aiClient) }
     val backupManager by lazy { BackupManager(this, dao) }
     val toolRegistry: ToolRegistry by lazy {
         ToolRegistry.createDefault(

@@ -59,12 +59,16 @@ object LocalToolHandlers {
                 category = "Device",
                 description = "Dispatches a launcher intent for a resolved app or returns ambiguous choices.",
                 effect = ToolEffect.DEVICE_DISPATCH,
-                params = listOf(ToolParamSpec("query", "string", true, "App name, alias, or package"))
+                params = listOf(
+                    ToolParamSpec("query", "string", true, "App name, alias, or package"),
+                    ToolParamSpec("action", "string", false, "Optional in-app action or search query")
+                )
             )
             override suspend fun execute(args: Map<String, String>): ToolResult {
                 val q = args["query"].orEmpty().trim()
+                val action = args["action"]?.trim()?.ifBlank { null }
                 if (q.isEmpty()) return ToolResult(spec.id, false, ExecutionStatus.ERROR, "Missing app query.")
-                val outcome = deviceController.findAndLaunchApp(q)
+                val outcome = deviceController.findAndLaunchApp(q, action)
                 return ToolResult(
                     toolId = spec.id,
                     ok = outcome.status == "Dispatched" || outcome.status == "Completed",

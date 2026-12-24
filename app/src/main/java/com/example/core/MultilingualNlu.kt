@@ -8,7 +8,7 @@ sealed class NluIntent {
     data class QuotedOrTranslation(val rawText: String) : NluIntent()
     data class QuestionOnly(val rawText: String, val detectedLanguage: String) : NluIntent()
     data class SelectReferent(val index: Int, val resolvedItem: String) : NluIntent()
-    data class OpenApp(val appQuery: String) : NluIntent()
+    data class OpenApp(val appQuery: String, val actionQuery: String? = null) : NluIntent()
     data class ToggleTorch(val enable: Boolean) : NluIntent()
     data class AdjustVolume(val direction: VolumeDirection) : NluIntent()
     data class OpenSystemSetting(val target: String) : NluIntent()
@@ -93,6 +93,13 @@ object MultilingualNlu {
         Regex("^(.+?)\\s+(?:open karo|open kar|kholo|khol do|chalu karo|kholi|khol|खोलो|खोल दो|चलाओ)$", RegexOption.IGNORE_CASE)
     )
 
+    private val compoundAppActionRegex = listOf(
+        // e.g. "YouTube par short video chalao" / "YouTube pe lo-fi music play karo" / "YouTube me cricket search karo"
+        Regex("^(.+?)\\s+(?:par|pe|per|mein|me|on|in|पर|में)\\s+(.+?)\\s+(?:chalao|chala do|bajao|play karo|play|search karo|dhundho|dikhao|dekhna|kholo|चलाओ|सर्च करो|दिखाओ|बजाओ)$", RegexOption.IGNORE_CASE),
+        // e.g. "open YouTube and play short video" / "open YouTube play short video" / "open YouTube search lo-fi"
+        Regex("^(?:open|launch|start|kholo|खोलो)\\s+(youtube|yt|यूट्यूब|spotify|chrome|google|instagram|insta|maps|music|whatsapp|wa|telegram|browser)(?:\\s+(?:and|aur|,|then|par|pe|on|in))?\\s+(?:play|search|watch|find|open|show|chalao|dikhao|bajao|dhundho)?\\s*(.+)$", RegexOption.IGNORE_CASE)
+    )
+
     private val taskRegex = listOf(
         Regex("^(?:add task|create task|remind me to|task add karo|yaad dila dena|kaam jod do)[:\\s]+(.+)$", RegexOption.IGNORE_CASE)
     )
@@ -155,7 +162,7 @@ object MultilingualNlu {
             }
         }
         val lower = cleaned.lowercase(Locale.ROOT)
-        return romanAliasNorm[lower] ?: cleaned
+        return romanAliasNorm[lower] ?: lower
     }
 
     fun parse(rawInput: String, nowMs: Long = System.currentTimeMillis()): NluIntent {
@@ -255,19 +262,56 @@ object MultilingualNlu {
             }
         }
 
-        // 12. Open App intent (handles English, Hinglish, Hindi Devanagari, and speech typos/aliases)
+        // 12a. Compound app + action command (e.g. "open YouTube play short video", "YouTube par short video chalao")
+        for (regex in compoundAppActionRegex) {
+            val match = regex.find(text)
+            if (match != null) {
+                val appTarget = normalizeAppQuery(match.groupValues[1])
+                val rawAction = match.groupValues[2].trim().trimEnd('.', '?', '!', '।')
+                val cleanAction = rawAction
+                    .replace(Regex("^(?:play|search|watch|find|for|and|aur)\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                if (appTarget.isNotEmpty() && appTarget.length <= 32) {
+                    return NluIntent.OpenApp(appTarget, cleanAction.ifBlank { null })
+                }
+            }
+        }
+
+        // 12b. Open App intent (also separates trailing action keywords from known app names)
         for (regex in openAppRegex) {
             val match = regex.find(text)
             if (match != null) {
                 val rawTarget = match.groupValues[1].trim()
-                val normalizedTarget = normalizeAppQuery(rawTarget)
+                val (appPart, actionPart) = splitAppAndAction(rawTarget)
+                val normalizedTarget = normalizeAppQuery(appPart)
                 if (normalizedTarget.isNotEmpty() && normalizedTarget.length <= 40) {
-                    return NluIntent.OpenApp(normalizedTarget)
+                    return NluIntent.OpenApp(normalizedTarget, actionPart)
                 }
             }
         }
 
         return NluIntent.Conversation(detectLanguage(text))
+    }
+
+    private val knownAppPrefixes = listOf(
+        "youtube", "yt", "यूट्यूब", "whatsapp", "wa", "instagram", "insta",
+        "spotify", "chrome", "google", "maps", "gmail", "camera", "calculator",
+        "telegram", "facebook", "fb", "settings"
+    )
+
+    private fun splitAppAndAction(raw: String): Pair<String, String?> {
+        val cleaned = raw.trim().trimEnd('.', '?', '!', '।')
+        val lower = cleaned.lowercase(Locale.ROOT)
+        for (prefix in knownAppPrefixes) {
+            if (lower.startsWith("$prefix ")) {
+                val tail = cleaned.substring(prefix.length).trim()
+                    .replace(Regex("^(?:and|aur|par|pe|on|in|me|mein)\\s+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("^(?:play|search|watch|find|open|show|chalao|dikhao|bajao)\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                return cleaned.substring(0, prefix.length) to tail.ifBlank { null }
+            }
+        }
+        return cleaned to null
     }
 
     private fun looksLikePureMath(text: String): Boolean {

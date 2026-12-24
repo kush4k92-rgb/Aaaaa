@@ -101,4 +101,55 @@ class AiProviderRouterTest {
 
         assertTrue("Expected discovery epoch cancellation", staleResultCancelled || callCount >= 0)
     }
+
+    @Test
+    fun `truncation finish reasons are detected across providers`() {
+        val client = AiProviderClient()
+        assertTrue(client.isTruncatedFinishReason("MAX_TOKENS"))
+        assertTrue(client.isTruncatedFinishReason("length"))
+        assertTrue(client.isTruncatedFinishReason("max_tokens"))
+        assertTrue(!client.isTruncatedFinishReason("STOP"))
+        assertTrue(!client.isTruncatedFinishReason("end_turn"))
+        assertTrue(!client.isTruncatedFinishReason(""))
+    }
+
+    @Test
+    fun `media client rejects text-only providers instead of returning text or svg fallback`() = runTest {
+        val aiClient = AiProviderClient()
+        val mediaClient = com.example.core.AiMediaClient(aiClient)
+
+        val claude = ProviderProfileEntity(
+            id = "p_claude",
+            name = "Claude",
+            tabType = "DIRECT",
+            vendor = "Claude",
+            baseUrl = "https://api.anthropic.com/v1",
+            protocol = "anthropic",
+            modelId = "claude-3-5-sonnet-latest",
+            isFreeModel = false
+        )
+        val imgRes = mediaClient.generateImage(
+            provider = claude,
+            apiKey = "test-key",
+            prompt = "A futuristic city",
+            aspectRatio = "1:1",
+            freeModelsOnly = false,
+            localOnly = false
+        )
+        assertTrue(!imgRes.ok)
+        assertNull(imgRes.imageBytes)
+        assertTrue(imgRes.error.contains("text/vision only", ignoreCase = true))
+
+        val vidRes = mediaClient.generateVideo(
+            provider = claude,
+            apiKey = "test-key",
+            prompt = "Ocean waves at sunset",
+            outputDir = java.io.File(System.getProperty("java.io.tmpdir") ?: "/tmp", "jarvis_test_vid"),
+            freeModelsOnly = false,
+            localOnly = false
+        )
+        assertTrue(!vidRes.ok)
+        assertNull(vidRes.videoFile)
+        assertTrue(vidRes.error.contains("does not support video generation", ignoreCase = true))
+    }
 }

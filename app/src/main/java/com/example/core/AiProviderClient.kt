@@ -54,7 +54,9 @@ data class ApiCallResult(
     val partialText: String = "",
     val modelUsed: String = "",
     val error: String = "",
-    val toolCalls: List<ToolCallFragment> = emptyList()
+    val toolCalls: List<ToolCallFragment> = emptyList(),
+    val finishReason: String = "",
+    val wasTruncated: Boolean = false
 )
 
 data class ModelDiscoveryResult(
@@ -67,14 +69,15 @@ data class ModelDiscoveryResult(
 /**
  * Direct & Custom API HTTP client using ONLY user-configured API keys from KeystoreVault.
  * - Paginated model discovery with monotonic request-epoch cancellation for stale responses.
- * - Strictly enforces Free Models Only (no silent paid/unknown-cost fallback) and Local Only (zero network uploads).
- * - Supports SSE streaming, tool-call chunk assembly by ID, and preserves partial text on 429/401/403/timeout/disconnect.
+ * - Strictly enforces Free Models Only and Local Only policies.
+ * - Supports SSE streaming, tool-call chunk assembly, 8192 output token cap, finishReason truncation detection,
+ *   and real multimodal base64 image payloads for Gemini, OpenAI-compatible, and Anthropic APIs.
  */
 class AiProviderClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -87,9 +90,6 @@ class AiProviderClient(
         activeDiscoveryJob?.cancel()
     }
 
-    /**
-     * Policy gate callable from unit tests and runtime router.
-     */
     fun validateRoutingPolicy(
         provider: ProviderProfileEntity,
         freeModelsOnly: Boolean,
@@ -104,7 +104,7 @@ class AiProviderClient(
         return null
     }
 
-    private fun isLoopbackBaseUrl(url: String): Boolean {
+    internal fun isLoopbackBaseUrl(url: String): Boolean {
         val lower = url.lowercase()
         return lower.startsWith("http://127.0.0.1") ||
             lower.startsWith("http://localhost") ||
@@ -146,7 +146,7 @@ class AiProviderClient(
                     "gemini" -> {
                         val qp = buildString {
                             append("key=").append(apiKey.orEmpty())
-                            append("&pageSize=50")
+                            append("&pageSize=100")
                             if (!pageToken.isNullOrBlank()) append("&pageToken=").append(pageToken)
                         }
                         Request.Builder().url("$cleanBase/models?$qp").get().build()
@@ -214,7 +214,7 @@ class AiProviderClient(
             }
             ModelDiscoveryResult(
                 ok = collected.isNotEmpty(),
-                models = collected.sorted().take(120),
+                models = collected.sorted().take(150),
                 message = if (collected.isNotEmpty()) "Discovered ${collected.size} models." else "Connected, no model list returned."
             )
         }.getOrElse { e ->
@@ -232,6 +232,9 @@ class AiProviderClient(
             .removeSuffix("/chat/completions")
             .removeSuffix("/messages")
             .removeSuffix("/models")
+            .removeSuffix("/images/generations")
+            .removeSuffix("/audio/speech")
+            .removeSuffix("/audio/transcriptions")
             .trimEnd('/')
     }
 
@@ -263,6 +266,8 @@ class AiProviderClient(
             history = dummyMsg,
             routerMode = RouterMode.FAST,
             maxTokens = 16,
+            imageBase64 = null,
+            imageMimeType = "image/jpeg",
             onPartialChunk = null
         )
     }
@@ -275,12 +280,16 @@ class AiProviderClient(
         routerMode: RouterMode,
         freeModelsOnly: Boolean,
         localOnly: Boolean = false,
+        maxTokensOverride: Int? = null,
+        imageBase64: String? = null,
+        imageMimeType: String = "image/jpeg",
         onPartialChunk: ((String) -> Unit)? = null
     ): ApiCallResult {
         val policyError = validateRoutingPolicy(provider, freeModelsOnly, localOnly)
         if (policyError != null) {
             return ApiCallResult(ok = false, text = "", modelUsed = provider.modelId, error = policyError)
         }
+        val maxTokens = maxTokensOverride ?: DEFAULT_MAX_OUTPUT_TOKENS
         return generateReply(
             baseUrl = provider.baseUrl,
             protocol = provider.protocol,
@@ -289,12 +298,9 @@ class AiProviderClient(
             systemPrompt = systemPrompt,
             history = history,
             routerMode = routerMode,
-            maxTokens = when (routerMode) {
-                RouterMode.FAST -> 512
-                RouterMode.DEEP_THINKING -> 2048
-                RouterMode.VIP -> 2560
-                RouterMode.AUTO -> 1024
-            },
+            maxTokens = maxTokens,
+            imageBase64 = imageBase64,
+            imageMimeType = imageMimeType,
             onPartialChunk = onPartialChunk
         )
     }
@@ -308,26 +314,35 @@ class AiProviderClient(
         history: List<ChatMessageEntity>,
         routerMode: RouterMode,
         maxTokens: Int,
+        imageBase64: String?,
+        imageMimeType: String,
         onPartialChunk: ((String) -> Unit)?
     ): ApiCallResult = withContext(Dispatchers.IO) {
         val accumulated = StringBuilder()
         val toolFragments = linkedMapOf<String, StringBuilder>()
         val toolNames = linkedMapOf<String, String>()
+        var finishReason = ""
 
         runCatching {
             val cleanBase = normalizeBaseUrl(baseUrl)
             val temperature = when (routerMode) {
                 RouterMode.FAST -> 0.4
-                RouterMode.DEEP_THINKING -> 0.2
-                RouterMode.VIP -> 0.6
-                RouterMode.AUTO -> 0.5
+                RouterMode.DEEP_THINKING -> 0.25
+                RouterMode.VIP -> 0.55
+                RouterMode.AUTO -> 0.45
             }
             val useStream = onPartialChunk != null && protocol == "openai_compat"
 
             val request = when (protocol) {
-                "gemini" -> buildGeminiRequest(cleanBase, modelId, apiKey.orEmpty(), systemPrompt, history, temperature, maxTokens)
-                "anthropic" -> buildAnthropicRequest(cleanBase, modelId, apiKey.orEmpty(), systemPrompt, history, maxTokens)
-                else -> buildOpenAiRequest(cleanBase, modelId, apiKey, systemPrompt, history, temperature, maxTokens, stream = useStream)
+                "gemini" -> buildGeminiRequest(
+                    cleanBase, modelId, apiKey.orEmpty(), systemPrompt, history, temperature, maxTokens, imageBase64, imageMimeType
+                )
+                "anthropic" -> buildAnthropicRequest(
+                    cleanBase, modelId, apiKey.orEmpty(), systemPrompt, history, maxTokens, imageBase64, imageMimeType
+                )
+                else -> buildOpenAiRequest(
+                    cleanBase, modelId, apiKey, systemPrompt, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
+                )
             }
 
             client.newCall(request).execute().use { resp ->
@@ -353,8 +368,12 @@ class AiProviderClient(
                             if (!trimmed.startsWith("data:")) continue
                             val dataStr = trimmed.removePrefix("data:").trim()
                             if (dataStr == "[DONE]" || dataStr.isEmpty()) break
-                            val chunk = JSONObject(dataStr)
-                            val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
+                            val chunk = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                            val choice = chunk.optJSONArray("choices")?.optJSONObject(0)
+                            val fr = choice?.optString("finish_reason").orEmpty()
+                            if (fr.isNotBlank() && fr != "null") finishReason = fr
+
+                            val delta = choice?.optJSONObject("delta")
                             val contentDelta = delta?.optString("content").orEmpty()
                             if (contentDelta.isNotEmpty()) {
                                 accumulated.append(contentDelta)
@@ -363,7 +382,7 @@ class AiProviderClient(
                             val tcArr = delta?.optJSONArray("tool_calls")
                             if (tcArr != null) {
                                 for (i in 0 until tcArr.length()) {
-                                    val tc = tcArr.getJSONObject(i)
+                                    val tc = tcArr.optJSONObject(i) ?: continue
                                     val id = tc.optString("id").ifBlank { "idx_${tc.optInt("index", i)}" }
                                     val fn = tc.optJSONObject("function")
                                     val name = fn?.optString("name").orEmpty()
@@ -379,14 +398,23 @@ class AiProviderClient(
                         ToolCallFragment(id, toolNames[id].orEmpty(), args.toString())
                     }
                     val finalText = accumulated.toString().trim()
+                    val truncated = isTruncatedFinishReason(finishReason)
                     if (finalText.isBlank() && calls.isEmpty()) {
                         ApiCallResult(false, "", accumulated.toString(), modelId, "Provider returned an empty stream.")
                     } else {
-                        ApiCallResult(true, finalText, finalText, modelId, toolCalls = calls)
+                        ApiCallResult(
+                            ok = true,
+                            text = finalText,
+                            partialText = finalText,
+                            modelUsed = modelId,
+                            toolCalls = calls,
+                            finishReason = finishReason,
+                            wasTruncated = truncated
+                        )
                     }
                 } else {
                     val raw = resp.body?.string().orEmpty()
-                    val parsed = when (protocol) {
+                    val (parsed, fr) = when (protocol) {
                         "gemini" -> parseGemini(raw)
                         "anthropic" -> parseAnthropic(raw)
                         else -> parseOpenAi(raw)
@@ -394,7 +422,15 @@ class AiProviderClient(
                     if (parsed.isBlank()) {
                         ApiCallResult(false, "", "", modelId, "Provider returned an empty response.")
                     } else {
-                        ApiCallResult(true, parsed.trim(), parsed.trim(), modelId)
+                        val cleaned = parsed.trim()
+                        ApiCallResult(
+                            ok = true,
+                            text = cleaned,
+                            partialText = cleaned,
+                            modelUsed = modelId,
+                            finishReason = fr,
+                            wasTruncated = isTruncatedFinishReason(fr)
+                        )
                     }
                 }
             }
@@ -409,14 +445,20 @@ class AiProviderClient(
         }
     }
 
+    internal fun isTruncatedFinishReason(reason: String): Boolean {
+        val norm = reason.trim().uppercase()
+        return norm == "MAX_TOKENS" || norm == "LENGTH"
+    }
+
     private fun formatHttpError(code: Int, body: String): String {
         val hint = when (code) {
             401 -> "Unauthorized (check API key)"
             403 -> "Forbidden (key permissions or region)"
+            404 -> "Model or endpoint not found (404)"
             429 -> "Rate limited (429 — try again shortly)"
             else -> "HTTP $code"
         }
-        return "$hint: ${body.take(200)}"
+        return "$hint: ${body.take(240)}"
     }
 
     private fun buildGeminiRequest(
@@ -426,15 +468,29 @@ class AiProviderClient(
         systemPrompt: String,
         history: List<ChatMessageEntity>,
         temperature: Double,
-        maxTokens: Int
+        maxTokens: Int,
+        imageBase64: String?,
+        imageMimeType: String
     ): Request {
+        val trimmedHistory = history.takeLast(14)
         val contents = JSONArray()
-        history.takeLast(14).forEach { m ->
+        trimmedHistory.forEachIndexed { idx, m ->
             val role = if (m.role == "assistant") "model" else "user"
+            val parts = JSONArray().put(JSONObject().put("text", m.content))
+            if (!imageBase64.isNullOrBlank() && idx == trimmedHistory.lastIndex && role == "user") {
+                parts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject()
+                            .put("mime_type", imageMimeType)
+                            .put("data", imageBase64)
+                    )
+                )
+            }
             contents.put(
                 JSONObject()
                     .put("role", role)
-                    .put("parts", JSONArray().put(JSONObject().put("text", m.content)))
+                    .put("parts", parts)
             )
         }
         val bodyJson = JSONObject()
@@ -461,16 +517,27 @@ class AiProviderClient(
         history: List<ChatMessageEntity>,
         temperature: Double,
         maxTokens: Int,
-        stream: Boolean
+        stream: Boolean,
+        imageBase64: String?,
+        imageMimeType: String
     ): Request {
+        val trimmedHistory = history.takeLast(14)
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
-        history.takeLast(14).forEach { m ->
-            messages.put(
-                JSONObject()
-                    .put("role", if (m.role == "assistant") "assistant" else "user")
-                    .put("content", m.content)
-            )
+        trimmedHistory.forEachIndexed { idx, m ->
+            val role = if (m.role == "assistant") "assistant" else "user"
+            if (!imageBase64.isNullOrBlank() && idx == trimmedHistory.lastIndex && role == "user") {
+                val contentArr = JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", m.content))
+                    .put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", JSONObject().put("url", "data:$imageMimeType;base64,$imageBase64"))
+                    )
+                messages.put(JSONObject().put("role", role).put("content", contentArr))
+            } else {
+                messages.put(JSONObject().put("role", role).put("content", m.content))
+            }
         }
         val bodyJson = JSONObject()
             .put("model", model)
@@ -491,15 +558,32 @@ class AiProviderClient(
         apiKey: String,
         systemPrompt: String,
         history: List<ChatMessageEntity>,
-        maxTokens: Int
+        maxTokens: Int,
+        imageBase64: String?,
+        imageMimeType: String
     ): Request {
+        val trimmedHistory = history.takeLast(14)
         val messages = JSONArray()
-        history.takeLast(14).forEach { m ->
-            messages.put(
-                JSONObject()
-                    .put("role", if (m.role == "assistant") "assistant" else "user")
-                    .put("content", m.content)
-            )
+        trimmedHistory.forEachIndexed { idx, m ->
+            val role = if (m.role == "assistant") "assistant" else "user"
+            if (!imageBase64.isNullOrBlank() && idx == trimmedHistory.lastIndex && role == "user") {
+                val contentArr = JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("type", "image")
+                            .put(
+                                "source",
+                                JSONObject()
+                                    .put("type", "base64")
+                                    .put("media_type", imageMimeType)
+                                    .put("data", imageBase64)
+                            )
+                    )
+                    .put(JSONObject().put("type", "text").put("text", m.content))
+                messages.put(JSONObject().put("role", role).put("content", contentArr))
+            } else {
+                messages.put(JSONObject().put("role", role).put("content", m.content))
+            }
         }
         val bodyJson = JSONObject()
             .put("model", model)
@@ -514,36 +598,40 @@ class AiProviderClient(
             .build()
     }
 
-    private fun parseGemini(raw: String): String {
-        val root = JSONObject(raw)
-        val parts = root.optJSONArray("candidates")
-            ?.optJSONObject(0)
-            ?.optJSONObject("content")
-            ?.optJSONArray("parts")
-            ?: return ""
-        return buildString {
+    internal fun parseGemini(raw: String): Pair<String, String> {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return "" to ""
+        val candidate = root.optJSONArray("candidates")?.optJSONObject(0) ?: return "" to ""
+        val finishReason = candidate.optString("finishReason").orEmpty()
+        val parts = candidate.optJSONObject("content")?.optJSONArray("parts") ?: return "" to finishReason
+        val text = buildString {
             for (i in 0 until parts.length()) {
                 append(parts.optJSONObject(i)?.optString("text").orEmpty())
             }
         }
+        return text to finishReason
     }
 
-    private fun parseOpenAi(raw: String): String {
-        val root = JSONObject(raw)
-        return root.optJSONArray("choices")
-            ?.optJSONObject(0)
-            ?.optJSONObject("message")
-            ?.optString("content")
-            .orEmpty()
+    internal fun parseOpenAi(raw: String): Pair<String, String> {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return "" to ""
+        val choice = root.optJSONArray("choices")?.optJSONObject(0) ?: return "" to ""
+        val finishReason = choice.optString("finish_reason").orEmpty()
+        val text = choice.optJSONObject("message")?.optString("content").orEmpty()
+        return text to finishReason
     }
 
-    private fun parseAnthropic(raw: String): String {
-        val root = JSONObject(raw)
-        val content = root.optJSONArray("content") ?: return ""
-        return buildString {
+    internal fun parseAnthropic(raw: String): Pair<String, String> {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return "" to ""
+        val stopReason = root.optString("stop_reason").orEmpty()
+        val content = root.optJSONArray("content") ?: return "" to stopReason
+        val text = buildString {
             for (i in 0 until content.length()) {
                 append(content.optJSONObject(i)?.optString("text").orEmpty())
             }
         }
+        return text to stopReason
+    }
+
+    companion object {
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 8192
     }
 }

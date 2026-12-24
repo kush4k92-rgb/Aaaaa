@@ -54,7 +54,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -72,6 +74,7 @@ import com.example.core.PendingLaunchAction
 import com.example.data.db.ChatMessageEntity
 import com.example.ui.PendingAttachment
 import com.example.ui.components.HudIconButton
+import com.example.ui.components.MarkdownText
 import com.example.ui.components.SessionVisualState
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.JarvisTheme
@@ -84,6 +87,7 @@ fun ChatScreen(
     streamingPreview: String,
     isGenerating: Boolean,
     isLocalOnly: Boolean,
+    isTruncated: Boolean,
     isMuted: Boolean,
     isSpeakerOn: Boolean,
     pendingLaunch: PendingLaunchAction?,
@@ -96,6 +100,7 @@ fun ChatScreen(
     onEndSession: () -> Unit,
     onContinuePendingLaunch: () -> Unit,
     onDismissPendingLaunch: () -> Unit,
+    onContinueTruncated: () -> Unit,
     onDisableLocalOnly: () -> Unit,
     onOpenProviders: () -> Unit,
     onNewChat: () -> Unit,
@@ -116,10 +121,32 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, isGenerating, streamingPreview.length) {
-        val totalItems = messages.size + if (streamingPreview.isNotBlank() || isGenerating) 1 else 0
-        if (totalItems > 0) {
-            listState.animateScrollToItem(totalItems - 1)
+    val isAtBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+            layout.totalItemsCount <= 1 || lastVisible >= layout.totalItemsCount - 2
+        }
+    }
+    var lastMessageCount by remember { mutableIntStateOf(0) }
+
+    // Scroll ONLY on new message addition (not every recomposition) and never fight user scroll
+    LaunchedEffect(messages.size) {
+        if (messages.size > lastMessageCount && (isAtBottom || lastMessageCount == 0)) {
+            val total = messages.size + if (streamingPreview.isNotBlank() || isGenerating) 1 else 0
+            if (total > 0) {
+                listState.scrollToItem(total - 1)
+            }
+        }
+        lastMessageCount = messages.size
+    }
+
+    LaunchedEffect(isGenerating) {
+        if (isGenerating && isAtBottom) {
+            val total = messages.size + 1
+            if (total > 0) {
+                listState.scrollToItem(total - 1)
+            }
         }
     }
 
@@ -355,15 +382,18 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(messages, key = { it.id }) { msg ->
+                items(messages, key = { it.id }, contentType = { it.role }) { msg ->
+                    val isLastAssistant = msg.role == "assistant" && msg.id == messages.lastOrNull()?.id
                     ChatBubble(
                         message = msg,
+                        isTruncated = isLastAssistant && (isTruncated || msg.executionStatus == "Truncated"),
+                        onContinueTruncated = onContinueTruncated,
                         onDisableLocalOnly = onDisableLocalOnly,
                         onOpenProviders = onOpenProviders
                     )
                 }
                 if (streamingPreview.isNotBlank()) {
-                    item(key = "streaming_preview") {
+                    item(key = "streaming_preview", contentType = { "assistant" }) {
                         ChatBubble(
                             message = ChatMessageEntity(
                                 id = "streaming",
@@ -373,12 +403,14 @@ fun ChatScreen(
                                 toolName = "Streaming",
                                 executionStatus = "Thinking"
                             ),
+                            isTruncated = false,
+                            onContinueTruncated = {},
                             onDisableLocalOnly = onDisableLocalOnly,
                             onOpenProviders = onOpenProviders
                         )
                     }
                 } else if (isGenerating) {
-                    item(key = "thinking_indicator") {
+                    item(key = "thinking_indicator", contentType = { "assistant" }) {
                         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                             Row(
                                 modifier = Modifier
@@ -517,6 +549,8 @@ fun ChatScreen(
 @Composable
 private fun ChatBubble(
     message: ChatMessageEntity,
+    isTruncated: Boolean,
+    onContinueTruncated: () -> Unit,
     onDisableLocalOnly: () -> Unit,
     onOpenProviders: () -> Unit
 ) {
@@ -525,6 +559,7 @@ private fun ChatBubble(
     val alignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
     val bubbleBg = if (isUser) colors.accent.copy(alpha = 0.16f) else colors.surface
     val borderColor = if (isUser) colors.accent.copy(alpha = 0.5f) else colors.border
+    val showContinue = !isUser && (isTruncated || message.executionStatus == "Truncated")
     val showLocalOnlyFix = !isUser &&
         (message.executionStatus == "Blocked" || message.executionStatus == "Error") &&
         (message.content.contains("Local Only", ignoreCase = true) || message.toolName == "Local Policy")
@@ -581,7 +616,7 @@ private fun ChatBubble(
                         val stColor = when (st) {
                             "Completed" -> colors.success
                             "Dispatched", "HandedOff", "Thinking" -> colors.accent
-                            "Blocked", "PendingLaunch", "NeedsChoice" -> colors.warning
+                            "Blocked", "PendingLaunch", "NeedsChoice", "Truncated" -> colors.warning
                             else -> colors.error
                         }
                         Box(
@@ -602,11 +637,35 @@ private fun ChatBubble(
                     }
                 }
             }
-            Text(
-                text = message.content,
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.textPrimary
-            )
+            if (isUser) {
+                Text(
+                    text = message.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textPrimary
+                )
+            } else {
+                MarkdownText(
+                    markdown = message.content,
+                    color = colors.textPrimary
+                )
+            }
+            if (showContinue) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onContinueTruncated,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("chat_continue_btn")
+                ) {
+                    Text(
+                        "Continue",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
             if (showLocalOnlyFix || showProvidersFix) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

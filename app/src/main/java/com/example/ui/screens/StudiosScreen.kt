@@ -8,9 +8,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -40,15 +38,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SecondaryScrollableTabRow
-import androidx.compose.material3.SecondaryTabRow
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +59,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.core.ImageGenerationResult
+import com.example.core.VideoGenerationResult
 import com.example.core.tools.ToolResult
 import com.example.data.db.StudioArtifactEntity
 import com.example.data.prefs.JarvisSettings
@@ -76,9 +73,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Exactly 4 AI Studios inside the Studios Bottom Tab:
- * 1. Image Studio (Generate / Edit)
- * 2. Video Studio (Generate / Edit with trim/caption timeline)
- * 3. Audio Studio (Text-to-Speech / Transcribe / Edit Audio)
+ * 1. Image Studio (Real provider image generation / Bitmap preview / Save / Share)
+ * 2. Video Studio (Real MP4 video generation / VideoView playback / Save / Share)
+ * 3. Audio Studio (Provider-first TTS & real MediaRecorder STT transcription)
  * 4. App & Web Studio (App/Web tabs, Design Chat, WebView Preview, Code viewer)
  */
 @Composable
@@ -87,12 +84,16 @@ fun StudiosScreen(
     artifacts: List<StudioArtifactEntity>,
     speechState: SessionVisualState,
     speechTranscript: String,
+    isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
     onOpenProviders: () -> Unit,
+    onGenerateImage: suspend (prompt: String, aspectRatio: String) -> ImageGenerationResult,
+    onGenerateVideo: suspend (prompt: String, onStatus: (String) -> Unit) -> VideoGenerationResult,
     onGenerateWithProvider: suspend (prompt: String, systemHint: String) -> Pair<Boolean, String>,
     onGenerateAppWeb: suspend (isWebBuilder: Boolean, prompt: String) -> AppWebGenerationResult,
     onSpeakStudio: suspend (text: String, useLocalAndroidFallback: Boolean) -> Pair<Boolean, String>,
-    onStartStudioVoice: ((String) -> Unit) -> Unit,
+    onStartStudioRecording: () -> Pair<Boolean, String>,
+    onStopAndTranscribeRecording: suspend () -> Pair<Boolean, String>,
     onStopStudioAudio: () -> Unit,
     onSaveProject: (title: String, studioType: String, desc: String, uiCode: String, fullCode: String) -> Unit,
     onSaveArtifact: (studioType: String, mode: String, title: String, prompt: String, outputText: String) -> Unit,
@@ -101,6 +102,10 @@ fun StudiosScreen(
 ) {
     val colors = JarvisTheme.colors
     var selectedStudio by remember { mutableIntStateOf(0) } // 0=Image, 1=Video, 2=Audio, 3=App&Web
+
+    DisposableEffect(Unit) {
+        onDispose { onStopStudioAudio() }
+    }
 
     Column(
         modifier = modifier
@@ -170,17 +175,33 @@ fun StudiosScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         when (selectedStudio) {
-            0 -> ImageStudioPanel(onGenerateWithProvider, onSaveProject, onSaveArtifact)
-            1 -> VideoStudioPanel(onGenerateWithProvider, onSaveProject, onSaveArtifact)
+            0 -> ImageStudioPanel(
+                settings = settings,
+                onDisableLocalOnly = onDisableLocalOnly,
+                onOpenProviders = onOpenProviders,
+                onGenerateImage = onGenerateImage,
+                onSaveProject = onSaveProject,
+                onSaveArtifact = onSaveArtifact
+            )
+            1 -> VideoStudioPanel(
+                settings = settings,
+                onDisableLocalOnly = onDisableLocalOnly,
+                onOpenProviders = onOpenProviders,
+                onGenerateVideo = onGenerateVideo,
+                onSaveProject = onSaveProject,
+                onSaveArtifact = onSaveArtifact
+            )
             2 -> AudioStudioPanel(
                 settings = settings,
                 speechState = speechState,
                 speechTranscript = speechTranscript,
+                isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = onDisableLocalOnly,
                 onOpenProviders = onOpenProviders,
                 onGenerate = onGenerateWithProvider,
                 onSpeakStudio = onSpeakStudio,
-                onStartStudioVoice = onStartStudioVoice,
+                onStartStudioRecording = onStartStudioRecording,
+                onStopAndTranscribeRecording = onStopAndTranscribeRecording,
                 onStopStudioAudio = onStopStudioAudio,
                 onSaveArtifact = onSaveArtifact
             )
@@ -254,182 +275,17 @@ private fun StudioSelectorTile(
 }
 
 @Composable
-private fun ImageStudioPanel(
-    onGenerate: suspend (String, String) -> Pair<Boolean, String>,
-    onSaveProject: (String, String, String, String, String) -> Unit,
-    onSaveArtifact: (String, String, String, String, String) -> Unit
-) {
-    val colors = JarvisTheme.colors
-    val scope = rememberCoroutineScope()
-    var tab by remember { mutableIntStateOf(0) } // Generate / Edit
-    var prompt by remember { mutableStateOf("") }
-    var aspect by remember { mutableStateOf("1:1") }
-    var output by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-
-    JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            SecondaryTabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Generate", maxLines = 1, softWrap = false) })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Edit", maxLines = 1, softWrap = false) })
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            OutlinedTextField(
-                value = prompt,
-                onValueChange = { prompt = it },
-                label = { Text(if (tab == 0) "Image prompt & style" else "Describe edit instructions") },
-                minLines = 3,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("1:1", "16:9", "9:16", "4:3").forEach { ratio ->
-                    val sel = aspect == ratio
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(if (sel) colors.accent.copy(alpha = 0.16f) else colors.raised)
-                            .border(1.dp, if (sel) colors.accent else colors.border, RoundedCornerShape(50))
-                            .clickable { aspect = ratio }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(ratio, style = MaterialTheme.typography.labelSmall, color = if (sel) colors.accent else colors.textSecondary, maxLines = 1, softWrap = false)
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = {
-                    if (prompt.isNotBlank() && !busy) {
-                        busy = true
-                        scope.launch {
-                            val mode = if (tab == 0) "Generate" else "Edit"
-                            val (ok, res) = onGenerate(
-                                "Mode: $mode | Aspect: $aspect | Prompt: $prompt",
-                                "You are Image Studio prompt director. Produce a detailed art-direction specification, lighting, composition, negative prompt, and SVG concept block."
-                            )
-                            output = res
-                            busy = false
-                            if (ok) {
-                                onSaveArtifact("IMAGE", mode, prompt.take(30), prompt, res)
-                                onSaveProject(prompt.take(28), "IMAGE", "$mode ($aspect)", "", res)
-                            }
-                        }
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = colors.background, strokeWidth = 2.dp)
-                else Text(if (tab == 0) "Generate with Provider" else "Run Edit Plan", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-            }
-            if (output.isNotBlank()) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(output, style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
-            }
-        }
-    }
-}
-
-@Composable
-private fun VideoStudioPanel(
-    onGenerate: suspend (String, String) -> Pair<Boolean, String>,
-    onSaveProject: (String, String, String, String, String) -> Unit,
-    onSaveArtifact: (String, String, String, String, String) -> Unit
-) {
-    val colors = JarvisTheme.colors
-    val scope = rememberCoroutineScope()
-    var tab by remember { mutableIntStateOf(0) } // Generate / Edit
-    var prompt by remember { mutableStateOf("") }
-    var caption by remember { mutableStateOf("") }
-    var trimStart by remember { mutableFloatStateOf(0f) }
-    var trimEnd by remember { mutableFloatStateOf(15f) }
-    var output by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-
-    JarvisCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            SecondaryTabRow(selectedTabIndex = tab, containerColor = colors.surface, contentColor = colors.accent) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Generate", maxLines = 1, softWrap = false) })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Edit", maxLines = 1, softWrap = false) })
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            OutlinedTextField(
-                value = prompt,
-                onValueChange = { prompt = it },
-                label = { Text(if (tab == 0) "Scene storyboard & motion prompt" else "Edit goal & pacing instructions") },
-                minLines = 3,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (tab == 1) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Text("Timeline Trim: ${trimStart.toInt()}s → ${trimEnd.toInt()}s", style = MaterialTheme.typography.labelMedium, color = colors.accent)
-                Slider(
-                    value = trimStart,
-                    onValueChange = { if (it < trimEnd - 1f) trimStart = it },
-                    valueRange = 0f..59f,
-                    colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent)
-                )
-                Slider(
-                    value = trimEnd,
-                    onValueChange = { if (it > trimStart + 1f) trimEnd = it },
-                    valueRange = 1f..60f,
-                    colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent)
-                )
-                OutlinedTextField(
-                    value = caption,
-                    onValueChange = { caption = it },
-                    label = { Text("Overlay caption text") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = {
-                    if (prompt.isNotBlank() && !busy) {
-                        busy = true
-                        scope.launch {
-                            val mode = if (tab == 0) "Generate" else "Edit"
-                            val (ok, res) = onGenerate(
-                                "Video $mode | Trim=${trimStart.toInt()}s-${trimEnd.toInt()}s | Caption=$caption | Prompt: $prompt",
-                                "You are Video Studio director. Create a timestamped shot list, camera moves, transitions, and caption cues."
-                            )
-                            output = res
-                            busy = false
-                            if (ok) {
-                                onSaveArtifact("VIDEO", mode, prompt.take(30), prompt, res)
-                                onSaveProject(prompt.take(28), "VIDEO", "$mode ${trimEnd.toInt()}s", "", res)
-                            }
-                        }
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (busy) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = colors.background, strokeWidth = 2.dp)
-                else Text(if (tab == 0) "Generate Shot Plan" else "Apply Edit Script", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-            }
-            if (output.isNotBlank()) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(output, style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
-            }
-        }
-    }
-}
-
-@Composable
 private fun AudioStudioPanel(
     settings: JarvisSettings,
     speechState: SessionVisualState,
     speechTranscript: String,
+    isRecordingAudio: Boolean,
     onDisableLocalOnly: () -> Unit,
     onOpenProviders: () -> Unit,
     onGenerate: suspend (String, String) -> Pair<Boolean, String>,
     onSpeakStudio: suspend (String, Boolean) -> Pair<Boolean, String>,
-    onStartStudioVoice: ((String) -> Unit) -> Unit,
+    onStartStudioRecording: () -> Pair<Boolean, String>,
+    onStopAndTranscribeRecording: suspend () -> Pair<Boolean, String>,
     onStopStudioAudio: () -> Unit,
     onSaveArtifact: (String, String, String, String, String) -> Unit
 ) {
@@ -446,9 +302,9 @@ private fun AudioStudioPanel(
 
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            onStartStudioVoice { captured ->
-                textInput = if (textInput.isBlank()) captured else "$textInput\n$captured"
-            }
+            val (ok, msg) = onStartStudioRecording()
+            output = msg
+            statusIsError = !ok
         } else {
             output = "Microphone permission is required to record live speech."
             statusIsError = true
@@ -470,11 +326,12 @@ private fun AudioStudioPanel(
             Spacer(modifier = Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusPill(
-                    label = speechState.statusPill,
-                    dotColor = when (speechState) {
-                        SessionVisualState.ERROR -> colors.error
-                        SessionVisualState.SPEAKING -> colors.success
-                        SessionVisualState.LISTENING, SessionVisualState.TRANSCRIBING -> colors.accent
+                    label = if (isRecordingAudio) "RECORDING" else speechState.statusPill,
+                    dotColor = when {
+                        isRecordingAudio -> colors.error
+                        speechState == SessionVisualState.ERROR -> colors.error
+                        speechState == SessionVisualState.SPEAKING -> colors.success
+                        speechState == SessionVisualState.LISTENING || speechState == SessionVisualState.TRANSCRIBING -> colors.accent
                         else -> colors.textSecondary
                     }
                 )
@@ -490,7 +347,7 @@ private fun AudioStudioPanel(
                     Text(
                         when (tab) {
                             0 -> "Enter script to speak aloud"
-                            1 -> "Record speech or paste transcript notes"
+                            1 -> "Record speech with mic or paste transcript notes"
                             else -> "Audio edit / cleanup instructions"
                         }
                     )
@@ -524,9 +381,13 @@ private fun AudioStudioPanel(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         modifier = Modifier.weight(1f).testTag("audio_tts_play_btn")
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, "Speak", modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Speak Audio", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        if (busy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.background, strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.PlayArrow, "Speak", modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Speak Audio", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                     OutlinedButton(
                         onClick = onStopStudioAudio,
@@ -543,14 +404,28 @@ private fun AudioStudioPanel(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
                             onClick = {
-                                if (speechState == SessionVisualState.LISTENING) {
-                                    onStopStudioAudio()
+                                if (isRecordingAudio) {
+                                    busy = true
+                                    output = "Transcribing with your AI provider..."
+                                    statusIsError = false
+                                    scope.launch {
+                                        val (ok, res) = onStopAndTranscribeRecording()
+                                        busy = false
+                                        statusIsError = !ok
+                                        if (ok) {
+                                            textInput = if (textInput.isBlank()) res else "$textInput\n$res"
+                                            output = "Transcribed successfully."
+                                            onSaveArtifact("AUDIO", "Transcribe", res.take(28), "Recorded audio", res)
+                                        } else {
+                                            output = res
+                                        }
+                                    }
                                 } else {
                                     val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                                     if (granted) {
-                                        onStartStudioVoice { captured ->
-                                            textInput = if (textInput.isBlank()) captured else "$textInput\n$captured"
-                                        }
+                                        val (ok, msg) = onStartStudioRecording()
+                                        output = msg
+                                        statusIsError = !ok
                                     } else {
                                         micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     }
@@ -559,10 +434,10 @@ private fun AudioStudioPanel(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f).testTag("audio_mic_capture_btn")
                         ) {
-                            Icon(if (speechState == SessionVisualState.LISTENING) Icons.Rounded.Stop else Icons.Rounded.Mic, "Mic", modifier = Modifier.size(18.dp))
+                            Icon(if (isRecordingAudio) Icons.Rounded.Stop else Icons.Rounded.Mic, "Mic", tint = if (isRecordingAudio) colors.error else colors.accent, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                if (speechState == SessionVisualState.LISTENING) "Stop Mic" else "Capture Speech",
+                                if (isRecordingAudio) "Stop & Transcribe" else "Record Speech",
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis
@@ -577,7 +452,7 @@ private fun AudioStudioPanel(
                                         output = res
                                         statusIsError = !ok
                                         busy = false
-                                        if (ok) onSaveArtifact("AUDIO", "Transcribe", textInput.take(28), textInput, res)
+                                        if (ok) onSaveArtifact("AUDIO", "Polish Transcript", textInput.take(28), textInput, res)
                                     }
                                 }
                             },
@@ -586,7 +461,7 @@ private fun AudioStudioPanel(
                             modifier = Modifier.weight(1f)
                         ) {
                             if (busy) CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.background, strokeWidth = 2.dp)
-                            else Text("Process Transcript", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            else Text("Format Text", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JarvisApp
@@ -23,6 +24,7 @@ import com.example.service.BackupWorker
 import com.example.ui.PendingAttachment
 import com.example.ui.components.SessionVisualState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -89,13 +91,25 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     private val _isGenerating = MutableStateFlow(false)
     val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
 
+    private val _lastResponseTruncated = MutableStateFlow(false)
+    val lastResponseTruncated: StateFlow<Boolean> = _lastResponseTruncated.asStateFlow()
+
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
+
+    private val crashGuard = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            _isGenerating.value = false
+            _streamingPreview.value = ""
+            _bannerMessage.value = "Recovered from error: ${throwable.localizedMessage ?: "unexpected failure"}"
+            speechController.setState(SessionVisualState.ERROR, throwable.localizedMessage)
+        }
+    }
 
     private var activeGenerationJob: Job? = null
 
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             dao.insertSkillsIgnore(com.example.core.ToolRegistry.builtInSkills)
             ensureActiveThread()
         }
@@ -210,10 +224,11 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         )
 
         // Immediately emit optimistic user message to UI StateFlow BEFORE NLU/Tool/AI pipeline
+        _lastResponseTruncated.value = false
         _optimisticMessages.value = _optimisticMessages.value + userMessage
 
         activeGenerationJob?.cancel()
-        activeGenerationJob = viewModelScope.launch {
+        activeGenerationJob = viewModelScope.launch(crashGuard) {
             try {
                 val activeId = ensureActiveThread()
                 val persistedMsg = if (activeId == threadId) userMessage else userMessage.copy(threadId = activeId)
@@ -256,7 +271,11 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                             emitAssistantMessage(activeId, "App Launcher skill is disabled in Settings > Intelligence & Mind.", sourceMode, "app.launch", "Blocked")
                         } else {
                             speechController.setState(SessionVisualState.EXECUTING)
-                            val res = toolRegistry.execute(PlanStep("s1", "app.launch", mapOf("query" to intent.appQuery)))
+                            val args = mutableMapOf("query" to intent.appQuery)
+                            if (!intent.actionQuery.isNullOrBlank()) {
+                                args["action"] = intent.actionQuery
+                            }
+                            val res = toolRegistry.execute(PlanStep("s1", "app.launch", args))
                             emitAssistantMessage(activeId, res.summary, sourceMode, "app.launch", res.status.label)
                         }
                     }
@@ -394,18 +413,137 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         if (result.ok) {
+            _lastResponseTruncated.value = result.wasTruncated
+            val finalStatus = if (result.wasTruncated) "Truncated" else "Completed"
             emitAssistantMessage(
                 threadId, result.text, sourceMode,
-                "${chosen.vendor} • ${result.modelUsed}", "Completed",
+                "${chosen.vendor} • ${result.modelUsed}", finalStatus,
                 citationHit?.first, activeProvider = chosen, apiKey = apiKey
             )
         } else {
+            _lastResponseTruncated.value = false
             val content = buildString {
                 append("Provider error (${chosen.name}): ${result.error}")
                 if (result.partialText.isNotBlank()) append("\n\nPreserved partial output:\n").append(result.partialText)
             }
             speechController.setState(SessionVisualState.ERROR, result.error)
             emitAssistantMessage(threadId, content, sourceMode, chosen.vendor, "Error", speakReply = false)
+        }
+    }
+
+    fun continueLastAssistantMessage() {
+        submitUserInput("Continue exactly from where you stopped without repeating previous text.", sourceMode = "TEXT")
+    }
+
+    /**
+     * Real multimodal Vision Q&A that stays on VisionScreen while persisting the turn to the shared thread.
+     * NEVER injects fake camera metadata strings.
+     */
+    fun askVisionQuestion(
+        question: String,
+        imageBytes: ByteArray?,
+        onResult: (ok: Boolean, answer: String) -> Unit
+    ) {
+        val cleanQuestion = question.trim().ifEmpty { "What is in front of the camera and what is it used for?" }
+        viewModelScope.launch(crashGuard) {
+            try {
+                if (imageBytes == null || imageBytes.isEmpty()) {
+                    onResult(false, "Could not capture a camera frame. Hold steady and try again.")
+                    return@launch
+                }
+
+                val currentSettings = settings.value
+                val allProviders = dao.getAllProvidersOnce()
+                val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
+                if (currentSettings.localOnly) {
+                    val err = if (chosen != null) {
+                        aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, localOnly = true)
+                    } else {
+                        "Local Only mode is ON, so Vision API requests are blocked. Turn off Local Only to analyze camera frames."
+                    }
+                    if (err != null) {
+                        onResult(false, err)
+                        return@launch
+                    }
+                }
+                if (chosen == null) {
+                    onResult(false, "No AI provider configured yet. Add your API key in Settings → AI Providers.")
+                    return@launch
+                }
+
+                val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+                val imageBase64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
+
+                val activeId = ensureActiveThread()
+                val now = System.currentTimeMillis()
+                val existingThread = dao.getAllThreadsOnce().firstOrNull { it.id == activeId }
+                dao.upsertThread(
+                    ChatThreadEntity(
+                        id = activeId,
+                        title = existingThread?.title?.takeIf { it.isNotBlank() && it != "New Conversation" }
+                            ?: "Vision: ${cleanQuestion.take(28)}",
+                        lastMessagePreview = cleanQuestion.take(72),
+                        createdAt = existingThread?.createdAt ?: now,
+                        updatedAt = now
+                    )
+                )
+                val userMsg = ChatMessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    threadId = activeId,
+                    role = "user",
+                    content = cleanQuestion,
+                    sourceMode = "VISION",
+                    attachmentLabel = "Camera Frame (JPEG)",
+                    timestamp = now
+                )
+                dao.insertMessage(userMsg)
+
+                val visionSystemPrompt = "Look at the attached camera image. First answer in 2–3 short, simple sentences in the user's language (Hindi/Hinglish/English): clearly state what the object/scene is and what it is used for. Do not describe camera metadata or say 'unknown' unless the image is completely blank. Only give a long detailed explanation if the user explicitly asks for details."
+
+                speechController.setState(SessionVisualState.THINKING)
+                val result = aiClient.chat(
+                    provider = chosen,
+                    apiKey = apiKey,
+                    systemPrompt = visionSystemPrompt,
+                    history = listOf(userMsg),
+                    routerMode = RouterMode.fromName(currentSettings.routerMode),
+                    freeModelsOnly = currentSettings.freeModelsOnly,
+                    localOnly = currentSettings.localOnly,
+                    imageBase64 = imageBase64,
+                    imageMimeType = "image/jpeg"
+                )
+
+                if (result.ok) {
+                    emitAssistantMessage(
+                        threadId = activeId,
+                        content = result.text,
+                        sourceMode = "VISION",
+                        toolName = "${chosen.vendor} Vision • ${result.modelUsed}",
+                        status = if (result.wasTruncated) "Truncated" else "Completed",
+                        speakReply = currentSettings.voiceAssistantEnabled && currentSettings.autoSpeak,
+                        activeProvider = chosen,
+                        apiKey = apiKey
+                    )
+                    onResult(true, result.text)
+                } else {
+                    speechController.setState(SessionVisualState.ERROR, result.error)
+                    emitAssistantMessage(
+                        threadId = activeId,
+                        content = "Vision error (${chosen.name}): ${result.error}",
+                        sourceMode = "VISION",
+                        toolName = "${chosen.vendor} Vision",
+                        status = "Error",
+                        speakReply = false
+                    )
+                    onResult(false, result.error)
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                val msg = e.localizedMessage ?: "Vision analysis failed."
+                speechController.setState(SessionVisualState.ERROR, msg)
+                onResult(false, msg)
+            }
         }
     }
 

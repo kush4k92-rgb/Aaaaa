@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -83,6 +87,8 @@ fun AppWebStudioPanel(
     var uiDesignCode by remember { mutableStateOf("") }
     var completeSourceCode by remember { mutableStateOf("") }
     var previewHtml by remember { mutableStateOf("") }
+    var previewError by remember { mutableStateOf("") }
+    var webViewError by remember { mutableStateOf("") }
     var generationError by remember { mutableStateOf("") }
     var blockedByLocalOnly by remember { mutableStateOf(false) }
     var missingProvider by remember { mutableStateOf(false) }
@@ -198,7 +204,9 @@ fun AppWebStudioPanel(
                                         uiDesignCode = res.uiDesignCode
                                         completeSourceCode = res.completeSourceCode
                                         previewHtml = res.previewHtml
-                                        viewTab = if (res.previewHtml.isNotBlank()) 1 else 2
+                                        previewError = res.previewError
+                                        webViewError = ""
+                                        viewTab = 1
                                     } else {
                                         generationError = res.error
                                         blockedByLocalOnly = res.blockedByLocalOnly
@@ -230,60 +238,82 @@ fun AppWebStudioPanel(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(220.dp)
+                                .heightIn(min = 240.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(colors.background)
-                                .border(1.dp, colors.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                                .border(
+                                    1.dp,
+                                    if (previewError.isNotBlank()) colors.error.copy(alpha = 0.6f) else colors.accent.copy(alpha = 0.4f),
+                                    RoundedCornerShape(12.dp)
+                                )
                                 .padding(16.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = projectTitle.ifBlank { if (platformTab == 0) "App Preview" else "Web Preview" },
+                                    text = if (previewError.isNotBlank()) "Preview Unavailable" else projectTitle.ifBlank { if (platformTab == 0) "App Preview" else "Web Preview" },
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = colors.accent
+                                    color = if (previewError.isNotBlank()) colors.error else colors.accent
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Run Design Chat first to render a live interactive preview here.",
+                                    text = previewError.ifBlank { "Run Design Chat first to render a live interactive preview here." },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = colors.textSecondary
+                                    color = if (previewError.isNotBlank()) colors.error else colors.textSecondary
                                 )
                             }
                         }
                     } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(420.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.background)
-                                .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                        ) {
-                            AndroidView(
-                                factory = { ctx ->
-                                    WebView(ctx).apply {
-                                        webViewClient = WebViewClient()
-                                        this.settings.javaScriptEnabled = true
-                                        this.settings.domStorageEnabled = true
-                                        this.settings.allowFileAccess = false
-                                        this.settings.allowContentAccess = false
-                                    }
-                                },
-                                update = { webView ->
-                                    if (webView.tag != previewHtml) {
-                                        webView.tag = previewHtml
-                                        webView.loadDataWithBaseURL(
-                                            "https://localhost/",
-                                            previewHtml,
-                                            "text/html",
-                                            "utf-8",
-                                            null
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth().height(420.dp).testTag("studio_preview_webview")
-                            )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (webViewError.isNotBlank()) {
+                                Text("Preview warning: $webViewError", style = MaterialTheme.typography.labelSmall, color = colors.error)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 420.dp)
+                                    .height(460.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.background)
+                                    .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                            ) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        WebView(ctx).apply {
+                                            webChromeClient = WebChromeClient()
+                                            webViewClient = object : WebViewClient() {
+                                                override fun onReceivedError(
+                                                    view: WebView?,
+                                                    request: WebResourceRequest?,
+                                                    error: WebResourceError?
+                                                ) {
+                                                    if (request?.isForMainFrame == true) {
+                                                        webViewError = error?.description?.toString() ?: "Failed to render HTML preview."
+                                                    }
+                                                }
+                                            }
+                                            this.settings.javaScriptEnabled = true
+                                            this.settings.domStorageEnabled = true
+                                            this.settings.allowFileAccess = false
+                                            this.settings.allowContentAccess = false
+                                        }
+                                    },
+                                    update = { webView ->
+                                        if (webView.tag != previewHtml) {
+                                            webView.tag = previewHtml
+                                            webViewError = ""
+                                            webView.loadDataWithBaseURL(
+                                                "https://localhost/",
+                                                previewHtml,
+                                                "text/html",
+                                                "UTF-8",
+                                                null
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(460.dp).testTag("studio_preview_webview")
+                                )
+                            }
                         }
                     }
                 }

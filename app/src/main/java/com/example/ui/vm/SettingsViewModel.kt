@@ -23,6 +23,8 @@ import com.example.data.db.ProviderProfileEntity
 import com.example.data.db.SkillEntity
 import com.example.data.prefs.JarvisSettings
 import com.example.service.BackupWorker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -79,6 +81,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val _settingsToast = MutableStateFlow<String?>(null)
     val settingsToast: StateFlow<String?> = _settingsToast.asStateFlow()
 
+    private val crashGuard = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            _settingsToast.value = "Recovered from error: ${throwable.localizedMessage ?: "unexpected failure"}"
+        }
+    }
+
     init {
         refreshBackupSummary()
     }
@@ -86,7 +94,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun clearToast() { _settingsToast.value = null }
 
     fun updateSettings(block: (JarvisSettings) -> JarvisSettings) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             settingsStore.update(block)
             val updated = settings.value
             BackupWorker.schedulePeriodic(app, updated.autoBackupEnabled)
@@ -94,14 +102,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun resetAppearance() {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             settingsStore.resetAppearance()
             _settingsToast.value = "Appearance reset to default Dark Navy + Neon Cyan."
         }
     }
 
     fun resetVoice() {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             settingsStore.resetVoice()
             _settingsToast.value = "Voice & Speech settings reset."
         }
@@ -119,7 +127,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         apiKeyPlaintext: String,
         makeDefault: Boolean
     ) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             val id = existingId ?: UUID.randomUUID().toString()
             val alias = "provider_key_$id"
             val hadKey = vault.hasSecret(alias)
@@ -151,18 +159,18 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setDefaultProvider(id: String) {
-        viewModelScope.launch { dao.setDefaultProvider(id) }
+        viewModelScope.launch(crashGuard) { dao.setDefaultProvider(id) }
     }
 
     fun deleteProvider(provider: ProviderProfileEntity) {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             vault.removeSecret(provider.keyAlias)
             dao.deleteProvider(provider.id)
         }
     }
 
     fun disableLocalOnly() {
-        viewModelScope.launch {
+        viewModelScope.launch(crashGuard) {
             settingsStore.update { it.copy(localOnly = false) }
             _settingsToast.value = "Local Only disabled — external AI requests allowed."
         }
