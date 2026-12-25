@@ -110,7 +110,8 @@ internal data class ProbeOutcome(
     val ok: Boolean,
     val statusCode: Int = 0,
     val isRateLimited: Boolean = false,
-    val isTransient: Boolean = false
+    val isTransient: Boolean = false,
+    val detail: String = ""
 )
 
 /**
@@ -122,9 +123,10 @@ internal data class ProbeOutcome(
  */
 class AiProviderClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
         .build()
 ) {
     private data class CachedVerifyEntry(
@@ -652,9 +654,10 @@ class AiProviderClient(
             return@withContext VerifiedSlotResult("", false, false, "Select a model first")
         }
         val probeClient = client.newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
             .build()
         val outcome = when (slot.lowercase()) {
             "image" -> probeImageModel(probeClient, cleanBase, effectiveProtocol, cleanModel, cleanKey)
@@ -666,7 +669,8 @@ class AiProviderClient(
             VerifiedSlotResult(cleanModel, true, free, if (free) "Verified Free" else "Verified")
         } else {
             val detail = when {
-                outcome.isRateLimited -> "Rate limited (429)"
+                outcome.detail.isNotBlank() -> outcome.detail
+                outcome.isRateLimited -> "Quota Exceeded (429)"
                 outcome.isTransient -> "Timed out / network error"
                 else -> "Unsupported on this API key"
             }
@@ -729,6 +733,61 @@ class AiProviderClient(
         }
     }
 
+    internal fun buildGeminiImageProbeRequest(
+        base: String,
+        modelId: String,
+        apiKey: String
+    ): Request {
+        val cleanBase = normalizeBaseUrlForProtocol(base, "gemini")
+        val cleanModel = normalizeModelId(modelId, "gemini")
+        val lower = cleanModel.lowercase()
+        val isImagen = lower.startsWith("imagen") || lower.contains("/imagen") || lower.contains("imagen-")
+        return if (isImagen) {
+            val payload = JSONObject()
+                .put("instances", JSONArray().put(JSONObject().put("prompt", "tiny solid blue dot")))
+                .put("parameters", JSONObject().put("sampleCount", 1))
+            Request.Builder()
+                .url("$cleanBase/models/$cleanModel:predict?key=${apiKey.trim()}")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+        } else {
+            // Native Gemini image models (*flash-image*, *pro-image*, etc.) use generateContent with IMAGE+TEXT modalities
+            val payload = JSONObject()
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", "Create a tiny solid blue pixel")))
+                    )
+                )
+                .put(
+                    "generationConfig",
+                    JSONObject().put("responseModalities", JSONArray().put("IMAGE").put("TEXT"))
+                )
+            Request.Builder()
+                .url("$cleanBase/models/$cleanModel:generateContent?key=${apiKey.trim()}")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+        }
+    }
+
+    internal fun mapMediaHttpError(code: Int, rawBody: String): String {
+        val lowerBody = rawBody.lowercase()
+        return when (code) {
+            403 -> "Requires Billing"
+            404 -> "Model Not Found"
+            429 -> "Quota Exceeded (429)"
+            400 -> when {
+                lowerBody.contains("billing") || lowerBody.contains("billed") -> "Requires Billing"
+                lowerBody.contains("not supported") || lowerBody.contains("modality") -> "Unsupported Modality"
+                else -> extractCleanErrorMessage(rawBody).take(40).ifBlank { "Unsupported Model (400)" }
+            }
+            401 -> "Invalid API Key (401)"
+            else -> extractCleanErrorMessage(rawBody).take(40).ifBlank { "HTTP $code Error" }
+        }
+    }
+
     private fun probeImageModel(
         http: OkHttpClient,
         base: String,
@@ -736,17 +795,33 @@ class AiProviderClient(
         modelId: String,
         apiKey: String?
     ): ProbeOutcome {
-        if (!isImageCandidate(modelId)) return ProbeOutcome(false)
+        if (!isImageCandidate(modelId)) {
+            return ProbeOutcome(false, detail = "Not an image model")
+        }
         return if (protocol == "gemini") {
-            probeModelAccessMetadata(
-                http = http,
-                base = base,
-                protocol = protocol,
-                modelId = modelId,
-                apiKey = apiKey,
-                requireNotEmbedOnly = true,
-                requiredAnyGeminiMethod = setOf("predict", "generateimage")
-            )
+            runCatching {
+                val req = buildGeminiImageProbeRequest(base, modelId, apiKey.orEmpty())
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        ProbeOutcome(ok = true, statusCode = resp.code)
+                    } else {
+                        ProbeOutcome(
+                            ok = false,
+                            statusCode = resp.code,
+                            isRateLimited = resp.code == 429,
+                            isTransient = resp.code == 429 || resp.code >= 500,
+                            detail = mapMediaHttpError(resp.code, raw)
+                        )
+                    }
+                }
+            }.getOrElse { e ->
+                ProbeOutcome(
+                    ok = false,
+                    isTransient = true,
+                    detail = if (e is SocketTimeoutException) "Timed out" else "Network error"
+                )
+            }
         } else {
             probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
         }
@@ -759,7 +834,9 @@ class AiProviderClient(
         modelId: String,
         apiKey: String?
     ): ProbeOutcome {
-        if (!isVideoCandidate(modelId)) return ProbeOutcome(false)
+        if (!isVideoCandidate(modelId)) {
+            return ProbeOutcome(false, detail = "Not a video model")
+        }
         return if (protocol == "gemini") {
             probeModelAccessMetadata(
                 http = http,
@@ -804,16 +881,18 @@ class AiProviderClient(
                 .build()
         }
         http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
             if (resp.code != 200) {
                 return@use ProbeOutcome(
                     ok = false,
                     statusCode = resp.code,
                     isRateLimited = resp.code == 429,
-                    isTransient = resp.code == 429 || resp.code >= 500
+                    isTransient = resp.code == 429 || resp.code >= 500,
+                    detail = mapMediaHttpError(resp.code, raw)
                 )
             }
             if (protocol == "gemini" && (requireNotEmbedOnly || requiredAnyGeminiMethod != null)) {
-                val body = resp.body?.string().orEmpty()
+                val body = raw
                 if (body.isNotBlank()) {
                     val methods = runCatching {
                         val arr = JSONObject(body).optJSONArray("supportedGenerationMethods")
@@ -826,19 +905,23 @@ class AiProviderClient(
                         }
                     }.getOrDefault(emptySet())
                     if (requireNotEmbedOnly && methods.isNotEmpty() && methods.all { it.contains("embed") }) {
-                        return@use ProbeOutcome(ok = false, statusCode = 200)
+                        return@use ProbeOutcome(ok = false, statusCode = 200, detail = "Embed-only model")
                     }
                     if (requiredAnyGeminiMethod != null && methods.isNotEmpty() &&
                         methods.none { m -> requiredAnyGeminiMethod.any { m.contains(it) } }
                     ) {
-                        return@use ProbeOutcome(ok = false, statusCode = 200)
+                        return@use ProbeOutcome(ok = false, statusCode = 200, detail = "Video endpoint unsupported")
                     }
                 }
             }
             ProbeOutcome(ok = true, statusCode = 200)
         }
-    }.getOrElse {
-        ProbeOutcome(ok = false, isTransient = true)
+    }.getOrElse { e ->
+        ProbeOutcome(
+            ok = false,
+            isTransient = true,
+            detail = if (e is SocketTimeoutException) "Timed out" else "Network error"
+        )
     }
 
     private fun probeChatModel(

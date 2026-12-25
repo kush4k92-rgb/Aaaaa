@@ -100,6 +100,7 @@ fun JarvisNavGraph(
                 sessionState = sessionState,
                 audioLevel = audioLevel,
                 transientStatusMessage = transientStatusMessage,
+                errorReason = speechError,
                 projects = projects,
                 tasks = tasks,
                 activeSkillsCount = skills.count { it.isEnabled },

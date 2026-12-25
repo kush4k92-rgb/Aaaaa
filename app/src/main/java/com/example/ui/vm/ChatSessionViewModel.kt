@@ -26,6 +26,7 @@ import com.example.ui.PendingAttachment
 import com.example.ui.components.SessionVisualState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -226,8 +227,23 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                             provider = liveProvider,
                             apiKey = apiKey,
                             voiceId = s.selectedVoiceId,
+                            discoveredModelsCsv = s.discoveredModelsCsv,
+                            fallbackChatModelId = s.chatModelId.ifBlank { chosen.modelId },
                             onUserTranscript = { spoken ->
                                 handleLiveVoiceUtterance(spoken, liveProvider, apiKey, s.selectedVoiceId)
+                            },
+                            onAssistantReply = { replyText ->
+                                viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                    val tid = ensureActiveThread()
+                                    emitAssistantMessage(
+                                        threadId = tid,
+                                        content = replyText,
+                                        sourceMode = "VOICE",
+                                        toolName = "Fast Audio Mode",
+                                        status = "Completed",
+                                        speakReply = false
+                                    )
+                                }
                             }
                         )
                     } else false
@@ -408,8 +424,13 @@ $transcriptBlock
         _lastResponseTruncated.value = false
         _optimisticMessages.value = _optimisticMessages.value + userMessage
 
+        // Decouple typed Chat from stalled Voice THINKING state immediately (never share blocking lock)
+        if (sourceMode.equals("TEXT", ignoreCase = true)) {
+            speechController.cancelThinkingForTextChat()
+        }
+
         activeGenerationJob?.cancel()
-        activeGenerationJob = viewModelScope.launch(crashGuard) {
+        activeGenerationJob = viewModelScope.launch(Dispatchers.IO + crashGuard) {
             try {
                 val activeId = ensureActiveThread()
                 val persistedMsg = if (activeId == threadId) userMessage else userMessage.copy(threadId = activeId)
@@ -428,7 +449,12 @@ $transcriptBlock
                 )
                 dao.insertMessage(persistedMsg)
 
-                speechController.setState(SessionVisualState.UNDERSTANDING)
+                val voiceIsBusy = speechController.isLiveVoiceActive ||
+                    speechController.state.value == SessionVisualState.LISTENING ||
+                    speechController.state.value == SessionVisualState.SPEAKING
+                if (!voiceIsBusy || !sourceMode.equals("TEXT", ignoreCase = true)) {
+                    speechController.setState(SessionVisualState.UNDERSTANDING)
+                }
                 val intent = MultilingualNlu.parse(text)
                 val activeSkillIds = dao.getAllSkillsOnce().filter { it.isEnabled }.map { it.id }.toSet()
 
@@ -574,6 +600,8 @@ $transcriptBlock
                     speakReply = false
                 )
             } finally {
+                _isGenerating.value = false
+                _streamingPreview.value = ""
                 _optimisticMessages.value = _optimisticMessages.value.filterNot { it.id == userMessage.id }
             }
         }
@@ -646,7 +674,13 @@ $transcriptBlock
             if (citationHit != null) append("Relevant local knowledge from [${citationHit.first}]:\n").append(citationHit.second).append("\n")
         }
 
-        speechController.setState(SessionVisualState.THINKING)
+        val updateVoiceStateForText = !sourceMode.equals("TEXT", ignoreCase = true) ||
+            (!speechController.isLiveVoiceActive &&
+                speechController.state.value != SessionVisualState.LISTENING &&
+                speechController.state.value != SessionVisualState.SPEAKING)
+        if (updateVoiceStateForText) {
+            speechController.setState(SessionVisualState.THINKING)
+        }
         _isGenerating.value = true
         _streamingPreview.value = ""
         val history = dao.getAllMessagesOnce().filter { it.threadId == threadId }
@@ -664,6 +698,9 @@ $transcriptBlock
         } finally {
             _isGenerating.value = false
             _streamingPreview.value = ""
+            if (updateVoiceStateForText && speechController.state.value == SessionVisualState.THINKING) {
+                speechController.setState(SessionVisualState.IDLE)
+            }
         }
 
         if (result.ok) {
@@ -680,7 +717,9 @@ $transcriptBlock
                 append("Provider error (${chosen.name}): ${result.error}")
                 if (result.partialText.isNotBlank()) append("\n\nPreserved partial output:\n").append(result.partialText)
             }
-            speechController.setState(SessionVisualState.ERROR, result.error)
+            if (updateVoiceStateForText) {
+                speechController.setState(SessionVisualState.ERROR, result.error)
+            }
             emitAssistantMessage(threadId, content, sourceMode, chosen.vendor, "Error", speakReply = false)
         }
     }

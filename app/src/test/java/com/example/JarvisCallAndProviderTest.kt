@@ -169,7 +169,7 @@ class JarvisCallAndProviderTest {
         assertEquals(350L, com.example.data.prefs.ExecutionMode.FAST.stepDelayMs)
         assertEquals(550L, com.example.data.prefs.ExecutionMode.BACKGROUND.stepDelayMs)
         assertEquals(8_000L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
-        assertEquals(1050L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
+        assertEquals(1100L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
     }
 
     @Test
@@ -460,5 +460,77 @@ class JarvisCallAndProviderTest {
         )
         assertTrue(!missingKey.ok)
         assertEquals("API key is required", missingKey.error)
+    }
+
+    @Test
+    fun `chat text send cancels stalled voice THINKING immediately without deadlock`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        controller.setState(SessionVisualState.THINKING)
+        assertEquals(SessionVisualState.THINKING, controller.state.value)
+
+        controller.cancelThinkingForTextChat()
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+
+        // Active LISTENING session must not be disrupted by cancelThinkingForTextChat
+        controller.setState(SessionVisualState.LISTENING)
+        controller.cancelThinkingForTextChat()
+        assertEquals(SessionVisualState.LISTENING, controller.state.value)
+        controller.release()
+    }
+
+    @Test
+    fun `live voice prefers fetched preview or latest model and falls back cleanly on unavailable callback`() {
+        val pickedPreview = com.example.core.GeminiLiveVoiceClient.resolvePreferredGeminiLiveModel(
+            requestedModel = "gemini-2.5-flash",
+            discoveredModels = listOf(
+                "models/gemini-2.5-flash",
+                "models/gemini-2.5-flash-native-audio-preview-09-2025",
+                "models/gemini-2.0-flash-live-001"
+            )
+        )
+        assertEquals("gemini-2.5-flash-native-audio-preview-09-2025", pickedPreview)
+
+        val pickedFallback = com.example.core.GeminiLiveVoiceClient.resolvePreferredGeminiLiveModel(
+            requestedModel = "gemini-2.5-flash",
+            discoveredModels = listOf("models/gemini-2.0-flash-live-001")
+        )
+        assertEquals("gemini-2.0-flash-live-001", pickedFallback)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        controller.handleLiveWebSocketFallback("Live WS 1008: unsupported model")
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionVisualState.ERROR, controller.state.value)
+        assertTrue(controller.lastError.value?.contains("1008") == true)
+        controller.release()
+    }
+
+    @Test
+    fun `gemini native image model routes to generateContent with IMAGE and TEXT modalities while imagen routes to predict`() {
+        val ai = com.example.core.AiProviderClient()
+        val nativeReq = ai.buildGeminiImageProbeRequest(
+            base = "https://generativelanguage.googleapis.com/v1beta",
+            modelId = "gemini-3.1-flash-image-preview",
+            apiKey = "test-key"
+        )
+        assertTrue(nativeReq.url.encodedPath.endsWith("/models/gemini-3.1-flash-image-preview:generateContent"))
+        val nativeBuf = okio.Buffer()
+        nativeReq.body!!.writeTo(nativeBuf)
+        val nativeJson = org.json.JSONObject(nativeBuf.readUtf8())
+        val modalities = nativeJson.getJSONObject("generationConfig").getJSONArray("responseModalities")
+        assertEquals("IMAGE", modalities.getString(0))
+        assertEquals("TEXT", modalities.getString(1))
+
+        val imagenReq = ai.buildGeminiImageProbeRequest(
+            base = "https://generativelanguage.googleapis.com/v1beta",
+            modelId = "imagen-3.0-generate-002",
+            apiKey = "test-key"
+        )
+        assertTrue(imagenReq.url.encodedPath.endsWith("/models/imagen-3.0-generate-002:predict"))
+
+        assertEquals("Requires Billing", ai.mapMediaHttpError(403, """{"error":{"message":"Billing not enabled"}}"""))
+        assertEquals("Model Not Found", ai.mapMediaHttpError(404, """{"error":{"message":"Not found"}}"""))
+        assertEquals("Quota Exceeded (429)", ai.mapMediaHttpError(429, """{"error":{"message":"Quota exceeded"}}"""))
     }
 }

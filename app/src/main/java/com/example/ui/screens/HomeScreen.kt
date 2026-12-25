@@ -53,6 +53,7 @@ fun HomeScreen(
     sessionState: SessionVisualState,
     audioLevel: Float,
     transientStatusMessage: String? = null,
+    errorReason: String? = null,
     projects: List<ProjectEntity>,
     tasks: List<TaskEntity>,
     activeSkillsCount: Int,
@@ -170,6 +171,20 @@ fun HomeScreen(
                         onClick = onReactorTap,
                         modifier = Modifier.testTag("home_status_pill")
                     )
+                    if (sessionState == SessionVisualState.ERROR && !errorReason.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = errorReason.replace(Regex("\\s+"), " ").trim(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.error.copy(alpha = 0.9f),
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .padding(horizontal = 24.dp)
+                                .testTag("home_error_reason")
+                        )
+                    }
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
                         text = stringResource(R.string.home_helper),

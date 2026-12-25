@@ -165,6 +165,19 @@ class SpeechSessionController(private val context: Context) {
     private var configuredVoiceModelId: String = ""
     @Volatile
     private var configuredVoiceVerified: Boolean = false
+    @Volatile
+    private var discoveredGeminiModels: List<String> = emptyList()
+    @Volatile
+    private var lastFastAudioFallbackProvider: ProviderProfileEntity? = null
+    @Volatile
+    private var lastFastAudioFallbackKey: String? = null
+    @Volatile
+    private var lastFastAudioVoiceId: String = ""
+    @Volatile
+    private var activeFastAudioResultListener: ((String) -> Unit)? = null
+    @Volatile
+    private var fastAudioTurnActive = false
+    private var fastAudioTurnJob: Job? = null
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -300,23 +313,62 @@ class SpeechSessionController(private val context: Context) {
      */
     internal fun latchFatalVoiceError(message: String, showActionBanner: Boolean = false) {
         cancelWatchdog()
+        fastAudioTurnJob?.cancel()
+        fastAudioTurnJob = null
+        fastAudioTurnActive = false
         stopPcmCaptureInternal()
         stopAudioPlayback()
         _audioLevel.value = 0f
-        _lastError.value = message
-        showTransientStatus(shortStatusLabel(message))
+        val cleanMsg = message.replace(Regex("\\s+"), " ").trim().ifBlank { "Voice connection failed." }
+        _lastError.value = cleanMsg
+        val short = shortStatusLabel(cleanMsg)
+        showTransientStatus(short)
         if (showActionBanner) {
-            _voiceFallbackBanner.value = message
+            _voiceFallbackBanner.value = cleanMsg
         }
         _state.value = SessionVisualState.ERROR
-        notifyStatusIfRunning("Voice error: tap to retry")
+        notifyStatusIfRunning("Error: $short")
+    }
+
+    /**
+     * Cancels any stalled Voice THINKING/TRANSCRIBING state immediately without blocking
+     * so typed Chat messages never deadlock behind an active Voice session.
+     */
+    fun cancelThinkingForTextChat() {
+        val current = _state.value
+        if (current == SessionVisualState.THINKING || current == SessionVisualState.TRANSCRIBING) {
+            cancelWatchdog()
+            fastAudioTurnJob?.cancel()
+            fastAudioTurnJob = null
+            fastAudioTurnActive = false
+            _ttsProgress.value = null
+            _audioLevel.value = 0f
+            _state.value = SessionVisualState.IDLE
+            notifyStatusIfRunning("Ready")
+        }
     }
 
     fun setState(newState: SessionVisualState, error: String? = null) {
         _state.value = newState
         _lastError.value = error
-        if (newState == SessionVisualState.IDLE || newState == SessionVisualState.PAUSED || newState == SessionVisualState.ENDED) {
-            _audioLevel.value = 0f
+        when (newState) {
+            SessionVisualState.IDLE -> {
+                _audioLevel.value = 0f
+                notifyStatusIfRunning("Ready")
+            }
+            SessionVisualState.PAUSED, SessionVisualState.ENDED -> {
+                _audioLevel.value = 0f
+                notifyStatusIfRunning(newState.statusPill)
+            }
+            SessionVisualState.LISTENING -> notifyStatusIfRunning("Listening...")
+            SessionVisualState.THINKING -> notifyStatusIfRunning("Thinking...")
+            SessionVisualState.SPEAKING -> notifyStatusIfRunning("Speaking...")
+            SessionVisualState.ERROR -> {
+                _audioLevel.value = 0f
+                val reason = shortStatusLabel(error.orEmpty().ifBlank { "Voice error" })
+                notifyStatusIfRunning("Error: $reason")
+            }
+            else -> Unit
         }
         scheduleWatchdog(newState)
     }
@@ -374,16 +426,26 @@ class SpeechSessionController(private val context: Context) {
         apiKey: String?,
         voiceId: String,
         systemInstruction: String = "You are JARVIS 2.0, a calm, deeply experienced multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech.",
-        onUserTranscript: ((String) -> Unit)? = null
+        discoveredModelsCsv: String = "",
+        fallbackChatModelId: String = "",
+        onUserTranscript: ((String) -> Unit)? = null,
+        onAssistantReply: ((String) -> Unit)? = null
     ): Boolean {
         val (effectiveProv, effectiveKey) = resolveEffectiveVoiceTarget(provider, apiKey)
         if (effectiveProv == null || effectiveKey.isNullOrBlank()) return false
 
+        val parsedModels = discoveredModelsCsv.split(",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        if (parsedModels.isNotEmpty()) {
+            discoveredGeminiModels = parsedModels
+        }
+
         val resolvedModel = when (effectiveProv.protocol) {
-            "gemini" -> {
-                val m = AiProviderClient.normalizeModelIdStatic(effectiveProv.modelId, "gemini")
-                if (isLiveVoiceModel(m)) m else GeminiLiveVoiceClient.DEFAULT_GEMINI_LIVE_MODEL
-            }
+            "gemini" -> GeminiLiveVoiceClient.resolvePreferredGeminiLiveModel(
+                requestedModel = effectiveProv.modelId,
+                discoveredModels = discoveredGeminiModels
+            )
             "openai_compat" -> {
                 val m = effectiveProv.modelId.trim()
                 if (isLiveVoiceModel(m)) m else return false
@@ -391,15 +453,25 @@ class SpeechSessionController(private val context: Context) {
             else -> return false
         }
         val liveProv = effectiveProv.copy(modelId = resolvedModel)
+        val fallbackModel = fallbackChatModelId.ifBlank {
+            if (effectiveProv.protocol == "gemini") "gemini-2.5-flash" else effectiveProv.modelId
+        }
+        lastFastAudioFallbackProvider = effectiveProv.copy(modelId = fallbackModel)
+        lastFastAudioFallbackKey = effectiveKey
+        lastFastAudioVoiceId = voiceId
+        activeFastAudioResultListener = onAssistantReply
 
         activeUserTranscriptListener = onUserTranscript
+        fastAudioTurnJob?.cancel()
+        fastAudioTurnJob = null
+        fastAudioTurnActive = false
         stopPcmCaptureInternal()
         stopAudioPlayback()
         _lastError.value = null
         _voiceFallbackBanner.value = null
         requestAudioFocus()
         activeUseFgs = true
-        JarvisSessionService.startVoiceSession(context, "Connecting Live Voice...")
+        JarvisSessionService.startVoiceSession(context, "Listening...")
 
         val client = liveVoiceClient ?: GeminiLiveVoiceClient(
             onStateChanged = { status, isSpeaking, isError ->
@@ -409,6 +481,7 @@ class SpeechSessionController(private val context: Context) {
                         isError -> SessionVisualState.ERROR
                         isSpeaking -> SessionVisualState.SPEAKING
                         status.startsWith("Thinking", ignoreCase = true) -> SessionVisualState.THINKING
+                        status.startsWith("Live Audio ended", ignoreCase = true) -> SessionVisualState.IDLE
                         else -> SessionVisualState.LISTENING
                     }
                     _state.value = mapped
@@ -422,14 +495,16 @@ class SpeechSessionController(private val context: Context) {
                             triggerRateLimitCooldown()
                             RATE_LIMIT_429_MESSAGE
                         } else status
+                        val short = shortStatusLabel(formatted)
                         _lastError.value = formatted
                         _voiceFallbackBanner.value = formatted
-                        showTransientStatus(shortStatusLabel(formatted))
+                        showTransientStatus(short)
+                        notifyStatusIfRunning("Error: $short")
                     } else {
                         _lastError.value = null
                         _voiceFallbackBanner.value = null
+                        notifyStatusIfRunning(if (mapped == SessionVisualState.IDLE) "Ready" else status)
                     }
-                    notifyStatusIfRunning(status)
                 }
             },
             onTranscript = { text ->
@@ -443,6 +518,11 @@ class SpeechSessionController(private val context: Context) {
             },
             onAudioLevel = { level ->
                 _audioLevel.value = level
+            },
+            onLiveUnavailable = { reason ->
+                mainHandler.post {
+                    handleLiveWebSocketFallback(reason)
+                }
             }
         ).also { liveVoiceClient = it }
 
@@ -457,11 +537,203 @@ class SpeechSessionController(private val context: Context) {
         return true
     }
 
+    /**
+     * Automatically falls back from Gemini Live WebSocket failure to a fast turn-based
+     * Direct API Audio Pipeline (PCM16 -> WAV -> inline_data audio/wav generateContent -> spoken reply).
+     */
+    internal fun handleLiveWebSocketFallback(reason: String) {
+        val fallbackProv = lastFastAudioFallbackProvider
+        val fallbackKey = lastFastAudioFallbackKey
+        if (fallbackProv == null || fallbackKey.isNullOrBlank() || fallbackProv.protocol != "gemini") {
+            latchFatalVoiceError("Live Voice unavailable: $reason", showActionBanner = true)
+            return
+        }
+        startFastAudioTurnFallback(
+            provider = fallbackProv,
+            apiKey = fallbackKey,
+            voiceId = lastFastAudioVoiceId,
+            reason = reason
+        )
+    }
+
+    fun startFastAudioTurnFallback(
+        provider: ProviderProfileEntity,
+        apiKey: String,
+        voiceId: String,
+        reason: String = "Switching to fast audio mode"
+    ) {
+        if (fastAudioTurnActive) return
+        fastAudioTurnActive = true
+        fastAudioTurnJob?.cancel()
+        stopPcmCaptureInternal()
+        stopAudioPlayback()
+        _lastError.value = null
+        _ttsProgress.value = "Fast Audio Mode"
+        showTransientStatus("Fast Audio Mode")
+        _state.value = SessionVisualState.LISTENING
+        vadListeningActive = true
+        notifyStatusIfRunning("Listening...")
+
+        fastAudioTurnJob = scope.launch {
+            try {
+                val wavFile = recordPcmToWavWithVad(
+                    maxDurationMs = FAST_AUDIO_MAX_DURATION_MS,
+                    trailingSilenceMs = GeminiLiveVoiceClient.SILENCE_COMMIT_MS
+                )
+                vadListeningActive = false
+                if (wavFile == null) {
+                    mainHandler.post {
+                        _audioLevel.value = 0f
+                        _ttsProgress.value = null
+                        _state.value = SessionVisualState.IDLE
+                        _lastError.value = "No speech detected. Tap reactor to retry."
+                        showTransientStatus("No speech detected")
+                        notifyStatusIfRunning("Ready")
+                    }
+                    return@launch
+                }
+                mainHandler.post {
+                    _audioLevel.value = 0f
+                    _ttsProgress.value = "Thinking..."
+                    _state.value = SessionVisualState.THINKING
+                    scheduleWatchdog(SessionVisualState.THINKING)
+                    notifyStatusIfRunning("Thinking...")
+                }
+                val replyResult = withTimeoutOrNull(18_000L) {
+                    generateAudioReplyViaGemini(provider, apiKey, wavFile)
+                }
+                runCatching { wavFile.delete() }
+                if (replyResult == null) {
+                    mainHandler.post {
+                        recoverFromStalledState(SessionVisualState.THINKING)
+                    }
+                    return@launch
+                }
+                val (ok, replyText) = replyResult
+                mainHandler.post { cancelWatchdog() }
+                if (!ok || replyText.isBlank()) {
+                    mainHandler.post {
+                        latchFatalVoiceError(replyText.ifBlank { reason }, showActionBanner = true)
+                    }
+                    return@launch
+                }
+                mainHandler.post {
+                    _partialTranscript.value = replyText
+                    activeFastAudioResultListener?.invoke(replyText)
+                    _ttsProgress.value = "Speaking..."
+                    _state.value = SessionVisualState.SPEAKING
+                    notifyStatusIfRunning("Speaking...")
+                }
+                val geminiVoice = voiceId.removePrefix("api_").takeIf {
+                    it in setOf("Kore", "Charon", "Aoede", "Puck", "Fenrir")
+                } ?: "Kore"
+                val (ttsOk, ttsMsg) = playGeminiNativeAudioTts(
+                    baseUrl = provider.baseUrl,
+                    modelId = DEFAULT_GEMINI_REST_TTS_MODEL,
+                    apiKey = apiKey,
+                    voiceName = geminiVoice,
+                    text = replyText
+                )
+                mainHandler.post {
+                    _ttsProgress.value = null
+                    if (ttsOk) {
+                        _state.value = SessionVisualState.IDLE
+                        notifyStatusIfRunning("Ready")
+                    } else {
+                        val short = shortStatusLabel(ttsMsg)
+                        _lastError.value = ttsMsg
+                        showTransientStatus(short)
+                        _state.value = SessionVisualState.IDLE
+                        notifyStatusIfRunning("Ready")
+                    }
+                }
+            } finally {
+                fastAudioTurnActive = false
+                vadListeningActive = false
+            }
+        }
+    }
+
+    private fun generateAudioReplyViaGemini(
+        provider: ProviderProfileEntity,
+        apiKey: String,
+        wavFile: File
+    ): Pair<Boolean, String> = runCatching {
+        val base = provider.baseUrl.trim().trimEnd('/')
+        val cleanModel = AiProviderClient.normalizeModelIdStatic(provider.modelId, "gemini")
+            .ifBlank { "gemini-2.5-flash" }
+        val b64 = Base64.encodeToString(wavFile.readBytes(), Base64.NO_WRAP)
+        val payload = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "text",
+                            "You are JARVIS 2.0, a warm, human-like voice assistant fluent in Hindi, Hinglish, and English. Listen to the user's audio and reply directly in 1-3 natural conversational sentences."
+                        )
+                    )
+                )
+            )
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray()
+                                .put(JSONObject().put("text", "Reply naturally to what I just said."))
+                                .put(
+                                    JSONObject().put(
+                                        "inline_data",
+                                        JSONObject()
+                                            .put("mime_type", "audio/wav")
+                                            .put("data", b64)
+                                    )
+                                )
+                        )
+                )
+            )
+            .put("generationConfig", JSONObject().put("maxOutputTokens", 256).put("temperature", 0.5))
+        val req = Request.Builder()
+            .url("$base/models/$cleanModel:generateContent?key=$apiKey")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                if (resp.code == 429) triggerRateLimitCooldown()
+                return@use false to formatTtsError(resp.code, raw, modelId = cleanModel, providerLabel = "Fast Audio")
+            }
+            val parts = JSONObject(raw).optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+            val text = buildString {
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        append(parts.optJSONObject(i)?.optString("text").orEmpty())
+                    }
+                }
+            }.trim()
+            if (text.isNotBlank()) true to text else false to "Empty audio reply."
+        }
+    }.getOrElse { e ->
+        false to "Fast audio error: ${e.localizedMessage ?: "network error"}"
+    }
+
     fun stopLiveVoiceSession() {
         liveVoiceClient?.stop()
+        fastAudioTurnJob?.cancel()
+        fastAudioTurnJob = null
+        fastAudioTurnActive = false
+        vadListeningActive = false
         _ttsProgress.value = null
         if (_state.value == SessionVisualState.LISTENING || _state.value == SessionVisualState.SPEAKING) {
             _state.value = SessionVisualState.IDLE
+            notifyStatusIfRunning("Ready")
         }
     }
 
@@ -1402,6 +1674,7 @@ class SpeechSessionController(private val context: Context) {
     companion object {
         const val SAMPLE_RATE_IN = 16000
         const val WATCHDOG_TIMEOUT_MS = 8_000L
+        const val FAST_AUDIO_MAX_DURATION_MS = 12_000L
         const val RATE_LIMIT_COOLDOWN_MS = 30_000L
         const val TRANSIENT_STATUS_DURATION_MS = 3_000L
         const val RATE_LIMIT_429_MESSAGE = "API Free Quota Reached (429). Wait 60s or switch API key / model."

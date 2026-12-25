@@ -39,11 +39,12 @@ class GeminiLiveVoiceClient(
     private val onStateChanged: (status: String, isSpeaking: Boolean, isError: Boolean) -> Unit,
     private val onTranscript: (text: String) -> Unit,
     private val onUserTranscript: ((text: String) -> Unit)? = null,
-    private val onAudioLevel: ((Float) -> Unit)? = null
+    private val onAudioLevel: ((Float) -> Unit)? = null,
+    private val onLiveUnavailable: ((reason: String) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // keep WebSocket open
         .build()
 
@@ -54,11 +55,13 @@ class GeminiLiveVoiceClient(
     private var captureJob: Job? = null
     private var reconnectJob: Job? = null
     private var thinkingWatchdogJob: Job? = null
+    private var setupWatchdogJob: Job? = null
     private val running = AtomicBoolean(false)
     private val userStopped = AtomicBoolean(false)
     private val awaitingResponse = AtomicBoolean(false)
     private val setupCompleteReceived = AtomicBoolean(false)
     private val fallbackAttempted = AtomicBoolean(false)
+    private val unavailableEmitted = AtomicBoolean(false)
     private val retryCount = AtomicInteger(0)
     private val userTranscriptBuffer = StringBuilder()
 
@@ -77,6 +80,7 @@ class GeminiLiveVoiceClient(
         awaitingResponse.set(false)
         setupCompleteReceived.set(false)
         fallbackAttempted.set(false)
+        unavailableEmitted.set(false)
         retryCount.set(0)
         synchronized(userTranscriptBuffer) { userTranscriptBuffer.clear() }
         val primaryModel = AiProviderClient.normalizeModelIdStatic(modelId, "gemini").ifBlank {
@@ -84,6 +88,37 @@ class GeminiLiveVoiceClient(
         }
         lastConnectAction = { connectGeminiLive(primaryModel, apiKey, voiceName, systemInstruction) }
         connectGeminiLive(primaryModel, apiKey, voiceName, systemInstruction)
+    }
+
+    private fun emitLiveUnavailable(reason: String) {
+        if (userStopped.get() || !unavailableEmitted.compareAndSet(false, true)) return
+        val shortReason = reason.replace(Regex("\\s+"), " ").trim().take(72).ifBlank { "Live WebSocket unavailable" }
+        running.set(false)
+        cancelSetupWatchdog()
+        cancelThinkingWatchdog()
+        runCatching { webSocket?.cancel() }
+        webSocket = null
+        releaseAudio()
+        if (onLiveUnavailable != null) {
+            onLiveUnavailable.invoke(shortReason)
+        } else {
+            onStateChanged(shortReason, false, true)
+        }
+    }
+
+    private fun scheduleSetupWatchdog(onTimeout: () -> Unit) {
+        setupWatchdogJob?.cancel()
+        setupWatchdogJob = scope.launch {
+            delay(SETUP_COMPLETE_TIMEOUT_MS)
+            if (running.get() && !userStopped.get() && !setupCompleteReceived.get()) {
+                onTimeout()
+            }
+        }
+    }
+
+    private fun cancelSetupWatchdog() {
+        setupWatchdogJob?.cancel()
+        setupWatchdogJob = null
     }
 
     private fun scheduleThinkingWatchdog() {
@@ -171,23 +206,32 @@ class GeminiLiveVoiceClient(
                     }
                 }
             )
-            onStateChanged("Live Audio Connected", false, false)
+            onStateChanged("Listening...", false, false)
         }
 
         fun tryFallbackModel(reason: String): Boolean {
             if (setupCompleteReceived.get() || fallbackAttempted.get() || userStopped.get()) return false
             if (cleanModel.equals(FALLBACK_GEMINI_LIVE_MODEL, ignoreCase = true)) return false
             fallbackAttempted.set(true)
+            cancelSetupWatchdog()
             releaseAudio()
-            onStateChanged("Switching to fallback Live Voice ($FALLBACK_GEMINI_LIVE_MODEL)...", false, false)
+            runCatching { webSocket?.cancel() }
+            webSocket = null
+            onStateChanged("Switching Live Voice...", false, false)
             scope.launch {
-                delay(250L)
+                delay(200L)
                 if (!userStopped.get() && running.get()) {
                     lastConnectAction = { connectGeminiLive(FALLBACK_GEMINI_LIVE_MODEL, apiKey, voiceName, systemInstruction) }
                     connectGeminiLive(FALLBACK_GEMINI_LIVE_MODEL, apiKey, voiceName, systemInstruction)
                 }
             }
             return true
+        }
+
+        scheduleSetupWatchdog {
+            if (!tryFallbackModel("Setup timed out")) {
+                emitLiveUnavailable("Live setup timed out")
+            }
         }
 
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
@@ -229,15 +273,15 @@ class GeminiLiveVoiceClient(
                         .ifBlank { root.optString("error").orEmpty() }
                         .ifBlank { "Live Audio server error" }
                     cancelThinkingWatchdog()
+                    cancelSetupWatchdog()
                     if (!tryFallbackModel(errMsg)) {
-                        running.set(false)
-                        releaseAudio()
-                        onStateChanged(errMsg, false, true)
+                        emitLiveUnavailable(errMsg)
                     }
                     return
                 }
                 if (root.has("setupComplete")) {
                     setupCompleteReceived.set(true)
+                    cancelSetupWatchdog()
                     beginGeminiStreaming(webSocket)
                     return
                 }
@@ -251,6 +295,10 @@ class GeminiLiveVoiceClient(
                 if (inputTx.isNotBlank()) {
                     onTranscript(inputTx)
                     emitUserTranscriptIfReady(inputTx, flush = false)
+                }
+                val outputTx = serverContent.optJSONObject("outputTranscription")?.optString("text").orEmpty()
+                if (outputTx.isNotBlank()) {
+                    onTranscript(outputTx)
                 }
                 val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
                 if (parts != null) {
@@ -277,32 +325,38 @@ class GeminiLiveVoiceClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 cancelThinkingWatchdog()
+                cancelSetupWatchdog()
                 val code = response?.code
                 if (running.get() && !userStopped.get()) {
-                    if (isFatalHttpCode(code)) {
-                        if (!tryFallbackModel("HTTP $code")) {
-                            running.set(false)
-                            releaseAudio()
-                            onStateChanged("Live Audio HTTP $code — check API key or model.", false, true)
+                    val reason = if (code != null) "Live HTTP $code" else (t.localizedMessage ?: "Connection failed")
+                    if (isFatalHttpCode(code) || !setupCompleteReceived.get()) {
+                        if (!tryFallbackModel(reason)) {
+                            emitLiveUnavailable(reason)
                         }
                     } else if (!scheduleTransientReconnect("Live Audio")) {
-                        running.set(false)
-                        releaseAudio()
-                        onStateChanged("Live Audio error: ${t.localizedMessage ?: "connection failed"}", false, true)
+                        emitLiveUnavailable(reason)
                     }
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 cancelThinkingWatchdog()
+                cancelSetupWatchdog()
                 val abnormal = code != 1000 && code != 1001
+                val cleanReason = reason.ifBlank { "Closed ($code)" }
                 if (abnormal && !userStopped.get() && running.get()) {
-                    if (tryFallbackModel(reason)) return
+                    if (tryFallbackModel(cleanReason)) return
+                    if (code == 1008 || !setupCompleteReceived.get()) {
+                        emitLiveUnavailable("Live WS $code: $cleanReason")
+                        return
+                    }
                     if (scheduleTransientReconnect("Live Audio")) return
+                    emitLiveUnavailable("Live WS $code: $cleanReason")
+                    return
                 }
                 running.set(false)
                 releaseAudio()
-                onStateChanged(if (abnormal && !userStopped.get()) "Live Audio closed ($code): $reason" else "Live Audio ended", false, abnormal && !userStopped.get())
+                onStateChanged("Live Audio ended", false, false)
             }
         })
     }
@@ -622,6 +676,7 @@ class GeminiLiveVoiceClient(
     fun stop() {
         userStopped.set(true)
         running.set(false)
+        cancelSetupWatchdog()
         cancelThinkingWatchdog()
         reconnectJob?.cancel()
         reconnectJob = null
@@ -634,12 +689,42 @@ class GeminiLiveVoiceClient(
 
     companion object {
         private const val MAX_RETRIES = 2
+        const val PREVIEW_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
         const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
         const val FALLBACK_GEMINI_LIVE_MODEL = "gemini-2.0-flash-live-001"
         const val SPEECH_RMS_THRESHOLD = 0.08f
-        const val SILENCE_COMMIT_MS = 1050L
+        const val SILENCE_COMMIT_MS = 1100L
         const val MIN_SPEECH_MS = 250L
         const val THINKING_WATCHDOG_MS = 8_000L
+        const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
+
+        internal fun resolvePreferredGeminiLiveModel(
+            requestedModel: String,
+            discoveredModels: List<String> = emptyList()
+        ): String {
+            val cleanReq = AiProviderClient.normalizeModelIdStatic(requestedModel, "gemini")
+            val normalizedList = discoveredModels
+                .map { AiProviderClient.normalizeModelIdStatic(it, "gemini") }
+                .filter { it.isNotBlank() }
+            if (cleanReq.isNotBlank() && (cleanReq.contains("native-audio", true) || cleanReq.contains("live", true))) {
+                if (normalizedList.isEmpty() || normalizedList.any { it.equals(cleanReq, ignoreCase = true) }) {
+                    return cleanReq
+                }
+            }
+            val preferredOrder = listOf(
+                PREVIEW_GEMINI_LIVE_MODEL,
+                DEFAULT_GEMINI_LIVE_MODEL,
+                FALLBACK_GEMINI_LIVE_MODEL
+            )
+            for (cand in preferredOrder) {
+                if (normalizedList.any { it.equals(cand, ignoreCase = true) }) return cand
+            }
+            val anyLive = normalizedList.firstOrNull {
+                val l = it.lowercase()
+                l.contains("native-audio") || l.contains("live")
+            }
+            return anyLive ?: DEFAULT_GEMINI_LIVE_MODEL
+        }
 
         internal fun computeNormalizedRms(pcm16: ByteArray, length: Int): Float {
             val sampleCount = length / 2

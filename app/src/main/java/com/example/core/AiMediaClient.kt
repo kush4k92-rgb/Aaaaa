@@ -110,7 +110,11 @@ class AiMediaClient(
             client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return ImageGenerationResult(false, modelUsed = model, error = "Gemini Imagen HTTP ${resp.code}: ${raw.take(220)}")
+                    return ImageGenerationResult(
+                        false,
+                        modelUsed = model,
+                        error = "Imagen ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                    )
                 }
                 val root = JSONObject(raw)
                 val pred = root.optJSONArray("predictions")?.optJSONObject(0)
@@ -143,12 +147,11 @@ class AiMediaClient(
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                val hint = if (resp.code == 400 || resp.code == 404) {
-                    "Selected model \"$model\" does not support image output. Switch to an image-capable Gemini model (e.g. gemini-2.5-flash-image-preview or imagen-3.0-generate-002) in Settings → AI Providers."
-                } else {
-                    "Gemini image HTTP ${resp.code}: ${raw.take(220)}"
-                }
-                return ImageGenerationResult(false, modelUsed = model, error = hint)
+                return ImageGenerationResult(
+                    false,
+                    modelUsed = model,
+                    error = "Gemini Image ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                )
             }
             val root = JSONObject(raw)
             val parts = root.optJSONArray("candidates")
@@ -228,7 +231,7 @@ class AiMediaClient(
                 return ImageGenerationResult(
                     ok = false,
                     modelUsed = imageModel,
-                    error = "Model \"$imageModel\" cannot generate images here (HTTP ${resp.code}): ${raw.take(200)}. Select an image-capable provider/model (OpenAI gpt-image-1/dall-e-3 or Gemini imagen-3.0-generate-002) in Settings → AI Providers."
+                    error = "Image ($imageModel): ${aiClient.mapMediaHttpError(resp.code, raw)}"
                 )
             }
             val root = JSONObject(raw)
@@ -312,7 +315,11 @@ class AiMediaClient(
         val operationName = client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                return@runCatching VideoGenerationResult(false, modelUsed = model, error = "Veo HTTP ${resp.code}: ${raw.take(220)}")
+                return@runCatching VideoGenerationResult(
+                    false,
+                    modelUsed = model,
+                    error = "Veo ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                )
             }
             JSONObject(raw).optString("name")
         }
