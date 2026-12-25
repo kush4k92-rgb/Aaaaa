@@ -26,6 +26,16 @@ enum class RouterMode(val label: String, val subtitle: String) {
     }
 }
 
+enum class ExecutionMode(val label: String, val stepDelayMs: Long) {
+    SLOW("Slow", 1500L),
+    FAST("Fast", 350L),
+    BACKGROUND("Background", 550L);
+
+    companion object {
+        fun fromName(name: String): ExecutionMode = entries.firstOrNull { it.name == name } ?: FAST
+    }
+}
+
 enum class SpeechLanguage(val label: String, val localeTag: String) {
     AUTO("Auto Detect", ""),
     HINDI("Hindi (हिंदी)", "hi-IN"),
@@ -102,6 +112,7 @@ data class JarvisSettings(
     // 6. Automation & Overlay
     val autoSendMessages: Boolean = false,
     val floatingOverlayEnabled: Boolean = false,
+    val executionMode: String = "FAST",
 
     // 7. Folder Sync & Backup
     val autoBackupEnabled: Boolean = false,
@@ -162,6 +173,7 @@ class SettingsDataStore(private val context: Context) {
 
         val AUTO_SEND_MESSAGES = booleanPreferencesKey("auto_send_messages")
         val FLOATING_OVERLAY_ENABLED = booleanPreferencesKey("floating_overlay_enabled")
+        val EXECUTION_MODE = stringPreferencesKey("execution_mode")
 
         val AUTO_BACKUP_ENABLED = booleanPreferencesKey("auto_backup_enabled")
         val BACKUP_FOLDER_URI = stringPreferencesKey("backup_folder_uri")
@@ -213,6 +225,7 @@ class SettingsDataStore(private val context: Context) {
         attachmentRetentionDays = p[Keys.ATTACHMENT_RETENTION_DAYS] ?: 30,
         autoSendMessages = p[Keys.AUTO_SEND_MESSAGES] ?: false,
         floatingOverlayEnabled = p[Keys.FLOATING_OVERLAY_ENABLED] ?: false,
+        executionMode = p[Keys.EXECUTION_MODE] ?: "FAST",
         autoBackupEnabled = p[Keys.AUTO_BACKUP_ENABLED] ?: false,
         backupFolderUri = p[Keys.BACKUP_FOLDER_URI] ?: "",
         backupFolderLabel = p[Keys.BACKUP_FOLDER_LABEL] ?: "",
@@ -266,6 +279,7 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.ATTACHMENT_RETENTION_DAYS] = updated.attachmentRetentionDays
             p[Keys.AUTO_SEND_MESSAGES] = updated.autoSendMessages
             p[Keys.FLOATING_OVERLAY_ENABLED] = updated.floatingOverlayEnabled
+            p[Keys.EXECUTION_MODE] = updated.executionMode
             p[Keys.AUTO_BACKUP_ENABLED] = updated.autoBackupEnabled
             p[Keys.BACKUP_FOLDER_URI] = updated.backupFolderUri
             p[Keys.BACKUP_FOLDER_LABEL] = updated.backupFolderLabel

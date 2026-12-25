@@ -23,12 +23,16 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Launch
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.SlowMotionVideo
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -55,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.LaunchableApp
 import com.example.data.db.SkillEntity
+import com.example.data.prefs.ExecutionMode
 import com.example.ui.components.HudIconButton
 import com.example.ui.components.JarvisCard
 import com.example.ui.theme.JarvisTheme
@@ -68,6 +73,7 @@ fun ToolsControlScreen(
     initialTab: Int = 0,
     floatingOverlayEnabled: Boolean = false,
     autoSendMessages: Boolean = false,
+    executionMode: String = ExecutionMode.FAST.name,
     onRefreshApps: () -> Unit,
     onLaunchApp: (LaunchableApp) -> Unit,
     onToggleTorch: () -> Unit,
@@ -76,6 +82,7 @@ fun ToolsControlScreen(
     onToggleSkill: (String, Boolean) -> Unit,
     onToggleFloatingOverlay: (Boolean) -> Unit = {},
     onToggleAutoSend: (Boolean) -> Unit = {},
+    onSelectExecutionMode: (String) -> Unit = {},
     onOpenPermissions: () -> Unit = {},
     onBack: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -216,7 +223,7 @@ fun ToolsControlScreen(
                         JarvisCard(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(16.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.VolumeUp, "Volume", tint = colors.accent, modifier = Modifier.size(24.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, "Volume", tint = colors.accent, modifier = Modifier.size(24.dp))
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text("Media Volume", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary, modifier = Modifier.weight(1f))
                                     Text("$mediaVolumePercent%", style = MaterialTheme.typography.labelMedium, color = colors.accent)
@@ -267,6 +274,13 @@ fun ToolsControlScreen(
                     }
 
                     item {
+                        ExecutionModeCard(
+                            activeModeName = executionMode,
+                            onSelectMode = onSelectExecutionMode
+                        )
+                    }
+
+                    item {
                         SettingPanelRow("Permission Control Center", Icons.Rounded.Settings, onOpenPermissions)
                     }
 
@@ -279,7 +293,7 @@ fun ToolsControlScreen(
                             SettingPanelRow("Wi-Fi Panel", Icons.Rounded.Wifi) { onOpenSetting("wifi") }
                             SettingPanelRow("Bluetooth Settings", Icons.Rounded.Bluetooth) { onOpenSetting("bluetooth") }
                             SettingPanelRow("Display & Brightness", Icons.Rounded.Brightness6) { onOpenSetting("display") }
-                            SettingPanelRow("Sound Settings", Icons.Rounded.VolumeUp) { onOpenSetting("sound") }
+                            SettingPanelRow("Sound Settings", Icons.AutoMirrored.Rounded.VolumeUp) { onOpenSetting("sound") }
                             SettingPanelRow("All Android Settings", Icons.Rounded.Settings) { onOpenSetting("all") }
                         }
                     }
@@ -313,6 +327,91 @@ fun ToolsControlScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExecutionModeCard(
+    activeModeName: String,
+    onSelectMode: (String) -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val activeMode = ExecutionMode.fromName(activeModeName)
+    val options = listOf(
+        Triple(ExecutionMode.SLOW, Icons.Rounded.SlowMotionVideo, "1500ms step pause"),
+        Triple(ExecutionMode.FAST, Icons.Rounded.FlashOn, "350ms fast step"),
+        Triple(ExecutionMode.BACKGROUND, Icons.Rounded.Layers, "Silent overlay")
+    )
+    JarvisCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Execution Mode",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = when (activeMode) {
+                        ExecutionMode.SLOW -> "1.5s delay"
+                        ExecutionMode.FAST -> "350ms delay"
+                        ExecutionMode.BACKGROUND -> "Silent HUD"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.background.copy(alpha = 0.65f))
+                    .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                options.forEach { (mode, icon, desc) ->
+                    val selected = activeMode == mode
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) colors.accent.copy(alpha = 0.16f) else colors.background.copy(alpha = 0.0f))
+                            .border(
+                                width = if (selected) 1.dp else 0.dp,
+                                color = if (selected) colors.accent else colors.border.copy(alpha = 0.0f),
+                                shape = RoundedCornerShape(9.dp)
+                            )
+                            .testTag("execution_mode_${mode.name.lowercase()}")
+                            .clickable { onSelectMode(mode.name) }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = "${mode.label} execution mode — $desc",
+                            tint = if (selected) colors.accent else colors.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) colors.accent else colors.textSecondary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

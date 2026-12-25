@@ -2,6 +2,7 @@ package com.example.core
 
 import android.content.Context
 import android.provider.Settings
+import com.example.data.prefs.ExecutionMode
 import com.example.service.JarvisAccessibilityService
 import com.example.service.JarvisOverlayService
 import com.example.service.JarvisSessionService
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class PendingSendConfirmation(
     val appLabel: String,
@@ -37,6 +39,7 @@ class AppAutomationOrchestrator(
     private val deviceController: NativeDeviceController
 ) {
     private val cancelled = AtomicBoolean(false)
+    private val runToken = AtomicLong(0L)
 
     private val _pendingSend = MutableStateFlow<PendingSendConfirmation?>(null)
     val pendingSend: StateFlow<PendingSendConfirmation?> = _pendingSend.asStateFlow()
@@ -48,6 +51,7 @@ class AppAutomationOrchestrator(
     private var pendingConfirmIndex: Int? = null
 
     fun cancelActiveFlow(stopService: Boolean = true) {
+        runToken.incrementAndGet()
         cancelled.set(true)
         pendingConfirmIndex = null
         _pendingSend.value = null
@@ -106,12 +110,16 @@ class AppAutomationOrchestrator(
         goal: String,
         autoSend: Boolean,
         showOverlay: Boolean,
+        executionMode: ExecutionMode = ExecutionMode.FAST,
         maxSteps: Int = DEFAULT_MAX_STEPS,
         planNextAction: suspend (goal: String, screenJson: String, history: List<String>) -> JSONObject?
     ): AutomationResult {
+        val myToken = runToken.incrementAndGet()
         cancelled.set(false)
         pendingConfirmIndex = null
         _pendingSend.value = null
+        fun isAborted(): Boolean = cancelled.get() || runToken.get() != myToken
+
         val cleanApp = MultilingualNlu.normalizeAppQuery(appQuery)
         val cleanGoal = goal.trim()
 
@@ -119,18 +127,22 @@ class AppAutomationOrchestrator(
             return AutomationResult(false, "Error", "No automation goal specified.")
         }
 
-        val canOverlay = showOverlay && Settings.canDrawOverlays(context)
+        val stepDelayMs = executionMode.stepDelayMs
+        val forceOverlayForBackground = executionMode == ExecutionMode.BACKGROUND
+        val canOverlay = (showOverlay || forceOverlayForBackground) && Settings.canDrawOverlays(context)
         if (canOverlay) {
             JarvisOverlayService.onStopRequested = { cancelActiveFlow() }
             JarvisOverlayService.onConfirmRequested = { confirmPendingSend() }
         }
 
-        JarvisSessionService.startAutomationSession(context, "Opening $cleanApp...")
+        val modePrefix = if (executionMode == ExecutionMode.BACKGROUND) "[Background] " else ""
+        JarvisSessionService.startAutomationSession(context, "${modePrefix}Opening $cleanApp...")
         fun report(step: String, showConfirm: Boolean = false) {
-            _stepStatus.value = step
-            JarvisSessionService.updateStatus(context, step)
+            val labeled = "$modePrefix$step"
+            _stepStatus.value = labeled
+            JarvisSessionService.updateStatus(context, labeled)
             if (canOverlay) {
-                JarvisOverlayService.updateStatus(context, step, showConfirm)
+                JarvisOverlayService.updateStatus(context, labeled, showConfirm)
             }
         }
 
@@ -144,7 +156,7 @@ class AppAutomationOrchestrator(
         if (launch.status == "Error") {
             return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Error", launch.message))
         }
-        if (cancelled.get()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
+        if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Replaced by new command."))
 
         val a11y = JarvisAccessibilityService.instance
         if (a11y == null) {
@@ -164,11 +176,14 @@ class AppAutomationOrchestrator(
         val effectiveGoal = if (autoSend) "$cleanGoal (autoSend=true)" else "$cleanGoal (autoSend=false: ask_user_confirm before sending messages, payments, or deleting)"
 
         for (step in 1..maxSteps) {
-            if (cancelled.get()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
+            if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
 
             report("Step $step/$maxSteps: Observing screen...")
-            val screenJson = a11y.waitForScreenStable(timeoutMs = 4000L, pollMs = 350L)
-            if (cancelled.get()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
+            val screenJson = a11y.waitForScreenStable(
+                timeoutMs = if (executionMode == ExecutionMode.FAST) 2600L else 4000L,
+                pollMs = if (executionMode == ExecutionMode.FAST) 250L else 350L
+            )
+            if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
 
             // Respect FLAG_SECURE / banking / PIN / OTP screens
             if (a11y.isSecureScreenDetected()) {
@@ -254,20 +269,33 @@ class AppAutomationOrchestrator(
                     val txt = plan.optString("text").trim()
                     val clicked = (idx >= 0 && a11y.clickByIndex(idx)) || (txt.isNotEmpty() && a11y.clickByText(txt))
                     history.add("Step $step: click(index=$idx, text=$txt) -> ${if (clicked) "ok" else "failed"}")
-                    delay(700)
+                    delay(stepDelayMs)
                 }
                 "type" -> {
                     val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
                     val txt = plan.optString("text")
                     val typed = if (idx >= 0) a11y.typeByIndex(idx, txt) else a11y.typeText(txt)
                     history.add("Step $step: type(index=$idx, text=\"${txt.take(40)}\") -> ${if (typed) "ok" else "failed"}")
-                    delay(500)
+                    delay(stepDelayMs)
                 }
                 "scroll" -> {
                     val dir = plan.optString("direction").ifBlank { "down" }
                     val ok = a11y.scroll(dir)
                     history.add("Step $step: scroll($dir) -> ${if (ok) "ok" else "failed"}")
-                    delay(650)
+                    delay(stepDelayMs)
+                }
+                "swipe" -> {
+                    val dir = plan.optString("direction").ifBlank { "up" }
+                    val ok = a11y.swipeDirection(dir)
+                    history.add("Step $step: swipe($dir) -> ${if (ok) "ok" else "failed"}")
+                    delay(stepDelayMs)
+                }
+                "scroll_until_found" -> {
+                    val target = plan.optString("text").trim()
+                    val dir = plan.optString("direction").ifBlank { "down" }
+                    val found = a11y.scrollUntilFound(target, dir, maxSwipes = 8)
+                    history.add("Step $step: scroll_until_found(\"$target\", $dir) -> ${if (found) "found" else "not_found"}")
+                    delay(stepDelayMs)
                 }
                 "press_back" -> {
                     val ok = a11y.performGlobal("back")
@@ -351,11 +379,16 @@ class AppAutomationOrchestrator(
         contactName: String,
         messageText: String,
         autoSend: Boolean,
-        showOverlay: Boolean
+        showOverlay: Boolean,
+        executionMode: ExecutionMode = ExecutionMode.FAST
     ): AutomationResult {
+        val myToken = runToken.incrementAndGet()
         cancelled.set(false)
         pendingConfirmIndex = null
         _pendingSend.value = null
+        fun isAborted(): Boolean = cancelled.get() || runToken.get() != myToken
+        val stepDelayMs = executionMode.stepDelayMs
+
         val cleanApp = MultilingualNlu.normalizeAppQuery(appQuery)
         val cleanContact = MultilingualNlu.stripFillerParticles(contactName).ifBlank { contactName.trim() }
         val cleanMsg = MultilingualNlu.stripFillerParticles(messageText).ifBlank { messageText.trim() }
@@ -364,16 +397,24 @@ class AppAutomationOrchestrator(
             return AutomationResult(false, "Error", "Need both contact name and message text.")
         }
 
-        val canOverlay = showOverlay && Settings.canDrawOverlays(context)
+        val canOverlay = (showOverlay || executionMode == ExecutionMode.BACKGROUND) && Settings.canDrawOverlays(context)
         if (canOverlay) {
             JarvisOverlayService.onStopRequested = { cancelActiveFlow() }
             JarvisOverlayService.onConfirmRequested = { confirmPendingSend() }
         }
 
+        if (executionMode == ExecutionMode.BACKGROUND) {
+            JarvisSessionService.startAutomationSession(context, "[Background] Opening $cleanApp...")
+        }
+
         fun report(step: String, showConfirm: Boolean = false) {
-            _stepStatus.value = step
+            val labeled = if (executionMode == ExecutionMode.BACKGROUND) "[Background] $step" else step
+            _stepStatus.value = labeled
+            if (executionMode == ExecutionMode.BACKGROUND) {
+                JarvisSessionService.updateStatus(context, labeled)
+            }
             if (canOverlay) {
-                JarvisOverlayService.updateStatus(context, step, showConfirm)
+                JarvisOverlayService.updateStatus(context, labeled, showConfirm)
             }
         }
 
@@ -384,7 +425,7 @@ class AppAutomationOrchestrator(
             if (canOverlay) JarvisOverlayService.stop(context)
             return AutomationResult(false, "Error", launch.message)
         }
-        if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+        if (isAborted()) return AutomationResult(false, "Cancelled", "Stopped by user.")
 
         // Check Accessibility availability before attempting UI automation
         val a11y = JarvisAccessibilityService.instance
@@ -399,10 +440,10 @@ class AppAutomationOrchestrator(
 
         // Step 2: Search contact with smart stabilization polling
         a11y.waitForScreenStable(timeoutMs = 3000L, pollMs = 350L)
-        if (cancelled.get()) return AutomationResult(false, "Cancelled", "Stopped by user.")
+        if (isAborted()) return AutomationResult(false, "Cancelled", "Stopped by user.")
         report("Step 2/5: Searching $cleanContact...")
         val clickedSearch = a11y.clickByText("Search") || a11y.clickByText("Ask Meta AI or Search") || a11y.clickByText("खोजें")
-        delay(450)
+        delay(stepDelayMs)
         if (!clickedSearch) {
             a11y.typeText(cleanContact, targetHint = "search")
         } else {

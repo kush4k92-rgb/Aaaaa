@@ -17,6 +17,7 @@ import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatThreadEntity
 import com.example.data.db.ProviderProfileEntity
 import com.example.data.db.TaskEntity
+import com.example.data.prefs.ExecutionMode
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.RouterMode
 import com.example.data.prefs.SpeechLanguage
@@ -122,6 +123,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private var activeGenerationJob: Job? = null
+    private var activeAutomationJob: Job? = null
 
     init {
         viewModelScope.launch(crashGuard) {
@@ -219,7 +221,14 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     val liveStarted = if (chosen != null && !s.localOnly && apiKey.isNotBlank()) {
                         val liveProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
-                        speechController.startLiveVoiceSession(liveProvider, apiKey, s.selectedVoiceId)
+                        speechController.startLiveVoiceSession(
+                            provider = liveProvider,
+                            apiKey = apiKey,
+                            voiceId = s.selectedVoiceId,
+                            onUserTranscript = { spoken ->
+                                handleLiveVoiceUtterance(spoken, liveProvider, apiKey, s.selectedVoiceId)
+                            }
+                        )
                     } else false
 
                     if (!liveStarted) {
@@ -238,9 +247,56 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    private fun handleLiveVoiceUtterance(
+        transcript: String,
+        voiceProvider: ProviderProfileEntity,
+        apiKey: String,
+        voiceId: String
+    ) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return
+        val parsed = MultilingualNlu.parse(clean)
+        val isAction = when (parsed) {
+            is NluIntent.AppAutomation,
+            is NluIntent.SendMessage,
+            is NluIntent.OpenApp,
+            is NluIntent.CallContact,
+            is NluIntent.AiCallRequest,
+            is NluIntent.ToggleTorch,
+            is NluIntent.AdjustVolume,
+            is NluIntent.OpenSystemSetting,
+            is NluIntent.CreateTask,
+            is NluIntent.WebSearch,
+            is NluIntent.SelectReferent -> true
+            else -> false
+        }
+        if (!isAction) return
+
+        val ackText = when (parsed) {
+            is NluIntent.AppAutomation -> "Theek hai, ${parsed.appQuery} khol raha hoon."
+            is NluIntent.SendMessage -> "Theek hai, ${parsed.appQuery} par message bhej raha hoon."
+            is NluIntent.OpenApp -> "Theek hai, ${parsed.appQuery} khol raha hoon."
+            is NluIntent.CallContact -> "Theek hai, ${parsed.contactName} ko call laga raha hoon."
+            is NluIntent.AiCallRequest -> "Theek hai, ${parsed.contactName} ko call karne ke liye tayar hoon."
+            else -> "Theek hai, kar raha hoon."
+        }
+        speechController.stopLiveVoiceSession()
+        speechController.speak(
+            text = ackText,
+            voiceId = voiceId,
+            rate = settings.value.speechRate,
+            activeProvider = voiceProvider,
+            apiKey = apiKey
+        )
+        submitUserInput(clean, sourceMode = "VOICE")
+    }
+
     fun interruptAll() {
         activeGenerationJob?.cancel()
         activeGenerationJob = null
+        activeAutomationJob?.cancel()
+        activeAutomationJob = null
+        automationOrchestrator.cancelActiveFlow(stopService = false)
         _isGenerating.value = false
         _streamingPreview.value = ""
         speechController.interrupt()
@@ -419,18 +475,26 @@ $transcriptBlock
                         }
                     }
                     is NluIntent.AppAutomation -> {
+                        activeAutomationJob?.cancel()
+                        automationOrchestrator.cancelActiveFlow(stopService = false)
                         speechController.setState(SessionVisualState.EXECUTING)
-                        runUniversalAutomation(activeId, intent.appQuery, intent.goal, sourceMode)
+                        activeAutomationJob = viewModelScope.launch(crashGuard) {
+                            runUniversalAutomation(activeId, intent.appQuery, intent.goal, sourceMode)
+                        }
                     }
                     is NluIntent.SendMessage -> {
+                        activeAutomationJob?.cancel()
+                        automationOrchestrator.cancelActiveFlow(stopService = false)
                         speechController.setState(SessionVisualState.EXECUTING)
                         val s = settings.value
+                        val execMode = ExecutionMode.fromName(s.executionMode)
                         val res = automationOrchestrator.runSendMessageFlow(
                             appQuery = intent.appQuery,
                             contactName = intent.contactName,
                             messageText = intent.messageText,
                             autoSend = s.autoSendMessages,
-                            showOverlay = s.floatingOverlayEnabled
+                            showOverlay = s.floatingOverlayEnabled,
+                            executionMode = execMode
                         )
                         emitAssistantMessage(
                             activeId,
@@ -742,10 +806,14 @@ $transcriptBlock
         val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val plannerSys = """
 You are an Android UI Automation Agent controlling the foreground screen step-by-step.
+Each element in the screen JSON can have: "i" (index), "cls" (widget class), "text", "desc" (contentDescription), "id" (viewIdResourceName), "click", "edit", "scroll", "b" (bounds), and "pb" (clickable parent bounds).
+Top-right profile avatars, gear/Settings icons, and menu buttons often have empty "text" — match them via "desc", "id", or "pb" coordinates!
 Return ONLY ONE compact JSON object per step (no markdown fences):
 - {"action":"click","index":3,"text":"Install","label":"Tapping Install..."}
 - {"action":"type","index":2,"text":"Free Fire India","label":"Typing search..."}
 - {"action":"scroll","direction":"down","label":"Scrolling down..."}
+- {"action":"swipe","direction":"up","label":"Swiping up..."} (directions: up, down, left, right)
+- {"action":"scroll_until_found","text":"Play Protect","direction":"down","label":"Scrolling to Play Protect..."}
 - {"action":"press_enter","label":"Submitting search..."}
 - {"action":"press_back","label":"Going back..."}
 - {"action":"press_home","label":"Going home..."}
@@ -758,15 +826,18 @@ Return ONLY ONE compact JSON object per step (no markdown fences):
 Rules:
 - Use exact element index "i" from the provided screen JSON whenever available.
 - Always press_enter after typing into a search bar if results haven't loaded yet.
+- Use scroll_until_found for settings/menu items that may be below the fold (e.g., "Play Protect", "Privacy", "About").
 - If autoSend=false, ALWAYS return ask_user_confirm before tapping Send, Pay, Buy, or Delete.
-- Never repeat the exact same failed action more than twice; scroll or try a different node.
+- Never repeat the exact same failed action more than twice; scroll/swipe or try a different node.
 """.trimIndent()
 
+        val execMode = ExecutionMode.fromName(currentSettings.executionMode)
         val res = automationOrchestrator.runGoalFlow(
             appQuery = appQuery,
             goal = goal,
             autoSend = currentSettings.autoSendMessages,
             showOverlay = currentSettings.floatingOverlayEnabled,
+            executionMode = execMode,
             maxSteps = com.example.core.AppAutomationOrchestrator.DEFAULT_MAX_STEPS
         ) { effGoal, screenJson, history ->
             val userPrompt = buildString {

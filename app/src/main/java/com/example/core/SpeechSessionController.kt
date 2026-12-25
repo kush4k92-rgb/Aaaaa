@@ -141,6 +141,7 @@ class SpeechSessionController(private val context: Context) {
     private var activeUseFgs = false
     private var focusRequest: AudioFocusRequest? = null
     private var liveVoiceClient: GeminiLiveVoiceClient? = null
+    private var activeUserTranscriptListener: ((String) -> Unit)? = null
     internal var watchdogTimeoutMs: Long = WATCHDOG_TIMEOUT_MS
 
     @Volatile
@@ -335,7 +336,8 @@ class SpeechSessionController(private val context: Context) {
         provider: ProviderProfileEntity?,
         apiKey: String?,
         voiceId: String,
-        systemInstruction: String = "You are JARVIS 2.0, a calm, deeply experienced multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech."
+        systemInstruction: String = "You are JARVIS 2.0, a calm, deeply experienced multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech.",
+        onUserTranscript: ((String) -> Unit)? = null
     ): Boolean {
         val (effectiveProv, effectiveKey) = resolveEffectiveVoiceTarget(provider, apiKey)
         if (effectiveProv == null || effectiveKey.isNullOrBlank()) return false
@@ -345,6 +347,7 @@ class SpeechSessionController(private val context: Context) {
             (effectiveProv.protocol == "openai_compat" && modelLower.contains("realtime"))
         if (!isLive) return false
 
+        activeUserTranscriptListener = onUserTranscript
         stopPcmCaptureInternal()
         stopAudioPlayback()
         _lastError.value = null
@@ -357,10 +360,17 @@ class SpeechSessionController(private val context: Context) {
             onStateChanged = { status, isSpeaking, isError ->
                 mainHandler.post {
                     _ttsProgress.value = status
-                    _state.value = when {
+                    val mapped = when {
                         isError -> SessionVisualState.ERROR
                         isSpeaking -> SessionVisualState.SPEAKING
+                        status.startsWith("Thinking", ignoreCase = true) -> SessionVisualState.THINKING
                         else -> SessionVisualState.LISTENING
+                    }
+                    _state.value = mapped
+                    if (mapped == SessionVisualState.THINKING) {
+                        scheduleWatchdog(SessionVisualState.THINKING)
+                    } else {
+                        cancelWatchdog()
                     }
                     if (isError) {
                         _lastError.value = status
@@ -374,6 +384,15 @@ class SpeechSessionController(private val context: Context) {
             },
             onTranscript = { text ->
                 mainHandler.post { _partialTranscript.value = text }
+            },
+            onUserTranscript = { userText ->
+                mainHandler.post {
+                    _partialTranscript.value = userText
+                    activeUserTranscriptListener?.invoke(userText)
+                }
+            },
+            onAudioLevel = { level ->
+                _audioLevel.value = level
             }
         ).also { liveVoiceClient = it }
 
@@ -451,7 +470,7 @@ class SpeechSessionController(private val context: Context) {
         notifyStatusIfRunning("Listening...")
 
         recordJob = scope.launch {
-            val wavFile = recordPcmToWavWithVad(maxDurationMs = 25_000L, trailingSilenceMs = 1_300L)
+            val wavFile = recordPcmToWavWithVad(maxDurationMs = 25_000L, trailingSilenceMs = 1_050L)
             vadListeningActive = false
             if (wavFile == null) {
                 mainHandler.post {
@@ -1318,6 +1337,6 @@ class SpeechSessionController(private val context: Context) {
 
     companion object {
         const val SAMPLE_RATE_IN = 16000
-        const val WATCHDOG_TIMEOUT_MS = 12_000L
+        const val WATCHDOG_TIMEOUT_MS = 8_000L
     }
 }

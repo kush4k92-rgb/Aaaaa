@@ -13,12 +13,17 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 data class VendorPreset(
@@ -292,21 +297,36 @@ class AiProviderClient(
             isLoopbackBaseUrl(baseUrl)
     }
 
-    internal fun isVoiceCandidate(modelId: String): Boolean {
+    internal fun isLiveVoiceCandidate(modelId: String): Boolean {
         val l = modelId.lowercase()
-        return l.contains("native-audio") || l.contains("live") || l.contains("realtime") ||
-            l.contains("tts") || l.contains("audio") || l.contains("whisper") || l.contains("speech")
+        if (l.contains("tts") || l.contains("whisper") || l.contains("embed")) return false
+        return l.contains("native-audio") || l.contains("live") || l.contains("realtime")
     }
+
+    internal fun isTtsCandidate(modelId: String): Boolean {
+        val l = modelId.lowercase()
+        return l.contains("tts") || l.contains("speech")
+    }
+
+    internal fun isVoiceCandidate(modelId: String): Boolean =
+        isLiveVoiceCandidate(modelId) || isTtsCandidate(modelId)
 
     internal fun isImageCandidate(modelId: String): Boolean {
         val l = modelId.lowercase()
+        if (l.contains("flash-lite") || l.contains("embed") || l.contains("aqa") ||
+            l.contains("tts") || l.contains("audio") || l.contains("veo") || l.contains("video")
+        ) return false
         return l.contains("imagen") || l.contains("image-generation") || l.contains("gpt-image") ||
-            l.contains("image") || l.contains("flux") || l.contains("dall-e") ||
+            (l.contains("image") && !l.contains("vision")) || l.contains("flux") || l.contains("dall-e") ||
             l.contains("sdxl") || l.contains("stable-diffusion")
     }
 
     internal fun isVideoCandidate(modelId: String): Boolean {
         val l = modelId.lowercase()
+        if (l.contains("flash-lite") || l.contains("flash") && !l.contains("video") ||
+            l.contains("embed") || l.contains("tts") || l.contains("audio") ||
+            l.contains("imagen") || l.contains("text-")
+        ) return false
         return l.contains("veo") || l.contains("video") || l.contains("sora") ||
             l.contains("runway") || l.contains("kling") || l.contains("wan")
     }
@@ -371,8 +391,8 @@ class AiProviderClient(
                     .thenBy { it }
             )
 
-        val voice = normalized
-            .filter { isVoiceCandidate(it) }
+        val liveVoice = normalized
+            .filter { isLiveVoiceCandidate(it) }
             .sortedWith(
                 compareByDescending<String> { isFreeCandidate(it, baseUrl) }
                     .thenByDescending { voicePreferenceScore(it) }
@@ -397,10 +417,11 @@ class AiProviderClient(
 
         return ModelSlotClassification(
             chatCandidates = chat,
-            voiceCandidates = voice.ifEmpty {
+            // Strictly Live Audio bidirectional models (never assign TTS-only models to Live Voice slot)
+            voiceCandidates = liveVoice.ifEmpty {
                 when (protocol) {
-                    "gemini" -> listOf("gemini-2.5-flash-native-audio-latest", "gemini-2.5-flash-preview-tts")
-                    "openai_compat" -> listOf("gpt-4o-realtime-preview", "tts-1", "gpt-4o-mini-tts")
+                    "gemini" -> listOf("gemini-2.5-flash-native-audio-latest", "gemini-2.0-flash-live-001")
+                    "openai_compat" -> listOf("gpt-4o-realtime-preview")
                     else -> emptyList()
                 }
             },
@@ -471,22 +492,22 @@ class AiProviderClient(
             }
         }
 
-        // 2. Verify Voice/Live slot (strictly audio/live/realtime/TTS candidates; never save unverified IDs)
-        onProgress?.invoke("Verifying Voice / Live model...")
+        // 2. Verify Live Voice slot (strictly bidirectional Live Audio models via real WS/API handshake; NEVER TTS-only)
+        onProgress?.invoke("Verifying bidirectional Live Voice model...")
         val voiceCandidates = classified.voiceCandidates
-            .filter { isVoiceCandidate(it) }
+            .filter { isLiveVoiceCandidate(it) }
             .distinct()
             .take(5)
         var voiceResult = VerifiedSlotResult(
             modelId = "",
             verified = false,
             isFree = false,
-            detail = "No supported model on this API key"
+            detail = "No Live Voice model verified"
         )
         for (cand in voiceCandidates) {
             if (probeVoiceModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
                 val free = isFreeCandidate(cand, cleanBase)
-                voiceResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
+                voiceResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Live Free" else "Verified Live")
                 break
             }
         }
@@ -558,7 +579,19 @@ class AiProviderClient(
         apiKey: String?
     ): Boolean {
         if (!isImageCandidate(modelId)) return false
-        return probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
+        return if (protocol == "gemini") {
+            probeModelAccessMetadata(
+                http = http,
+                base = base,
+                protocol = protocol,
+                modelId = modelId,
+                apiKey = apiKey,
+                requireNotEmbedOnly = true,
+                requiredAnyGeminiMethod = setOf("predict", "generateimage")
+            )
+        } else {
+            probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
+        }
     }
 
     private fun probeVideoModel(
@@ -569,7 +602,19 @@ class AiProviderClient(
         apiKey: String?
     ): Boolean {
         if (!isVideoCandidate(modelId)) return false
-        return probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
+        return if (protocol == "gemini") {
+            probeModelAccessMetadata(
+                http = http,
+                base = base,
+                protocol = protocol,
+                modelId = modelId,
+                apiKey = apiKey,
+                requireNotEmbedOnly = true,
+                requiredAnyGeminiMethod = setOf("predictlongrunning", "generatevideo")
+            )
+        } else {
+            probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
+        }
     }
 
     private fun probeModelAccessMetadata(
@@ -676,56 +721,71 @@ class AiProviderClient(
         apiKey: String?
     ): Boolean = runCatching {
         val cleanModel = normalizeModelId(modelId, protocol)
+        if (!isLiveVoiceCandidate(cleanModel)) return@runCatching false
         when (protocol) {
-            "gemini" -> {
-                val lower = cleanModel.lowercase()
-                if (lower.contains("native-audio") || lower.contains("live")) {
-                    probeModelAccessMetadata(
-                        http = http,
-                        base = base,
-                        protocol = protocol,
-                        modelId = cleanModel,
-                        apiKey = apiKey,
-                        requireNotEmbedOnly = true,
-                        requiredAnyGeminiMethod = setOf("bidigeneratecontent", "generatecontent")
-                    )
-                } else {
-                    val body = JSONObject()
-                        .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "Hi")))))
-                        .put(
-                            "generationConfig",
-                            JSONObject()
-                                .put("responseModalities", JSONArray().put("AUDIO"))
-                                .put(
-                                    "speechConfig",
-                                    JSONObject().put(
-                                        "voiceConfig",
-                                        JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", "Kore"))
-                                    )
-                                )
-                        )
-                    val req = Request.Builder().url("$base/models/$cleanModel:generateContent?key=${apiKey.orEmpty()}")
-                        .post(body.toString().toRequestBody(jsonMedia)).build()
-                    http.newCall(req).execute().use { it.code == 200 }
-                }
-            }
-            "openai_compat" -> {
-                if (cleanModel.lowercase().contains("realtime")) {
-                    probeModelAccessMetadata(http, base, protocol, cleanModel, apiKey)
-                } else {
-                    val body = JSONObject()
-                        .put("model", cleanModel)
-                        .put("input", "Hi")
-                        .put("voice", "nova")
-                    val req = Request.Builder().url("$base/audio/speech")
-                        .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
-                        .post(body.toString().toRequestBody(jsonMedia)).build()
-                    http.newCall(req).execute().use { it.code == 200 }
-                }
-            }
+            "gemini" -> probeGeminiLiveWebSocketHandshake(http, cleanModel, apiKey.orEmpty())
+            "openai_compat" -> probeModelAccessMetadata(http, base, protocol, cleanModel, apiKey)
             else -> false
         }
     }.getOrDefault(false)
+
+    /**
+     * Real bidirectional Gemini Live WebSocket handshake probe.
+     * Returns true ONLY if the server replies with `setupComplete` within 6 seconds.
+     */
+    private fun probeGeminiLiveWebSocketHandshake(
+        http: OkHttpClient,
+        modelId: String,
+        apiKey: String
+    ): Boolean {
+        if (apiKey.isBlank()) return false
+        val fullModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
+        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
+        val latch = CountDownLatch(1)
+        val verified = AtomicBoolean(false)
+        val wsClient = http.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+        val req = Request.Builder().url(url).build()
+        val ws = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val setup = JSONObject().put(
+                    "setup",
+                    JSONObject()
+                        .put("model", fullModel)
+                        .put(
+                            "generationConfig",
+                            JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
+                        )
+                )
+                webSocket.send(setup.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val root = runCatching { JSONObject(text) }.getOrNull()
+                if (root != null && root.has("setupComplete")) {
+                    verified.set(true)
+                    latch.countDown()
+                    webSocket.close(1000, "Probe complete")
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                latch.countDown()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                latch.countDown()
+            }
+        })
+        return try {
+            latch.await(6, TimeUnit.SECONDS)
+            verified.get()
+        } finally {
+            runCatching { ws.close(1000, "Probe done") }
+        }
+    }
 
     internal fun normalizeBaseUrl(raw: String): String {
         return raw.trim()

@@ -28,7 +28,8 @@ data class UiNodeSnapshot(
     val clickable: Boolean,
     val editable: Boolean,
     val scrollable: Boolean = false,
-    val bounds: Rect
+    val bounds: Rect,
+    val parentClickableBounds: Rect? = null
 )
 
 /**
@@ -110,7 +111,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     /**
      * Compact indexed JSON tree of interactive elements for LLM Observe -> Plan -> Act loops.
      */
-    fun captureIndexedScreenJson(maxNodes: Int = 65): String {
+    fun captureIndexedScreenJson(maxNodes: Int = 75): String {
         val nodes = captureScreenNodes(maxNodes)
         val pkg = currentWindowPackage()
         val arr = JSONArray()
@@ -120,10 +121,16 @@ class JarvisAccessibilityService : AccessibilityService() {
                 .put("cls", n.className.substringAfterLast('.'))
             if (n.text.isNotBlank()) obj.put("text", n.text.take(90))
             if (n.contentDescription.isNotBlank()) obj.put("desc", n.contentDescription.take(90))
+            val shortId = n.viewId.substringAfterLast('/')
+            if (shortId.isNotBlank()) obj.put("id", shortId.take(48))
             if (n.clickable) obj.put("click", true)
             if (n.editable) obj.put("edit", true)
             if (n.scrollable) obj.put("scroll", true)
             obj.put("b", "${n.bounds.left},${n.bounds.top},${n.bounds.right},${n.bounds.bottom}")
+            val pb = n.parentClickableBounds
+            if (!n.clickable && pb != null && pb.width() > 0 && pb.height() > 0) {
+                obj.put("pb", "${pb.left},${pb.top},${pb.right},${pb.bottom}")
+            }
             arr.put(obj)
         }
         return JSONObject()
@@ -278,7 +285,29 @@ class JarvisAccessibilityService : AccessibilityService() {
                 if (ok) return true
             }
         }
-        return swipeByDirection(dir)
+        return swipeDirection(dir)
+    }
+
+    fun swipeDirection(dir: String): Boolean = swipeByDirection(dir.trim().lowercase())
+
+    suspend fun scrollUntilFound(query: String, direction: String = "down", maxSwipes: Int = 8): Boolean {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) return false
+        for (attempt in 0..maxSwipes) {
+            val nodes = captureScreenNodes(maxNodes = 80)
+            val hit = nodes.any { n ->
+                n.text.lowercase().contains(needle) ||
+                    n.contentDescription.lowercase().contains(needle) ||
+                    n.viewId.substringAfterLast('/').lowercase().contains(needle)
+            }
+            if (hit) return true
+            if (attempt < maxSwipes) {
+                val scrolled = scroll(direction)
+                if (!scrolled) swipeDirection(direction)
+                delay(550L)
+            }
+        }
+        return false
     }
 
     private fun swipeByDirection(dir: String): Boolean {
@@ -372,13 +401,32 @@ class JarvisAccessibilityService : AccessibilityService() {
         val directOk = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
         if (directOk) return true
 
-        // Gesture tap fallback for custom-drawn buttons / Compose nodes / Play Store cards
+        // Gesture tap fallback for custom-drawn buttons / Compose nodes / top-right profile avatars / gear icons
         val rect = Rect()
         node.getBoundsInScreen(rect)
         if (rect.width() > 0 && rect.height() > 0) {
             return tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
         }
+        val parentBounds = findClickableParentBounds(node)
+        if (parentBounds != null && parentBounds.width() > 0 && parentBounds.height() > 0) {
+            return tapAtCoordinates(parentBounds.exactCenterX(), parentBounds.exactCenterY())
+        }
         return false
+    }
+
+    private fun findClickableParentBounds(node: AccessibilityNodeInfo): Rect? {
+        var parent = node.parent
+        var depth = 0
+        while (parent != null && depth < 5) {
+            if (parent.isClickable) {
+                val r = Rect()
+                parent.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) return r
+            }
+            parent = parent.parent
+            depth++
+        }
+        return null
     }
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
@@ -401,10 +449,12 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (node == null || out.size >= maxNodes) return
         val text = node.text?.toString().orEmpty().trim()
         val desc = node.contentDescription?.toString().orEmpty().trim()
-        if (text.isNotBlank() || desc.isNotBlank() || node.isEditable || node.isClickable || node.isScrollable) {
+        val hasId = !node.viewIdResourceName.isNullOrBlank()
+        if (text.isNotBlank() || desc.isNotBlank() || node.isEditable || node.isClickable || node.isScrollable || (hasId && node.isFocusable)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (rect.width() > 0 && rect.height() > 0) {
+                val parentBounds = if (!node.isClickable) findClickableParentBounds(node) else null
                 val idx = out.size
                 out.add(
                     UiNodeSnapshot(
@@ -416,7 +466,8 @@ class JarvisAccessibilityService : AccessibilityService() {
                         clickable = node.isClickable,
                         editable = node.isEditable,
                         scrollable = node.isScrollable,
-                        bounds = rect
+                        bounds = rect,
+                        parentClickableBounds = parentBounds
                     )
                 )
                 map[idx] = node

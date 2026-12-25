@@ -236,6 +236,7 @@ fun JarvisNavGraph(
                 initialTab = toolsInitialTab,
                 floatingOverlayEnabled = settings.floatingOverlayEnabled,
                 autoSendMessages = settings.autoSendMessages,
+                executionMode = settings.executionMode,
                 onRefreshApps = { workspaceVm.refreshInstalledApps() },
                 onLaunchApp = { workspaceVm.launchApp(it) },
                 onToggleTorch = { workspaceVm.toggleTorch() },
@@ -247,6 +248,9 @@ fun JarvisNavGraph(
                 },
                 onToggleAutoSend = { enabled ->
                     settingsVm.updateSettings { it.copy(autoSendMessages = enabled) }
+                },
+                onSelectExecutionMode = { mode ->
+                    settingsVm.updateSettings { it.copy(executionMode = mode) }
                 },
                 onOpenPermissions = { navigateSingleTop(JarvisRoutes.PERMISSIONS) },
                 onBack = { navController.popBackStack() }

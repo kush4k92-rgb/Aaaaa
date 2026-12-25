@@ -26,15 +26,20 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+import kotlin.math.sqrt
+
 /**
  * Real bidirectional Native Live Audio WebSocket client for Gemini Live (BidiGenerateContent)
  * and OpenAI Realtime API.
- * Streams 16kHz PCM16 microphone input (with hardware AcousticEchoCanceler when available)
+ * Streams 16kHz PCM16 microphone input (with hardware AcousticEchoCanceler when available),
+ * runs RMS-based VAD with 1050ms end-of-speech silence commit so turns never hang on LISTENING,
  * and plays 24kHz PCM16 audio responses directly via AudioTrack with barge-in interrupt support.
  */
 class GeminiLiveVoiceClient(
     private val onStateChanged: (status: String, isSpeaking: Boolean, isError: Boolean) -> Unit,
-    private val onTranscript: (text: String) -> Unit
+    private val onTranscript: (text: String) -> Unit,
+    private val onUserTranscript: ((text: String) -> Unit)? = null,
+    private val onAudioLevel: ((Float) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = OkHttpClient.Builder()
@@ -48,9 +53,12 @@ class GeminiLiveVoiceClient(
     private var audioTrack: AudioTrack? = null
     private var captureJob: Job? = null
     private var reconnectJob: Job? = null
+    private var thinkingWatchdogJob: Job? = null
     private val running = AtomicBoolean(false)
     private val userStopped = AtomicBoolean(false)
+    private val awaitingResponse = AtomicBoolean(false)
     private val retryCount = AtomicInteger(0)
+    private val userTranscriptBuffer = StringBuilder()
 
     private var lastConnectAction: (() -> Unit)? = null
 
@@ -64,9 +72,47 @@ class GeminiLiveVoiceClient(
     ) {
         stop()
         userStopped.set(false)
+        awaitingResponse.set(false)
         retryCount.set(0)
+        synchronized(userTranscriptBuffer) { userTranscriptBuffer.clear() }
         lastConnectAction = { connectGeminiLive(modelId, apiKey, voiceName, systemInstruction) }
         connectGeminiLive(modelId, apiKey, voiceName, systemInstruction)
+    }
+
+    private fun scheduleThinkingWatchdog() {
+        thinkingWatchdogJob?.cancel()
+        thinkingWatchdogJob = scope.launch {
+            delay(THINKING_WATCHDOG_MS)
+            if (running.get() && awaitingResponse.get()) {
+                awaitingResponse.set(false)
+                onStateChanged("Listening...", false, false)
+            }
+        }
+    }
+
+    private fun cancelThinkingWatchdog() {
+        thinkingWatchdogJob?.cancel()
+        thinkingWatchdogJob = null
+        awaitingResponse.set(false)
+    }
+
+    private fun emitUserTranscriptIfReady(rawChunk: String? = null, flush: Boolean = false) {
+        val emitText = synchronized(userTranscriptBuffer) {
+            if (!rawChunk.isNullOrBlank()) {
+                if (userTranscriptBuffer.isNotEmpty() && !userTranscriptBuffer.endsWith(" ") && !rawChunk.startsWith(" ")) {
+                    userTranscriptBuffer.append(' ')
+                }
+                userTranscriptBuffer.append(rawChunk.trim())
+            }
+            if (flush && userTranscriptBuffer.isNotBlank()) {
+                val out = userTranscriptBuffer.toString().trim()
+                userTranscriptBuffer.clear()
+                out
+            } else null
+        }
+        if (!emitText.isNullOrBlank()) {
+            onUserTranscript?.invoke(emitText)
+        }
     }
 
     private fun connectGeminiLive(
@@ -104,6 +150,7 @@ class GeminiLiveVoiceClient(
                                     )
                                 )
                         )
+                        .put("inputAudioTranscription", JSONObject())
                         .put(
                             "systemInstruction",
                             JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
@@ -111,21 +158,36 @@ class GeminiLiveVoiceClient(
                 )
                 webSocket.send(setup.toString())
                 initPlaybackTrack()
-                startMicStreaming { pcmChunk ->
-                    val b64 = Base64.encodeToString(pcmChunk, Base64.NO_WRAP)
-                    val msg = JSONObject().put(
-                        "realtimeInput",
-                        JSONObject().put(
-                            "mediaChunks",
-                            JSONArray().put(
-                                JSONObject()
-                                    .put("mimeType", "audio/pcm;rate=16000")
-                                    .put("data", b64)
+                startMicStreaming(
+                    onPcmChunk = { pcmChunk ->
+                        val b64 = Base64.encodeToString(pcmChunk, Base64.NO_WRAP)
+                        val msg = JSONObject().put(
+                            "realtimeInput",
+                            JSONObject().put(
+                                "mediaChunks",
+                                JSONArray().put(
+                                    JSONObject()
+                                        .put("mimeType", "audio/pcm;rate=16000")
+                                        .put("data", b64)
+                                )
                             )
                         )
-                    )
-                    webSocket.send(msg.toString())
-                }
+                        webSocket.send(msg.toString())
+                    },
+                    onEndOfSpeech = {
+                        awaitingResponse.set(true)
+                        onStateChanged("Thinking...", false, false)
+                        scheduleThinkingWatchdog()
+                        runCatching {
+                            webSocket.send(
+                                JSONObject().put(
+                                    "clientContent",
+                                    JSONObject().put("turnComplete", true)
+                                ).toString()
+                            )
+                        }
+                    }
+                )
                 onStateChanged("Live Audio Connected", false, false)
             }
 
@@ -133,11 +195,18 @@ class GeminiLiveVoiceClient(
                 val root = runCatching { JSONObject(text) }.getOrNull() ?: return
                 val serverContent = root.optJSONObject("serverContent") ?: return
                 if (serverContent.optBoolean("interrupted", false)) {
+                    cancelThinkingWatchdog()
                     flushPlayback()
                     onStateChanged("Listening...", false, false)
                 }
+                val inputTx = serverContent.optJSONObject("inputTranscription")?.optString("text").orEmpty()
+                if (inputTx.isNotBlank()) {
+                    onTranscript(inputTx)
+                    emitUserTranscriptIfReady(inputTx, flush = false)
+                }
                 val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
                 if (parts != null) {
+                    emitUserTranscriptIfReady(flush = true)
                     for (i in 0 until parts.length()) {
                         val part = parts.optJSONObject(i) ?: continue
                         val partText = part.optString("text")
@@ -145,17 +214,21 @@ class GeminiLiveVoiceClient(
                         val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
                         val data = inline?.optString("data").orEmpty()
                         if (data.isNotBlank()) {
+                            cancelThinkingWatchdog()
                             onStateChanged("Speaking...", true, false)
                             writePcm24k(Base64.decode(data, Base64.DEFAULT))
                         }
                     }
                 }
                 if (serverContent.optBoolean("turnComplete", false)) {
+                    cancelThinkingWatchdog()
+                    emitUserTranscriptIfReady(flush = true)
                     onStateChanged("Listening...", false, false)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                cancelThinkingWatchdog()
                 val code = response?.code
                 if (running.get() && !userStopped.get()) {
                     if (isFatalHttpCode(code)) {
@@ -171,6 +244,7 @@ class GeminiLiveVoiceClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                cancelThinkingWatchdog()
                 val abnormal = code != 1000 && code != 1001
                 if (abnormal && !userStopped.get() && running.get() && scheduleTransientReconnect("Live Audio")) {
                     return
@@ -189,7 +263,9 @@ class GeminiLiveVoiceClient(
     ) {
         stop()
         userStopped.set(false)
+        awaitingResponse.set(false)
         retryCount.set(0)
+        synchronized(userTranscriptBuffer) { userTranscriptBuffer.clear() }
         lastConnectAction = { connectOpenAiRealtime(modelId, apiKey, voiceName) }
         connectOpenAiRealtime(modelId, apiKey, voiceName)
     }
@@ -220,27 +296,47 @@ class GeminiLiveVoiceClient(
                             .put("voice", voiceName)
                             .put("input_audio_format", "pcm16")
                             .put("output_audio_format", "pcm16")
+                            .put("input_audio_transcription", JSONObject().put("model", "whisper-1"))
                     )
                 webSocket.send(cfg.toString())
                 initPlaybackTrack()
-                startMicStreaming { pcmChunk ->
-                    val b64 = Base64.encodeToString(pcmChunk, Base64.NO_WRAP)
-                    webSocket.send(
-                        JSONObject()
-                            .put("type", "input_audio_buffer.append")
-                            .put("audio", b64)
-                            .toString()
-                    )
-                }
+                startMicStreaming(
+                    onPcmChunk = { pcmChunk ->
+                        val b64 = Base64.encodeToString(pcmChunk, Base64.NO_WRAP)
+                        webSocket.send(
+                            JSONObject()
+                                .put("type", "input_audio_buffer.append")
+                                .put("audio", b64)
+                                .toString()
+                        )
+                    },
+                    onEndOfSpeech = {
+                        awaitingResponse.set(true)
+                        onStateChanged("Thinking...", false, false)
+                        scheduleThinkingWatchdog()
+                        runCatching {
+                            webSocket.send(JSONObject().put("type", "input_audio_buffer.commit").toString())
+                            webSocket.send(JSONObject().put("type", "response.create").toString())
+                        }
+                    }
+                )
                 onStateChanged("Realtime Connected", false, false)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val ev = runCatching { JSONObject(text) }.getOrNull() ?: return
                 when (ev.optString("type")) {
+                    "conversation.item.input_audio_transcription.completed" -> {
+                        val userTx = ev.optString("transcript").trim()
+                        if (userTx.isNotBlank()) {
+                            onTranscript(userTx)
+                            onUserTranscript?.invoke(userTx)
+                        }
+                    }
                     "response.audio.delta" -> {
                         val delta = ev.optString("delta")
                         if (delta.isNotBlank()) {
+                            cancelThinkingWatchdog()
                             onStateChanged("Speaking...", true, false)
                             writePcm24k(Base64.decode(delta, Base64.DEFAULT))
                         }
@@ -250,15 +346,23 @@ class GeminiLiveVoiceClient(
                         if (t.isNotBlank()) onTranscript(t)
                     }
                     "input_audio_buffer.speech_started" -> {
+                        cancelThinkingWatchdog()
                         flushPlayback()
                         onStateChanged("Listening...", false, false)
                     }
-                    "response.done" -> onStateChanged("Listening...", false, false)
-                    "error" -> onStateChanged("Realtime error: ${ev.optJSONObject("error")?.optString("message").orEmpty()}", false, true)
+                    "response.done" -> {
+                        cancelThinkingWatchdog()
+                        onStateChanged("Listening...", false, false)
+                    }
+                    "error" -> {
+                        cancelThinkingWatchdog()
+                        onStateChanged("Realtime error: ${ev.optJSONObject("error")?.optString("message").orEmpty()}", false, true)
+                    }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                cancelThinkingWatchdog()
                 val code = response?.code
                 if (running.get() && !userStopped.get()) {
                     if (isFatalHttpCode(code)) {
@@ -274,6 +378,7 @@ class GeminiLiveVoiceClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                cancelThinkingWatchdog()
                 val abnormal = code != 1000 && code != 1001
                 if (abnormal && !userStopped.get() && running.get() && scheduleTransientReconnect("Realtime")) {
                     return
@@ -305,6 +410,7 @@ class GeminiLiveVoiceClient(
     }
 
     fun bargeInInterrupt() {
+        cancelThinkingWatchdog()
         flushPlayback()
         runCatching {
             webSocket?.send(JSONObject().put("type", "response.cancel").toString())
@@ -312,7 +418,10 @@ class GeminiLiveVoiceClient(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startMicStreaming(onPcmChunk: (ByteArray) -> Unit) {
+    private fun startMicStreaming(
+        onPcmChunk: (ByteArray) -> Unit,
+        onEndOfSpeech: () -> Unit
+    ) {
         val sampleRate = 16000
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -348,10 +457,31 @@ class GeminiLiveVoiceClient(
 
         captureJob = scope.launch {
             val buffer = ByteArray(3200) // ~100ms of 16kHz PCM16
+            var speechActive = false
+            var speechStartedAtMs = 0L
+            var lastSpeechAtMs = 0L
+
             while (isActive && running.get()) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
-                    onPcmChunk(buffer.copyOf(read))
+                    val chunk = buffer.copyOf(read)
+                    val level = computeNormalizedRms(chunk, read)
+                    onAudioLevel?.invoke(level)
+                    onPcmChunk(chunk)
+
+                    val now = System.currentTimeMillis()
+                    if (level >= SPEECH_RMS_THRESHOLD) {
+                        if (!speechActive) {
+                            speechActive = true
+                            speechStartedAtMs = now
+                            cancelThinkingWatchdog()
+                            onStateChanged("Listening...", false, false)
+                        }
+                        lastSpeechAtMs = now
+                    } else if (shouldCommitEndOfTurn(speechActive, speechStartedAtMs, lastSpeechAtMs, now)) {
+                        speechActive = false
+                        onEndOfSpeech()
+                    }
                 }
             }
         }
@@ -403,6 +533,7 @@ class GeminiLiveVoiceClient(
     private fun releaseAudio() {
         captureJob?.cancel()
         captureJob = null
+        onAudioLevel?.invoke(0f)
         runCatching { echoCanceler?.release() }
         echoCanceler = null
         runCatching {
@@ -421,9 +552,11 @@ class GeminiLiveVoiceClient(
     fun stop() {
         userStopped.set(true)
         running.set(false)
+        cancelThinkingWatchdog()
         reconnectJob?.cancel()
         reconnectJob = null
         lastConnectAction = null
+        synchronized(userTranscriptBuffer) { userTranscriptBuffer.clear() }
         runCatching { webSocket?.close(1000, "User stopped") }
         webSocket = null
         releaseAudio()
@@ -431,5 +564,40 @@ class GeminiLiveVoiceClient(
 
     companion object {
         private const val MAX_RETRIES = 2
+        const val SPEECH_RMS_THRESHOLD = 0.08f
+        const val SILENCE_COMMIT_MS = 1050L
+        const val MIN_SPEECH_MS = 250L
+        const val THINKING_WATCHDOG_MS = 8_000L
+
+        internal fun computeNormalizedRms(pcm16: ByteArray, length: Int): Float {
+            val sampleCount = length / 2
+            if (sampleCount <= 0) return 0f
+            var sumSq = 0.0
+            var i = 0
+            while (i + 1 < length) {
+                val lo = pcm16[i].toInt() and 0xFF
+                val hi = pcm16[i + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val norm = sample / 32768.0
+                sumSq += norm * norm
+                i += 2
+            }
+            val rms = sqrt(sumSq / sampleCount)
+            return (rms * 4.5).toFloat().coerceIn(0f, 1f)
+        }
+
+        internal fun shouldCommitEndOfTurn(
+            speechActive: Boolean,
+            speechStartedAtMs: Long,
+            lastSpeechAtMs: Long,
+            nowMs: Long,
+            silenceCommitMs: Long = SILENCE_COMMIT_MS,
+            minSpeechMs: Long = MIN_SPEECH_MS
+        ): Boolean {
+            if (!speechActive) return false
+            val spokeFor = lastSpeechAtMs - speechStartedAtMs
+            val silentFor = nowMs - lastSpeechAtMs
+            return spokeFor >= minSpeechMs && silentFor >= silenceCommitMs
+        }
     }
 }

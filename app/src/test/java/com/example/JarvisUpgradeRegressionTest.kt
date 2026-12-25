@@ -41,6 +41,7 @@ class JarvisUpgradeRegressionTest {
         val raw = listOf(
             "models/gemini-2.5-pro",
             "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-native-audio-latest",
             "models/gemini-2.5-flash-preview-tts",
             "models/imagen-3.0-generate-002",
             "models/veo-2.0-generate-001",
@@ -49,7 +50,8 @@ class JarvisUpgradeRegressionTest {
         )
         val classified = client.classifyModels(raw, protocol = "gemini")
         assertTrue("Expected free/flash chat model first: ${classified.chatCandidates}", classified.chatCandidates.first().contains("flash") || classified.chatCandidates.first().contains(":free"))
-        assertTrue("Expected voice/tts candidate: ${classified.voiceCandidates}", classified.voiceCandidates.first().contains("tts"))
+        assertTrue("Expected native-audio live candidate: ${classified.voiceCandidates}", classified.voiceCandidates.first().contains("native-audio"))
+        assertTrue("TTS-only models must NEVER enter Live Voice slot", classified.voiceCandidates.none { it.contains("tts") })
         assertEquals("imagen-3.0-generate-002", classified.imageCandidates.first())
         assertEquals("veo-2.0-generate-001", classified.videoCandidates.first())
         assertTrue(classified.chatCandidates.none { it.startsWith("models/") })

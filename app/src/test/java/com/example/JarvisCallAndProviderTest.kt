@@ -145,4 +145,57 @@ class JarvisCallAndProviderTest {
         assertTrue(controller.audioApiReady.value)
         controller.release()
     }
+
+    @Test
+    fun `live voice filter excludes tts and image video filters reject text models`() {
+        val ai = com.example.core.AiProviderClient()
+        assertTrue(ai.isLiveVoiceCandidate("gemini-2.5-flash-native-audio-latest"))
+        assertTrue(ai.isLiveVoiceCandidate("gemini-2.0-flash-live-001"))
+        assertTrue(ai.isLiveVoiceCandidate("gpt-4o-realtime-preview"))
+        assertTrue(!ai.isLiveVoiceCandidate("gemini-2.5-flash-preview-tts"))
+        assertTrue(!ai.isLiveVoiceCandidate("tts-1"))
+        assertTrue(!ai.isLiveVoiceCandidate("whisper-1"))
+
+        assertTrue(!ai.isImageCandidate("gemini-2.5-flash-lite"))
+        assertTrue(!ai.isVideoCandidate("gemini-2.5-flash-lite"))
+        assertTrue(!ai.isVideoCandidate("gemini-2.5-flash"))
+        assertTrue(ai.isImageCandidate("imagen-3.0-generate-002"))
+        assertTrue(ai.isVideoCandidate("veo-2.0-generate-001"))
+    }
+
+    @Test
+    fun `execution mode delays and voice watchdog match spec`() {
+        assertEquals(1500L, com.example.data.prefs.ExecutionMode.SLOW.stepDelayMs)
+        assertEquals(350L, com.example.data.prefs.ExecutionMode.FAST.stepDelayMs)
+        assertEquals(550L, com.example.data.prefs.ExecutionMode.BACKGROUND.stepDelayMs)
+        assertEquals(8_000L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
+        assertEquals(1050L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
+    }
+
+    @Test
+    fun `vad silence commit fires after 1050ms trailing silence and ignores brief noise`() {
+        val commit = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
+            speechActive = true,
+            speechStartedAtMs = 1_000L,
+            lastSpeechAtMs = 1_600L,
+            nowMs = 2_700L
+        )
+        assertTrue("Expected end-of-turn commit after 1100ms silence", commit)
+
+        val tooSoon = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
+            speechActive = true,
+            speechStartedAtMs = 1_000L,
+            lastSpeechAtMs = 1_600L,
+            nowMs = 2_100L
+        )
+        assertTrue("Should not commit after only 500ms silence", !tooSoon)
+
+        val blip = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
+            speechActive = true,
+            speechStartedAtMs = 1_000L,
+            lastSpeechAtMs = 1_100L,
+            nowMs = 2_500L
+        )
+        assertTrue("Should ignore brief 100ms mic blip", !blip)
+    }
 }

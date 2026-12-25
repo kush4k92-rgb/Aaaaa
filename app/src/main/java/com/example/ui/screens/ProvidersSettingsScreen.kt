@@ -795,50 +795,59 @@ fun ProvidersSettingsScreen(
                         }
                     }
 
-                    CapabilitySlotTwoRowCard(
-                        slotLabel = "Chat / Vision",
-                        selectedModel = settings.chatModelId.ifBlank { modelId },
-                        verified = settings.chatModelVerified,
-                        isFree = settings.chatModelFree,
-                        hasFetchedModels = allKnownModels.isNotEmpty(),
-                        testTag = "slot_chat_model_input",
-                        onClick = {
-                            activeModelSheet = ActiveModelSheet(
-                                slotKey = "chat",
-                                title = "Chat / Vision Model",
-                                selectedModel = settings.chatModelId.ifBlank { modelId },
-                                verified = settings.chatModelVerified,
-                                onSelect = { picked ->
-                                    val clean = stripModelsPrefix(picked)
-                                    modelId = clean
-                                    onSelectCapabilitySlot("chat", clean)
-                                }
+                    // Compact read-only status pill for auto-managed Chat, Vision & Live Voice
+                    val autoReady = settings.chatModelVerified || settings.voiceModelVerified
+                    val pillColor = if (autoReady) colors.success else colors.warning
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(pillColor.copy(alpha = 0.12f))
+                            .border(1.dp, pillColor.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("auto_managed_models_pill"),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(pillColor)
+                            )
+                            Text(
+                                text = if (autoReady) {
+                                    "Auto-Managed: Chat, Vision & Live Voice (Active)"
+                                } else {
+                                    "Auto-Managed: Chat, Vision & Live Voice (Verify key)"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    )
+                        val chatTag = if (settings.chatModelVerified && settings.chatModelId.isNotBlank()) {
+                            "Chat: ${stripModelsPrefix(settings.chatModelId)}"
+                        } else "Chat: pending"
+                        val voiceTag = if (settings.voiceModelVerified && settings.voiceLiveModelId.isNotBlank()) {
+                            "Voice: ${stripModelsPrefix(settings.voiceLiveModelId)}"
+                        } else "Voice: pending"
+                        Text(
+                            text = "$chatTag • $voiceTag",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                            color = colors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
                     CapabilitySlotTwoRowCard(
-                        slotLabel = "Voice / Live",
-                        selectedModel = settings.voiceLiveModelId,
-                        verified = settings.voiceModelVerified,
-                        isFree = settings.voiceModelFree,
-                        hasFetchedModels = allKnownModels.isNotEmpty(),
-                        testTag = "slot_voice_model_input",
-                        onClick = {
-                            activeModelSheet = ActiveModelSheet(
-                                slotKey = "voice",
-                                title = "Voice / Live Model",
-                                selectedModel = settings.voiceLiveModelId,
-                                verified = settings.voiceModelVerified,
-                                onSelect = { picked ->
-                                    onSelectCapabilitySlot("voice", stripModelsPrefix(picked))
-                                }
-                            )
-                        }
-                    )
-
-                    CapabilitySlotTwoRowCard(
-                        slotLabel = "Image",
+                        slotLabel = "Image Generation Model",
                         selectedModel = settings.imageModelId,
                         verified = settings.imageModelVerified,
                         isFree = settings.imageModelFree,
@@ -858,7 +867,7 @@ fun ProvidersSettingsScreen(
                     )
 
                     CapabilitySlotTwoRowCard(
-                        slotLabel = "Video",
+                        slotLabel = "Video Generation Model",
                         selectedModel = settings.videoModelId,
                         verified = settings.videoModelVerified,
                         isFree = settings.videoModelFree,
@@ -1057,11 +1066,12 @@ private fun CapabilitySlotTwoRowCard(
                     )
                 }
             }
-            if (verified && rawClean.isNotBlank()) {
+            if (rawClean.isNotBlank()) {
+                val badgeColor = if (verified) colors.success else colors.warning
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(colors.success.copy(alpha = 0.18f))
+                        .background(badgeColor.copy(alpha = 0.16f))
                         .padding(horizontal = 6.dp, vertical = 1.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1070,12 +1080,12 @@ private fun CapabilitySlotTwoRowCard(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(colors.success)
+                            .background(badgeColor)
                     )
                     Text(
-                        text = "Verified",
+                        text = if (verified) "Verified" else "Unsupported",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                        color = colors.success,
+                        color = badgeColor,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         softWrap = false
@@ -1540,19 +1550,21 @@ private fun stripModelsPrefix(raw: String): String {
 
 private fun isVoiceSlotModel(m: String): Boolean {
     val l = m.lowercase()
-    return l.contains("native-audio") || l.contains("live") || l.contains("realtime") ||
-        l.contains("tts") || l.contains("audio") || l.contains("speech") || l.contains("whisper")
+    if (l.contains("tts") || l.contains("whisper")) return false
+    return l.contains("native-audio") || l.contains("live") || l.contains("realtime")
 }
 
 private fun isImageSlotModel(m: String): Boolean {
     val l = m.lowercase()
+    if (l.contains("flash-lite") || l.contains("embed") || l.contains("tts") || l.contains("veo") || l.contains("video")) return false
     return l.contains("imagen") || l.contains("image-generation") || l.contains("gpt-image") ||
-        l.contains("image") || l.contains("flux") || l.contains("dall-e") ||
+        (l.contains("image") && !l.contains("vision")) || l.contains("flux") || l.contains("dall-e") ||
         l.contains("sdxl") || l.contains("stable-diffusion")
 }
 
 private fun isVideoSlotModel(m: String): Boolean {
     val l = m.lowercase()
+    if (l.contains("flash-lite") || (l.contains("flash") && !l.contains("video")) || l.contains("embed") || l.contains("imagen")) return false
     return l.contains("veo") || l.contains("video") || l.contains("sora") ||
         l.contains("kling") || l.contains("runway") || l.contains("wan")
 }

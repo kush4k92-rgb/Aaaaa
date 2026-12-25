@@ -352,12 +352,34 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(crashGuard) {
             val clean = modelId.trim()
             if (clean.isEmpty()) return@launch
+            val isVerifiedCandidate = when (slot) {
+                "image" -> aiClient.isImageCandidate(clean)
+                "video" -> aiClient.isVideoCandidate(clean)
+                "voice" -> aiClient.isLiveVoiceCandidate(clean)
+                else -> aiClient.isChatCandidate(clean)
+            }
             settingsStore.update { cur ->
                 when (slot) {
-                    "chat" -> cur.copy(chatModelId = clean, chatModelFree = aiClient.isFreeCandidate(clean))
-                    "voice" -> cur.copy(voiceLiveModelId = clean, voiceModelFree = aiClient.isFreeCandidate(clean))
-                    "image" -> cur.copy(imageModelId = clean, imageModelFree = aiClient.isFreeCandidate(clean))
-                    "video" -> cur.copy(videoModelId = clean, videoModelFree = aiClient.isFreeCandidate(clean))
+                    "chat" -> cur.copy(
+                        chatModelId = clean,
+                        chatModelFree = aiClient.isFreeCandidate(clean),
+                        chatModelVerified = cur.chatModelVerified && cur.chatModelId == clean
+                    )
+                    "voice" -> cur.copy(
+                        voiceLiveModelId = clean,
+                        voiceModelFree = aiClient.isFreeCandidate(clean),
+                        voiceModelVerified = cur.voiceModelVerified && cur.voiceLiveModelId == clean
+                    )
+                    "image" -> cur.copy(
+                        imageModelId = clean,
+                        imageModelFree = aiClient.isFreeCandidate(clean),
+                        imageModelVerified = isVerifiedCandidate && cur.imageModelVerified && cur.imageModelId == clean
+                    )
+                    "video" -> cur.copy(
+                        videoModelId = clean,
+                        videoModelFree = aiClient.isFreeCandidate(clean),
+                        videoModelVerified = isVerifiedCandidate && cur.videoModelVerified && cur.videoModelId == clean
+                    )
                     else -> cur
                 }
             }
@@ -373,7 +395,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     provider = active,
                     apiKey = key,
                     voiceModelId = clean,
-                    verified = true
+                    verified = settings.value.voiceModelVerified && settings.value.voiceLiveModelId == clean
                 )
             }
         }
