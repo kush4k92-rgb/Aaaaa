@@ -6,8 +6,12 @@ import com.example.data.prefs.RouterMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,6 +25,8 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -75,7 +81,9 @@ data class VerifiedSlotResult(
     val modelId: String,
     val verified: Boolean,
     val isFree: Boolean,
-    val detail: String
+    val detail: String,
+    val rateLimited: Boolean = false,
+    val transientError: Boolean = false
 )
 
 data class ModelSlotClassification(
@@ -92,7 +100,17 @@ data class AutoVerifyReport(
     val chat: VerifiedSlotResult,
     val voice: VerifiedSlotResult,
     val image: VerifiedSlotResult,
-    val video: VerifiedSlotResult
+    val video: VerifiedSlotResult,
+    val rateLimited: Boolean = false,
+    val transientError: Boolean = false,
+    val fromCache: Boolean = false
+)
+
+internal data class ProbeOutcome(
+    val ok: Boolean,
+    val statusCode: Int = 0,
+    val isRateLimited: Boolean = false,
+    val isTransient: Boolean = false
 )
 
 /**
@@ -109,14 +127,31 @@ class AiProviderClient(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 ) {
+    private data class CachedVerifyEntry(
+        val timestampMs: Long,
+        val report: AutoVerifyReport
+    )
+
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val discoveryEpoch = AtomicLong(0L)
+    private val verifyCache = ConcurrentHashMap<String, CachedVerifyEntry>()
     @Volatile
     private var activeDiscoveryJob: Job? = null
 
     fun cancelStaleDiscovery() {
         discoveryEpoch.incrementAndGet()
         activeDiscoveryJob?.cancel()
+    }
+
+    fun clearVerifyCache() {
+        verifyCache.clear()
+    }
+
+    private fun buildVerifyCacheKey(baseUrl: String, protocol: String, apiKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(apiKey.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return "${baseUrl.trim().trimEnd('/').lowercase()}|${protocol.lowercase()}|$digest"
     }
 
     fun validateRoutingPolicy(
@@ -355,10 +390,12 @@ class AiProviderClient(
             val l = id.lowercase()
             return when {
                 l == "gemini-2.5-flash" -> 100
-                l == "gemini-2.0-flash" -> 95
+                l == "gemini-3.1-flash-lite" || l.startsWith("gemini-3.1-flash-lite") -> 98
+                l.startsWith("gemini-3.1-flash") -> 96
+                l == "gemini-2.0-flash" -> 94
                 l.startsWith("gemini-2.5-flash") -> 90
-                l.startsWith("gemini-2.0-flash") -> 85
-                l.startsWith("gemini-3") && l.contains("flash") -> 82
+                l.startsWith("gemini-2.0-flash") -> 86
+                l.startsWith("gemini-3") && l.contains("flash") -> 84
                 l.contains("flash-lite") -> 80
                 l.contains("flash") -> 75
                 l.contains("gpt-4o-mini") -> 75
@@ -431,8 +468,9 @@ class AiProviderClient(
     }
 
     /**
-     * Automatically discovers models on API key save, ranks FREE models first per capability slot,
-     * and runs lightweight live HTTP probes on top candidates so only verified working models are auto-selected.
+     * Automatically discovers models on API key save, ranks FREE & fastest models first per capability slot,
+     * and runs concurrent parallel probes (4s HTTP / 3s WS) that short-circuit on first success.
+     * Results are cached for 5 minutes per (baseUrl + protocol + key) to avoid triggering HTTP 429.
      */
     suspend fun autoDiscoverAndVerifyModels(
         baseUrl: String,
@@ -440,6 +478,7 @@ class AiProviderClient(
         apiKey: String?,
         fallbackChatModel: String,
         localOnly: Boolean = false,
+        forceRefresh: Boolean = false,
         onProgress: ((String) -> Unit)? = null
     ): AutoVerifyReport = withContext(Dispatchers.IO) {
         val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
@@ -453,106 +492,116 @@ class AiProviderClient(
             val missing = VerifiedSlotResult("", false, false, "API key required")
             return@withContext AutoVerifyReport(false, "API key required to fetch and verify models.", emptyList(), missing, missing, missing, missing)
         }
+
+        val cacheKey = buildVerifyCacheKey(cleanBase, effectiveProtocol, cleanKey)
+        if (!forceRefresh) {
+            val cached = verifyCache[cacheKey]
+            if (cached != null && (System.currentTimeMillis() - cached.timestampMs) <= VERIFY_CACHE_TTL_MS) {
+                onProgress?.invoke("Using cached verification (${cached.report.discoveredModels.size} models)")
+                return@withContext cached.report.copy(fromCache = true)
+            }
+        }
+
         onProgress?.invoke("Discovering live models...")
         val disc = discoverModels(cleanBase, effectiveProtocol, cleanKey, localOnly)
         if (!disc.ok && disc.models.isEmpty() && cleanKey.isNotBlank()) {
             val err = disc.message.ifBlank { "Model discovery failed." }
-            val failSlot = VerifiedSlotResult("", false, false, err)
-            return@withContext AutoVerifyReport(false, err, emptyList(), failSlot, failSlot, failSlot, failSlot)
+            val is429 = err.contains("429") || err.contains("quota", ignoreCase = true) || err.contains("rate", ignoreCase = true)
+            val isTransient = is429 || err.contains("timeout", ignoreCase = true) || err.contains("network", ignoreCase = true) || err.contains("connect", ignoreCase = true)
+            val failSlot = VerifiedSlotResult("", false, false, err, rateLimited = is429, transientError = isTransient)
+            return@withContext AutoVerifyReport(
+                ok = false,
+                message = err,
+                discoveredModels = emptyList(),
+                chat = failSlot,
+                voice = failSlot,
+                image = failSlot,
+                video = failSlot,
+                rateLimited = is429,
+                transientError = isTransient
+            )
         }
         val discovered = if (disc.ok) disc.models else listOfNotNull(fallbackChatModel.takeIf { it.isNotBlank() })
         val classified = classifyModels(discovered, effectiveProtocol, cleanBase)
 
         val probeClient = client.newBuilder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
             .build()
 
-        // 1. Verify Chat slot (strictly text/chat candidates; send ping maxOutputTokens=5 requiring HTTP 200)
-        onProgress?.invoke("Verifying Chat / Vision model...")
+        onProgress?.invoke("Verifying slots in parallel...")
+
         val safeFallbackChat = fallbackChatModel.takeIf { it.isNotBlank() && isChatCandidate(it) }
-        val defaultGeminiChat = if (effectiveProtocol == "gemini") listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash") else emptyList()
+        val defaultGeminiChat = if (effectiveProtocol == "gemini") {
+            listOf("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-2.0-flash")
+        } else emptyList()
         val chatCandidates = (listOfNotNull(safeFallbackChat) + classified.chatCandidates + defaultGeminiChat)
             .map { normalizeModelId(it, effectiveProtocol) }
             .filter { isChatCandidate(it) }
             .distinct()
-            .take(6)
-        var chatResult = VerifiedSlotResult(
-            modelId = "",
-            verified = false,
-            isFree = false,
-            detail = "No supported model on this API key"
-        )
-        for (cand in chatCandidates) {
-            if (probeChatModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
-                val free = isFreeCandidate(cand, cleanBase)
-                chatResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
-                break
-            }
-        }
+            .take(3)
 
-        // 2. Verify Live Voice slot (strictly bidirectional Live Audio models via real WS/API handshake; NEVER TTS-only)
-        onProgress?.invoke("Verifying bidirectional Live Voice model...")
         val voiceCandidates = classified.voiceCandidates
             .filter { isLiveVoiceCandidate(it) }
             .distinct()
-            .take(5)
-        var voiceResult = VerifiedSlotResult(
-            modelId = "",
-            verified = false,
-            isFree = false,
-            detail = "No Live Voice model verified"
-        )
-        for (cand in voiceCandidates) {
-            if (probeVoiceModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
-                val free = isFreeCandidate(cand, cleanBase)
-                voiceResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Live Free" else "Verified Live")
-                break
-            }
-        }
+            .take(2)
 
-        // 3. Verify Image slot (real HTTP 200 capability probe; never save unverified IDs)
-        onProgress?.invoke("Verifying Image model...")
         val imageCandidates = classified.imageCandidates
             .filter { isImageCandidate(it) }
             .distinct()
-            .take(4)
-        var imageResult = VerifiedSlotResult(
-            modelId = "",
-            verified = false,
-            isFree = false,
-            detail = "No supported model on this API key"
-        )
-        for (cand in imageCandidates) {
-            if (probeImageModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
-                val free = isFreeCandidate(cand, cleanBase)
-                imageResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
-                break
-            }
-        }
+            .take(2)
 
-        // 4. Verify Video slot (real HTTP 200 capability probe; never save unverified IDs)
-        onProgress?.invoke("Verifying Video model...")
         val videoCandidates = classified.videoCandidates
             .filter { isVideoCandidate(it) }
             .distinct()
-            .take(4)
-        var videoResult = VerifiedSlotResult(
-            modelId = "",
-            verified = false,
-            isFree = false,
-            detail = "No supported model on this API key"
-        )
-        for (cand in videoCandidates) {
-            if (probeVideoModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
-                val free = isFreeCandidate(cand, cleanBase)
-                videoResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
-                break
+            .take(2)
+
+        val (chatResult, voiceResult, imageResult, videoResult) = coroutineScope {
+            val chatDef = async {
+                verifySlotFirstSuccess(
+                    candidates = chatCandidates,
+                    baseUrl = cleanBase,
+                    verifiedDetail = { free -> if (free) "Verified Free" else "Verified" },
+                    emptyDetail = "No supported model on this API key",
+                    probeFn = { cand -> probeChatModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey) }
+                )
             }
+            val voiceDef = async {
+                verifySlotFirstSuccess(
+                    candidates = voiceCandidates,
+                    baseUrl = cleanBase,
+                    verifiedDetail = { free -> if (free) "Verified Live Free" else "Verified Live" },
+                    emptyDetail = "No Live Voice model verified",
+                    probeFn = { cand -> probeVoiceModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey) }
+                )
+            }
+            val imageDef = async {
+                verifySlotFirstSuccess(
+                    candidates = imageCandidates,
+                    baseUrl = cleanBase,
+                    verifiedDetail = { free -> if (free) "Verified Free" else "Verified" },
+                    emptyDetail = "No supported model on this API key",
+                    probeFn = { cand -> probeImageModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey) }
+                )
+            }
+            val videoDef = async {
+                verifySlotFirstSuccess(
+                    candidates = videoCandidates,
+                    baseUrl = cleanBase,
+                    verifiedDetail = { free -> if (free) "Verified Free" else "Verified" },
+                    emptyDetail = "No supported model on this API key",
+                    probeFn = { cand -> probeVideoModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey) }
+                )
+            }
+            listOf(chatDef.await(), voiceDef.await(), imageDef.await(), videoDef.await())
         }
 
+        val anyRateLimited = chatResult.rateLimited || voiceResult.rateLimited || imageResult.rateLimited || videoResult.rateLimited
+        val anyTransient = anyRateLimited || chatResult.transientError || voiceResult.transientError || imageResult.transientError || videoResult.transientError
+
         val summary = buildString {
+            if (anyRateLimited) append("Rate limited (429) • ")
             append("Chat: ${chatResult.modelId.ifBlank { "none" }} (${chatResult.detail})")
             append(" • Voice: ${voiceResult.modelId.ifBlank { "none" }} (${voiceResult.detail})")
             append(" • Image: ${if (imageResult.verified) "Verified" else "Unavailable"}")
@@ -560,15 +609,76 @@ class AiProviderClient(
             if (disc.ok) append(" • ${disc.models.size} models")
         }
         onProgress?.invoke(summary)
-        AutoVerifyReport(
+        val report = AutoVerifyReport(
             ok = chatResult.verified || voiceResult.verified || imageResult.verified || videoResult.verified,
             message = summary,
             discoveredModels = discovered,
             chat = chatResult,
             voice = voiceResult,
             image = imageResult,
-            video = videoResult
+            video = videoResult,
+            rateLimited = anyRateLimited,
+            transientError = anyTransient
         )
+        if (!anyTransient) {
+            verifyCache[cacheKey] = CachedVerifyEntry(System.currentTimeMillis(), report)
+        }
+        report
+    }
+
+    private suspend fun verifySlotFirstSuccess(
+        candidates: List<String>,
+        baseUrl: String,
+        verifiedDetail: (Boolean) -> String,
+        emptyDetail: String,
+        probeFn: (String) -> ProbeOutcome
+    ): VerifiedSlotResult {
+        if (candidates.isEmpty()) {
+            return VerifiedSlotResult("", false, false, emptyDetail)
+        }
+        return coroutineScope {
+            val channel = Channel<Pair<String, ProbeOutcome>>(Channel.UNLIMITED)
+            val jobs = candidates.map { cand ->
+                launch(Dispatchers.IO) {
+                    val outcome = try {
+                        probeFn(cand)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        ProbeOutcome(ok = false, isTransient = true)
+                    }
+                    channel.trySend(cand to outcome)
+                }
+            }
+            var sawRateLimit = false
+            var sawTransient = false
+            var winner: String? = null
+            var received = 0
+            while (received < candidates.size) {
+                val (cand, outcome) = channel.receive()
+                received++
+                if (outcome.ok) {
+                    winner = cand
+                    break
+                }
+                if (outcome.isRateLimited) sawRateLimit = true
+                if (outcome.isTransient) sawTransient = true
+            }
+            jobs.forEach { it.cancel() }
+            channel.close()
+
+            if (winner != null) {
+                val free = isFreeCandidate(winner, baseUrl)
+                VerifiedSlotResult(winner, true, free, verifiedDetail(free))
+            } else {
+                val detail = when {
+                    sawRateLimit -> "Rate limited (429)"
+                    sawTransient -> "Timed out / network error"
+                    else -> emptyDetail
+                }
+                VerifiedSlotResult("", false, false, detail, rateLimited = sawRateLimit, transientError = sawTransient)
+            }
+        }
     }
 
     private fun probeImageModel(
@@ -577,8 +687,8 @@ class AiProviderClient(
         protocol: String,
         modelId: String,
         apiKey: String?
-    ): Boolean {
-        if (!isImageCandidate(modelId)) return false
+    ): ProbeOutcome {
+        if (!isImageCandidate(modelId)) return ProbeOutcome(false)
         return if (protocol == "gemini") {
             probeModelAccessMetadata(
                 http = http,
@@ -600,8 +710,8 @@ class AiProviderClient(
         protocol: String,
         modelId: String,
         apiKey: String?
-    ): Boolean {
-        if (!isVideoCandidate(modelId)) return false
+    ): ProbeOutcome {
+        if (!isVideoCandidate(modelId)) return ProbeOutcome(false)
         return if (protocol == "gemini") {
             probeModelAccessMetadata(
                 http = http,
@@ -625,7 +735,7 @@ class AiProviderClient(
         apiKey: String?,
         requireNotEmbedOnly: Boolean = false,
         requiredAnyGeminiMethod: Set<String>? = null
-    ): Boolean = runCatching {
+    ): ProbeOutcome = runCatching {
         val cleanModel = normalizeModelId(modelId, protocol)
         val cleanKey = apiKey.orEmpty().trim()
         val req = when (protocol) {
@@ -646,7 +756,14 @@ class AiProviderClient(
                 .build()
         }
         http.newCall(req).execute().use { resp ->
-            if (resp.code != 200) return@use false
+            if (resp.code != 200) {
+                return@use ProbeOutcome(
+                    ok = false,
+                    statusCode = resp.code,
+                    isRateLimited = resp.code == 429,
+                    isTransient = resp.code == 429 || resp.code >= 500
+                )
+            }
             if (protocol == "gemini" && (requireNotEmbedOnly || requiredAnyGeminiMethod != null)) {
                 val body = resp.body?.string().orEmpty()
                 if (body.isNotBlank()) {
@@ -661,18 +778,20 @@ class AiProviderClient(
                         }
                     }.getOrDefault(emptySet())
                     if (requireNotEmbedOnly && methods.isNotEmpty() && methods.all { it.contains("embed") }) {
-                        return@use false
+                        return@use ProbeOutcome(ok = false, statusCode = 200)
                     }
                     if (requiredAnyGeminiMethod != null && methods.isNotEmpty() &&
                         methods.none { m -> requiredAnyGeminiMethod.any { m.contains(it) } }
                     ) {
-                        return@use false
+                        return@use ProbeOutcome(ok = false, statusCode = 200)
                     }
                 }
             }
-            true
+            ProbeOutcome(ok = true, statusCode = 200)
         }
-    }.getOrDefault(false)
+    }.getOrElse {
+        ProbeOutcome(ok = false, isTransient = true)
+    }
 
     private fun probeChatModel(
         http: OkHttpClient,
@@ -680,7 +799,7 @@ class AiProviderClient(
         protocol: String,
         modelId: String,
         apiKey: String?
-    ): Boolean = runCatching {
+    ): ProbeOutcome = runCatching {
         val cleanModel = normalizeModelId(modelId, protocol)
         val req = when (protocol) {
             "gemini" -> {
@@ -710,8 +829,17 @@ class AiProviderClient(
                     .post(body.toString().toRequestBody(jsonMedia)).build()
             }
         }
-        http.newCall(req).execute().use { it.code == 200 }
-    }.getOrDefault(false)
+        http.newCall(req).execute().use { resp ->
+            ProbeOutcome(
+                ok = resp.code == 200,
+                statusCode = resp.code,
+                isRateLimited = resp.code == 429,
+                isTransient = resp.code == 429 || resp.code >= 500
+            )
+        }
+    }.getOrElse {
+        ProbeOutcome(ok = false, isTransient = true)
+    }
 
     private fun probeVoiceModel(
         http: OkHttpClient,
@@ -719,32 +847,37 @@ class AiProviderClient(
         protocol: String,
         modelId: String,
         apiKey: String?
-    ): Boolean = runCatching {
+    ): ProbeOutcome = runCatching {
         val cleanModel = normalizeModelId(modelId, protocol)
-        if (!isLiveVoiceCandidate(cleanModel)) return@runCatching false
+        if (!isLiveVoiceCandidate(cleanModel)) return@runCatching ProbeOutcome(false)
         when (protocol) {
             "gemini" -> probeGeminiLiveWebSocketHandshake(http, cleanModel, apiKey.orEmpty())
             "openai_compat" -> probeModelAccessMetadata(http, base, protocol, cleanModel, apiKey)
-            else -> false
+            else -> ProbeOutcome(false)
         }
-    }.getOrDefault(false)
+    }.getOrElse {
+        ProbeOutcome(ok = false, isTransient = true)
+    }
 
     /**
-     * Real bidirectional Gemini Live WebSocket handshake probe.
-     * Returns true ONLY if the server replies with `setupComplete` within 6 seconds.
+     * Fast bidirectional Gemini Live WebSocket handshake probe.
+     * Returns verified ONLY if the server replies with `setupComplete` within 3 seconds.
      */
     private fun probeGeminiLiveWebSocketHandshake(
         http: OkHttpClient,
         modelId: String,
         apiKey: String
-    ): Boolean {
-        if (apiKey.isBlank()) return false
+    ): ProbeOutcome {
+        if (apiKey.isBlank()) return ProbeOutcome(false)
         val fullModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
         val latch = CountDownLatch(1)
         val verified = AtomicBoolean(false)
+        val rateLimited = AtomicBoolean(false)
+        val transient = AtomicBoolean(false)
+        val statusCode = java.util.concurrent.atomic.AtomicInteger(0)
         val wsClient = http.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
         val req = Request.Builder().url(url).build()
@@ -772,6 +905,14 @@ class AiProviderClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val code = response?.code ?: 0
+                statusCode.set(code)
+                if (code == 429) {
+                    rateLimited.set(true)
+                    transient.set(true)
+                } else if (code == 0 || code >= 500 || t is SocketTimeoutException) {
+                    transient.set(true)
+                }
                 latch.countDown()
             }
 
@@ -780,10 +921,18 @@ class AiProviderClient(
             }
         })
         return try {
-            latch.await(6, TimeUnit.SECONDS)
-            verified.get()
+            val completed = latch.await(3, TimeUnit.SECONDS)
+            if (!completed && !verified.get()) {
+                transient.set(true)
+            }
+            ProbeOutcome(
+                ok = verified.get(),
+                statusCode = statusCode.get(),
+                isRateLimited = rateLimited.get(),
+                isTransient = transient.get()
+            )
         } finally {
-            runCatching { ws.close(1000, "Probe done") }
+            runCatching { ws.cancel() }
         }
     }
 
@@ -1291,6 +1440,7 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
     companion object {
         const val DEFAULT_MAX_OUTPUT_TOKENS = 16384
         const val ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS = 16384
+        const val VERIFY_CACHE_TTL_MS = 5 * 60_000L
 
         const val ADAPTIVE_FORMAT_INSTRUCTION = """
 Formatting rules (adapt cleanly to the user's question):

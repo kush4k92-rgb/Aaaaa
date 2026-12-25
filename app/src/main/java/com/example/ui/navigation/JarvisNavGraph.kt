@@ -53,6 +53,7 @@ fun JarvisNavGraph(
     val audioLevel by chatVm.audioLevel.collectAsStateWithLifecycle()
     val partialTranscript by chatVm.partialTranscript.collectAsStateWithLifecycle()
     val speechError by chatVm.speechError.collectAsStateWithLifecycle()
+    val transientStatusMessage by chatVm.transientStatusMessage.collectAsStateWithLifecycle()
     val voiceFallbackBanner by chatVm.voiceFallbackBanner.collectAsStateWithLifecycle()
     val streamingPreview by chatVm.streamingPreview.collectAsStateWithLifecycle()
     val isGenerating by chatVm.isGenerating.collectAsStateWithLifecycle()
@@ -96,6 +97,7 @@ fun JarvisNavGraph(
                 settings = settings,
                 sessionState = sessionState,
                 audioLevel = audioLevel,
+                transientStatusMessage = transientStatusMessage,
                 projects = projects,
                 tasks = tasks,
                 activeSkillsCount = skills.count { it.isEnabled },

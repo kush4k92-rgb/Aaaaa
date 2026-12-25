@@ -52,6 +52,7 @@ fun HomeScreen(
     settings: JarvisSettings,
     sessionState: SessionVisualState,
     audioLevel: Float,
+    transientStatusMessage: String? = null,
     projects: List<ProjectEntity>,
     tasks: List<TaskEntity>,
     activeSkillsCount: Int,
@@ -83,26 +84,35 @@ fun HomeScreen(
         }
     }
 
-    val statusDotColor = when (sessionState) {
-        SessionVisualState.ERROR -> colors.error
-        SessionVisualState.SPEAKING -> colors.success
-        SessionVisualState.THINKING, SessionVisualState.EXECUTING, SessionVisualState.UNDERSTANDING -> colors.warning
-        SessionVisualState.PAUSED, SessionVisualState.ENDED, SessionVisualState.INTERRUPTED -> colors.textSecondary
+    val showingTransientReason = !transientStatusMessage.isNullOrBlank() &&
+        (sessionState == SessionVisualState.IDLE || sessionState == SessionVisualState.ERROR)
+
+    val statusDotColor = when {
+        showingTransientReason && transientStatusMessage.contains("no speech", ignoreCase = true) -> colors.warning
+        showingTransientReason -> colors.error
+        sessionState == SessionVisualState.ERROR -> colors.error
+        sessionState == SessionVisualState.SPEAKING -> colors.success
+        sessionState == SessionVisualState.THINKING || sessionState == SessionVisualState.EXECUTING || sessionState == SessionVisualState.UNDERSTANDING -> colors.warning
+        sessionState == SessionVisualState.PAUSED || sessionState == SessionVisualState.ENDED || sessionState == SessionVisualState.INTERRUPTED -> colors.textSecondary
         else -> colors.accent
     }
 
-    val statusLabel = when (sessionState) {
-        SessionVisualState.IDLE -> stringResource(R.string.status_ready)
-        SessionVisualState.LISTENING -> stringResource(R.string.status_listening)
-        SessionVisualState.TRANSCRIBING -> stringResource(R.string.status_transcribing)
-        SessionVisualState.UNDERSTANDING -> stringResource(R.string.status_understanding)
-        SessionVisualState.THINKING -> stringResource(R.string.status_thinking)
-        SessionVisualState.EXECUTING -> stringResource(R.string.status_executing)
-        SessionVisualState.SPEAKING -> stringResource(R.string.status_speaking)
-        SessionVisualState.INTERRUPTED -> stringResource(R.string.status_interrupted)
-        SessionVisualState.PAUSED -> stringResource(R.string.status_paused)
-        SessionVisualState.ERROR -> stringResource(R.string.status_error)
-        SessionVisualState.ENDED -> stringResource(R.string.status_ended)
+    val statusLabel = if (showingTransientReason) {
+        transientStatusMessage
+    } else {
+        when (sessionState) {
+            SessionVisualState.IDLE -> stringResource(R.string.status_ready)
+            SessionVisualState.LISTENING -> stringResource(R.string.status_listening)
+            SessionVisualState.TRANSCRIBING -> stringResource(R.string.status_transcribing)
+            SessionVisualState.UNDERSTANDING -> stringResource(R.string.status_understanding)
+            SessionVisualState.THINKING -> stringResource(R.string.status_thinking)
+            SessionVisualState.EXECUTING -> stringResource(R.string.status_executing)
+            SessionVisualState.SPEAKING -> stringResource(R.string.status_speaking)
+            SessionVisualState.INTERRUPTED -> stringResource(R.string.status_interrupted)
+            SessionVisualState.PAUSED -> stringResource(R.string.status_paused)
+            SessionVisualState.ERROR -> stringResource(R.string.status_error)
+            SessionVisualState.ENDED -> stringResource(R.string.status_ended)
+        }
     }
 
     val compact = settings.compactLayout

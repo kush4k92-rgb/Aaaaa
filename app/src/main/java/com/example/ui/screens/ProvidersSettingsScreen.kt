@@ -629,8 +629,13 @@ fun ProvidersSettingsScreen(
                                             if (report.chat.modelId.isNotBlank()) {
                                                 modelId = report.chat.modelId
                                             }
-                                            statusText = report.message
-                                            statusIsError = !report.ok
+                                            val keptExisting = report.rateLimited && (settings.chatModelVerified || settings.voiceModelVerified)
+                                            statusText = if (keptExisting) {
+                                                "Rate limited (429) — keeping existing connected model"
+                                            } else {
+                                                report.message
+                                            }
+                                            statusIsError = !report.ok && !keptExisting
                                         } else {
                                             val (ok, msg) = onTestConnection(
                                                 baseUrl,

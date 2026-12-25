@@ -161,9 +161,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             }
             val id = matchedExisting?.id ?: UUID.randomUUID().toString()
             val alias = matchedExisting?.keyAlias?.ifBlank { "provider_key_$id" } ?: "provider_key_$id"
-            val hadKey = (matchedExisting?.hasApiKey == true) || vault.hasSecret(alias)
+            val previousKey = vault.readSecret(alias).orEmpty()
+            val hadKey = (matchedExisting?.hasApiKey == true) || previousKey.isNotBlank()
             var hasKey = hadKey
             val cleanTypedKey = apiKeyPlaintext.trim()
+            val isBrandNewKey = cleanTypedKey.isNotBlank() && cleanTypedKey != previousKey
             if (cleanTypedKey.isNotBlank()) {
                 hasKey = vault.storeSecret(alias, cleanTypedKey)
             }
@@ -187,34 +189,44 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 updatedAt = System.currentTimeMillis()
             )
             dao.upsertProvider(savedEntity)
-            if (normalizedModel.isNotBlank()) {
+            if (normalizedModel.isNotBlank() && (isBrandNewKey || settings.value.chatModelId.isBlank() || !settings.value.chatModelVerified)) {
                 settingsStore.update { cur ->
                     cur.copy(chatModelId = normalizedModel, chatModelFree = effectiveFree)
                 }
             }
-            val effectiveKey = cleanTypedKey.ifBlank { vault.readSecret(alias).orEmpty() }
+            val effectiveKey = cleanTypedKey.ifBlank { previousKey }
             speechController.updateActiveVoiceConfig(
                 provider = savedEntity,
                 apiKey = effectiveKey.ifBlank { null },
                 voiceModelId = settings.value.voiceLiveModelId,
                 verified = settings.value.voiceModelVerified
             )
-            _settingsToast.value = if (matchedExisting != null) {
-                "Updated \"${savedEntity.vendor}\". Verifying models..."
+            if (isBrandNewKey) {
+                _settingsToast.value = if (matchedExisting != null) {
+                    "Updated \"${savedEntity.vendor}\" key. Verifying models..."
+                } else {
+                    "Saved \"${savedEntity.vendor}\". Verifying models..."
+                }
+                runAutoVerify(
+                    providerId = id,
+                    baseUrl = normalizedUrl,
+                    protocol = effectiveProtocol,
+                    apiKey = effectiveKey,
+                    fallbackChatModel = normalizedModel,
+                    sameKeyAndEndpoint = false,
+                    forceRefresh = true
+                )
             } else {
-                "Saved \"${savedEntity.vendor}\". Verifying models..."
+                _settingsToast.value = if (matchedExisting != null) {
+                    "Updated \"${savedEntity.vendor}\" — keeping verified models."
+                } else {
+                    "Saved \"${savedEntity.vendor}\"."
+                }
             }
-            runAutoVerify(
-                providerId = id,
-                baseUrl = normalizedUrl,
-                protocol = effectiveProtocol,
-                apiKey = effectiveKey,
-                fallbackChatModel = normalizedModel
-            )
         }
     }
 
-    fun reVerifyAllModels() {
+    fun reVerifyAllModels(forceRefresh: Boolean = false) {
         viewModelScope.launch(crashGuard) {
             val active = dao.getAllProvidersOnce().let { list ->
                 list.firstOrNull { it.isDefault } ?: list.firstOrNull()
@@ -230,7 +242,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 baseUrl = normalizedUrl,
                 protocol = effectiveProtocol,
                 apiKey = key,
-                fallbackChatModel = settings.value.chatModelId.ifBlank { active.modelId }
+                fallbackChatModel = settings.value.chatModelId.ifBlank { active.modelId },
+                sameKeyAndEndpoint = true,
+                forceRefresh = forceRefresh
             )
         }
     }
@@ -246,8 +260,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey)
         val normalizedModel = aiClient.normalizeModelId(modelId, effectiveProtocol)
 
+        val currentDefault = dao.getAllProvidersOnce().let { list ->
+            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+        }
+        val storedKey = currentDefault?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias).orEmpty() else "" }.orEmpty()
+        val sameKeyAndEndpoint = currentDefault != null &&
+            currentDefault.baseUrl.trim().trimEnd('/').equals(normalizedUrl.trimEnd('/'), ignoreCase = true) &&
+            currentDefault.protocol.equals(effectiveProtocol, ignoreCase = true) &&
+            (apiKey.isNullOrBlank() || apiKey.trim() == storedKey)
+
         _isVerifyingModels.value = true
-        _verifyProgress.value = "Discovering & verifying models..."
+        _verifyProgress.value = "Verifying models in parallel..."
         return try {
             val report = aiClient.autoDiscoverAndVerifyModels(
                 baseUrl = normalizedUrl,
@@ -255,10 +278,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 apiKey = effectiveKey,
                 fallbackChatModel = normalizedModel,
                 localOnly = settings.value.localOnly,
+                forceRefresh = false,
                 onProgress = { msg -> _verifyProgress.value = msg }
             )
-            persistVerifyReport(null, normalizedUrl, effectiveProtocol, effectiveKey, normalizedModel, report)
-            _settingsToast.value = report.message
+            val toastMsg = persistVerifyReport(null, normalizedUrl, effectiveProtocol, effectiveKey, normalizedModel, report, sameKeyAndEndpoint)
+            _settingsToast.value = toastMsg
             report
         } finally {
             _isVerifyingModels.value = false
@@ -270,14 +294,16 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         baseUrl: String,
         protocol: String,
         apiKey: String?,
-        fallbackChatModel: String
+        fallbackChatModel: String,
+        sameKeyAndEndpoint: Boolean,
+        forceRefresh: Boolean
     ) {
         if (_isVerifyingModels.value) return
         val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
         val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
         val cleanFallback = aiClient.normalizeModelId(fallbackChatModel, effectiveProtocol)
         _isVerifyingModels.value = true
-        _verifyProgress.value = "Discovering & verifying free models..."
+        _verifyProgress.value = "Verifying models in parallel..."
         try {
             val report = aiClient.autoDiscoverAndVerifyModels(
                 baseUrl = normalizedUrl,
@@ -285,10 +311,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 apiKey = apiKey,
                 fallbackChatModel = cleanFallback,
                 localOnly = settings.value.localOnly,
+                forceRefresh = forceRefresh,
                 onProgress = { msg -> _verifyProgress.value = msg }
             )
-            persistVerifyReport(providerId, normalizedUrl, effectiveProtocol, apiKey, cleanFallback, report)
-            _settingsToast.value = report.message
+            val toastMsg = persistVerifyReport(providerId, normalizedUrl, effectiveProtocol, apiKey, cleanFallback, report, sameKeyAndEndpoint)
+            _settingsToast.value = toastMsg
         } finally {
             _isVerifyingModels.value = false
         }
@@ -300,42 +327,30 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         effectiveProtocol: String,
         apiKey: String?,
         fallbackChatModel: String,
-        report: com.example.core.AutoVerifyReport
-    ) {
-        if (report.discoveredModels.isNotEmpty() || report.chat.verified || report.voice.verified || report.image.verified || report.video.verified) {
+        report: com.example.core.AutoVerifyReport,
+        sameKeyAndEndpoint: Boolean
+    ): String {
+        val before = settings.value
+        val merged = mergeVerifyReportWithStickyState(before, report, sameKeyAndEndpoint)
+        if (merged != before) {
             settingsStore.update { cur ->
-                cur.copy(
-                    chatModelId = if (report.chat.verified) report.chat.modelId else "",
-                    voiceLiveModelId = if (report.voice.verified) report.voice.modelId else "",
-                    imageModelId = if (report.image.verified) report.image.modelId else "",
-                    videoModelId = if (report.video.verified) report.video.modelId else "",
-                    chatModelVerified = report.chat.verified,
-                    voiceModelVerified = report.voice.verified,
-                    imageModelVerified = report.image.verified,
-                    videoModelVerified = report.video.verified,
-                    chatModelFree = report.chat.verified && report.chat.isFree,
-                    voiceModelFree = report.voice.verified && report.voice.isFree,
-                    imageModelFree = report.image.verified && report.image.isFree,
-                    videoModelFree = report.video.verified && report.video.isFree,
-                    discoveredModelsCsv = if (report.discoveredModels.isNotEmpty()) {
-                        report.discoveredModels.take(300).joinToString(",")
-                    } else cur.discoveredModelsCsv,
-                    lastModelVerifyAt = System.currentTimeMillis()
-                )
+                mergeVerifyReportWithStickyState(cur, report, sameKeyAndEndpoint)
             }
         }
+        val keptExistingOnError = report.rateLimited && (merged.chatModelVerified || merged.voiceModelVerified || merged.imageModelVerified || merged.videoModelVerified)
+
         val updatedProviders = dao.getAllProvidersOnce()
         val existing = (providerId?.let { id -> updatedProviders.firstOrNull { it.id == id } })
             ?: updatedProviders.firstOrNull { it.baseUrl.trim().trimEnd('/') == normalizedUrl.trimEnd('/') }
             ?: updatedProviders.firstOrNull { it.isDefault }
             ?: updatedProviders.firstOrNull()
-        if (existing != null && report.chat.verified && report.chat.modelId.isNotBlank()) {
+        if (existing != null && merged.chatModelVerified && merged.chatModelId.isNotBlank()) {
             dao.upsertProvider(
                 existing.copy(
                     protocol = effectiveProtocol,
                     baseUrl = normalizedUrl,
-                    modelId = report.chat.modelId,
-                    isFreeModel = report.chat.isFree,
+                    modelId = merged.chatModelId,
+                    isFreeModel = merged.chatModelFree,
                     updatedAt = System.currentTimeMillis()
                 )
             )
@@ -343,9 +358,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         speechController.updateActiveVoiceConfig(
             provider = existing,
             apiKey = apiKey,
-            voiceModelId = if (report.voice.verified) report.voice.modelId else "",
-            verified = report.voice.verified
+            voiceModelId = merged.voiceLiveModelId,
+            verified = merged.voiceModelVerified
         )
+        return when {
+            keptExistingOnError -> "Rate limited (429) — keeping existing connected model"
+            report.transientError && (merged.chatModelVerified || merged.voiceModelVerified) -> "Temporary network issue — keeping existing connected model"
+            else -> report.message
+        }
     }
 
     fun selectCapabilitySlot(slot: String, modelId: String) {
@@ -439,10 +459,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             settingsStore.update { cur ->
                 cur.copy(
                     discoveredModelsCsv = res.models.take(300).joinToString(","),
-                    chatModelId = cur.chatModelId.ifBlank { classified.chatCandidates.firstOrNull().orEmpty() },
-                    voiceLiveModelId = if (cur.voiceModelVerified) cur.voiceLiveModelId else classified.voiceCandidates.firstOrNull().orEmpty().ifBlank { cur.voiceLiveModelId },
-                    imageModelId = if (cur.imageModelVerified) cur.imageModelId else classified.imageCandidates.firstOrNull().orEmpty().ifBlank { cur.imageModelId },
-                    videoModelId = if (cur.videoModelVerified) cur.videoModelId else classified.videoCandidates.firstOrNull().orEmpty().ifBlank { cur.videoModelId }
+                    chatModelId = if (cur.chatModelVerified) cur.chatModelId else cur.chatModelId.ifBlank { classified.chatCandidates.firstOrNull().orEmpty() },
+                    voiceLiveModelId = if (cur.voiceModelVerified) cur.voiceLiveModelId else cur.voiceLiveModelId.ifBlank { classified.voiceCandidates.firstOrNull().orEmpty() },
+                    imageModelId = if (cur.imageModelVerified) cur.imageModelId else cur.imageModelId.ifBlank { classified.imageCandidates.firstOrNull().orEmpty() },
+                    videoModelId = if (cur.videoModelVerified) cur.videoModelId else cur.videoModelId.ifBlank { classified.videoCandidates.firstOrNull().orEmpty() }
                 )
             }
         }
@@ -731,4 +751,63 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             if (c.moveToFirst()) c.getString(0) else null
         }
     }.getOrNull() ?: uri.lastPathSegment ?: "Document"
+
+    companion object {
+        /**
+         * Sticky merge rule: never disconnect or clear an already-verified model when a check
+         * fails due to HTTP 429, timeout, offline network, or when re-checking the same key/endpoint.
+         * Only clears a slot when switching to a brand-new key/endpoint and receiving a definitive
+         * non-transient failure.
+         */
+        fun mergeVerifyReportWithStickyState(
+            current: JarvisSettings,
+            report: com.example.core.AutoVerifyReport,
+            sameKeyAndEndpoint: Boolean
+        ): JarvisSettings {
+            fun resolveSlot(
+                slot: com.example.core.VerifiedSlotResult,
+                curId: String,
+                curVerified: Boolean,
+                curFree: Boolean
+            ): Triple<String, Boolean, Boolean> {
+                if (slot.verified && slot.modelId.isNotBlank()) {
+                    return Triple(slot.modelId, true, slot.isFree)
+                }
+                val preserveExisting = curVerified && curId.isNotBlank() &&
+                    (sameKeyAndEndpoint || slot.rateLimited || slot.transientError || report.rateLimited || report.transientError)
+                if (preserveExisting) {
+                    return Triple(curId, true, curFree)
+                }
+                return if (!sameKeyAndEndpoint && !slot.rateLimited && !slot.transientError && !report.rateLimited && !report.transientError) {
+                    Triple("", false, false)
+                } else {
+                    Triple(curId, curVerified, curFree)
+                }
+            }
+
+            val (chatId, chatVer, chatFree) = resolveSlot(report.chat, current.chatModelId, current.chatModelVerified, current.chatModelFree)
+            val (voiceId, voiceVer, voiceFree) = resolveSlot(report.voice, current.voiceLiveModelId, current.voiceModelVerified, current.voiceModelFree)
+            val (imgId, imgVer, imgFree) = resolveSlot(report.image, current.imageModelId, current.imageModelVerified, current.imageModelFree)
+            val (vidId, vidVer, vidFree) = resolveSlot(report.video, current.videoModelId, current.videoModelVerified, current.videoModelFree)
+
+            return current.copy(
+                chatModelId = chatId,
+                voiceLiveModelId = voiceId,
+                imageModelId = imgId,
+                videoModelId = vidId,
+                chatModelVerified = chatVer,
+                voiceModelVerified = voiceVer,
+                imageModelVerified = imgVer,
+                videoModelVerified = vidVer,
+                chatModelFree = chatFree,
+                voiceModelFree = voiceFree,
+                imageModelFree = imgFree,
+                videoModelFree = vidFree,
+                discoveredModelsCsv = if (report.discoveredModels.isNotEmpty()) {
+                    report.discoveredModels.take(300).joinToString(",")
+                } else current.discoveredModelsCsv,
+                lastModelVerifyAt = System.currentTimeMillis()
+            )
+        }
+    }
 }

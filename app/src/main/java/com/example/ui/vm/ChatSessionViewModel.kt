@@ -88,6 +88,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     val audioLevel: StateFlow<Float> = speechController.audioLevel
     val partialTranscript: StateFlow<String> = speechController.partialTranscript
     val speechError: StateFlow<String?> = speechController.lastError
+    val transientStatusMessage: StateFlow<String?> = speechController.transientStatusMessage
     val voiceFallbackBanner: StateFlow<String?> = speechController.voiceFallbackBanner
     val isMuted: StateFlow<Boolean> = speechController.isMuted
     val isSpeakerOn: StateFlow<Boolean> = speechController.isSpeakerOn
@@ -272,22 +273,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
         if (!isAction) return
 
-        val ackText = when (parsed) {
-            is NluIntent.AppAutomation -> "Theek hai, ${parsed.appQuery} khol raha hoon."
-            is NluIntent.SendMessage -> "Theek hai, ${parsed.appQuery} par message bhej raha hoon."
-            is NluIntent.OpenApp -> "Theek hai, ${parsed.appQuery} khol raha hoon."
-            is NluIntent.CallContact -> "Theek hai, ${parsed.contactName} ko call laga raha hoon."
-            is NluIntent.AiCallRequest -> "Theek hai, ${parsed.contactName} ko call karne ke liye tayar hoon."
-            else -> "Theek hai, kar raha hoon."
-        }
-        speechController.stopLiveVoiceSession()
-        speechController.speak(
-            text = ackText,
-            voiceId = voiceId,
-            rate = settings.value.speechRate,
-            activeProvider = voiceProvider,
-            apiKey = apiKey
-        )
+        // Keep Live WebSocket audio streaming instead of firing a separate REST TTS call (avoids HTTP 429 quota spikes).
         submitUserInput(clean, sourceMode = "VOICE")
     }
 
@@ -1033,7 +1019,8 @@ Rules:
         )
 
         val s = settings.value
-        if (speakReply && s.voiceAssistantEnabled && (s.autoSpeak || sourceMode == "VOICE")) {
+        val skipRestTts = speechController.isLiveVoiceActive || speechController.isInRateLimitCooldown()
+        if (speakReply && !skipRestTts && s.voiceAssistantEnabled && (s.autoSpeak || sourceMode == "VOICE")) {
             val resolvedProv = activeProvider ?: dao.getAllProvidersOnce().let { list ->
                 list.firstOrNull { it.isDefault } ?: list.firstOrNull()
             }

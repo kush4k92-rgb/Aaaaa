@@ -198,4 +198,140 @@ class JarvisCallAndProviderTest {
         )
         assertTrue("Should ignore brief 100ms mic blip", !blip)
     }
+
+    @Test
+    fun `sticky verify merge preserves verified models on same key and transient 429`() {
+        val verifiedState = com.example.data.prefs.JarvisSettings(
+            chatModelId = "gemini-2.5-flash",
+            voiceLiveModelId = "gemini-2.5-flash-native-audio-latest",
+            imageModelId = "imagen-3.0-generate-002",
+            videoModelId = "veo-2.0-generate-001",
+            chatModelVerified = true,
+            voiceModelVerified = true,
+            imageModelVerified = true,
+            videoModelVerified = true,
+            chatModelFree = true,
+            voiceModelFree = true
+        )
+
+        // 1. Transient HTTP 429 report must NEVER clear already-verified models (even if sameKeyAndEndpoint = false)
+        val rateLimitedSlot = com.example.core.VerifiedSlotResult(
+            modelId = "",
+            verified = false,
+            isFree = false,
+            detail = "Rate limited (429)",
+            rateLimited = true,
+            transientError = true
+        )
+        val report429 = com.example.core.AutoVerifyReport(
+            ok = false,
+            message = "Rate limited (429)",
+            discoveredModels = emptyList(),
+            chat = rateLimitedSlot,
+            voice = rateLimitedSlot,
+            image = rateLimitedSlot,
+            video = rateLimitedSlot,
+            rateLimited = true,
+            transientError = true
+        )
+        val after429 = com.example.ui.vm.SettingsViewModel.mergeVerifyReportWithStickyState(
+            current = verifiedState,
+            report = report429,
+            sameKeyAndEndpoint = false
+        )
+        assertEquals("gemini-2.5-flash", after429.chatModelId)
+        assertTrue(after429.chatModelVerified)
+        assertEquals("gemini-2.5-flash-native-audio-latest", after429.voiceLiveModelId)
+        assertTrue(after429.voiceModelVerified)
+
+        // 2. Same key & endpoint non-verified check must also preserve existing verified models
+        val unverifiedSlot = com.example.core.VerifiedSlotResult("", false, false, "Timed out")
+        val sameKeyReport = com.example.core.AutoVerifyReport(
+            ok = false,
+            message = "No models verified",
+            discoveredModels = emptyList(),
+            chat = unverifiedSlot,
+            voice = unverifiedSlot,
+            image = unverifiedSlot,
+            video = unverifiedSlot
+        )
+        val afterSameKey = com.example.ui.vm.SettingsViewModel.mergeVerifyReportWithStickyState(
+            current = verifiedState,
+            report = sameKeyReport,
+            sameKeyAndEndpoint = true
+        )
+        assertEquals("gemini-2.5-flash", afterSameKey.chatModelId)
+        assertTrue(afterSameKey.chatModelVerified)
+        assertEquals("gemini-2.5-flash-native-audio-latest", afterSameKey.voiceLiveModelId)
+        assertTrue(afterSameKey.voiceModelVerified)
+
+        // 3. Brand-new key with definitive non-transient failure clears slots cleanly
+        val afterNewKeyFail = com.example.ui.vm.SettingsViewModel.mergeVerifyReportWithStickyState(
+            current = verifiedState,
+            report = sameKeyReport,
+            sameKeyAndEndpoint = false
+        )
+        assertEquals("", afterNewKeyFail.chatModelId)
+        assertTrue(!afterNewKeyFail.chatModelVerified)
+        assertEquals("", afterNewKeyFail.voiceLiveModelId)
+        assertTrue(!afterNewKeyFail.voiceModelVerified)
+    }
+
+    @Test
+    fun `formatTtsError converts raw HTTP 429 JSON to clean message and triggers cooldown`() {
+        val raw429 = """{
+            "error": {
+                "code": 429,
+                "message": "You exceeded your current quota, please check your plan and billing details.",
+                "status": "RESOURCE_EXHAUSTED"
+            }
+        }"""
+        val formatted429 = SpeechSessionController.formatTtsError(
+            code = 429,
+            rawBody = raw429,
+            modelId = "gemini-2.5-flash-preview-tts",
+            providerLabel = "Gemini TTS"
+        )
+        assertEquals(
+            "API Free Quota Reached (429). Wait 60s or switch API key / model.",
+            formatted429
+        )
+        assertTrue(!formatted429.contains("{"))
+        assertEquals("API Quota Reached (429)", SpeechSessionController.shortStatusLabel(formatted429))
+
+        val formatted500 = SpeechSessionController.formatTtsError(
+            code = 500,
+            rawBody = """{"error":{"message":"Internal backend error"}}""",
+            modelId = "gemini-2.5-flash-preview-tts",
+            providerLabel = "Gemini TTS"
+        )
+        assertEquals("Gemini TTS HTTP 500: Internal backend error", formatted500)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        assertTrue(!controller.isInRateLimitCooldown(1_000L))
+        controller.triggerRateLimitCooldown(1_000L)
+        assertTrue(controller.isInRateLimitCooldown(20_000L))
+        assertEquals(11L, controller.remainingCooldownSeconds(20_000L))
+        assertTrue(!controller.isInRateLimitCooldown(32_000L))
+        controller.release()
+    }
+
+    @Test
+    fun `classifyModels prioritizes fast flash chat models for quick verification`() {
+        val ai = com.example.core.AiProviderClient()
+        val classified = ai.classifyModels(
+            models = listOf(
+                "models/gemini-2.5-pro",
+                "models/gemini-3.1-flash-lite",
+                "models/gemini-2.5-flash",
+                "models/gemini-2.5-flash-native-audio-latest"
+            ),
+            protocol = "gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta"
+        )
+        assertEquals("gemini-2.5-flash", classified.chatCandidates.first())
+        assertEquals("gemini-3.1-flash-lite", classified.chatCandidates[1])
+        assertEquals("gemini-2.5-flash-native-audio-latest", classified.voiceCandidates.first())
+    }
 }

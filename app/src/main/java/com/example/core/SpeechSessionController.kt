@@ -98,6 +98,9 @@ class SpeechSessionController(private val context: Context) {
     private val _voiceFallbackBanner = MutableStateFlow<String?>(null)
     val voiceFallbackBanner: StateFlow<String?> = _voiceFallbackBanner.asStateFlow()
 
+    private val _transientStatusMessage = MutableStateFlow<String?>(null)
+    val transientStatusMessage: StateFlow<String?> = _transientStatusMessage.asStateFlow()
+
     private val _ttsProgress = MutableStateFlow<String?>(null)
     val ttsProgress: StateFlow<String?> = _ttsProgress.asStateFlow()
 
@@ -135,6 +138,7 @@ class SpeechSessionController(private val context: Context) {
     private var echoCanceler: AcousticEchoCanceler? = null
     private var recordJob: Job? = null
     private var watchdogJob: Job? = null
+    private var transientStatusJob: Job? = null
     private var pcmBufferStream: ByteArrayOutputStream? = null
     private var manualRecordingActive = false
     private var vadListeningActive = false
@@ -144,10 +148,15 @@ class SpeechSessionController(private val context: Context) {
     private var activeUserTranscriptListener: ((String) -> Unit)? = null
     internal var watchdogTimeoutMs: Long = WATCHDOG_TIMEOUT_MS
 
+    val isLiveVoiceActive: Boolean
+        get() = liveVoiceClient?.isActive == true
+
     @Volatile
     private var playbackCancelled = false
     @Volatile
     private var lastTtsFinishedAtMs: Long = 0L
+    @Volatile
+    internal var rateLimitedUntilMs: Long = 0L
     @Volatile
     private var configuredVoiceProvider: ProviderProfileEntity? = null
     @Volatile
@@ -178,6 +187,31 @@ class SpeechSessionController(private val context: Context) {
 
     fun clearVoiceFallbackBanner() {
         _voiceFallbackBanner.value = null
+    }
+
+    internal fun showTransientStatus(message: String, durationMs: Long = TRANSIENT_STATUS_DURATION_MS) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        transientStatusJob?.cancel()
+        _transientStatusMessage.value = clean
+        transientStatusJob = scope.launch {
+            delay(durationMs)
+            mainHandler.post {
+                if (_transientStatusMessage.value == clean) {
+                    _transientStatusMessage.value = null
+                }
+            }
+        }
+    }
+
+    internal fun isInRateLimitCooldown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < rateLimitedUntilMs
+
+    internal fun remainingCooldownSeconds(nowMs: Long = System.currentTimeMillis()): Long =
+        ((rateLimitedUntilMs - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+
+    internal fun triggerRateLimitCooldown(nowMs: Long = System.currentTimeMillis()) {
+        rateLimitedUntilMs = nowMs + RATE_LIMIT_COOLDOWN_MS
     }
 
     /**
@@ -253,14 +287,16 @@ class SpeechSessionController(private val context: Context) {
         stopPcmCaptureInternal()
         _ttsProgress.value = null
         _audioLevel.value = 0f
-        _lastError.value = "${stalledState.statusPill} timed out — tap reactor to retry."
+        val msg = "${stalledState.statusPill} timed out — tap reactor to retry."
+        _lastError.value = msg
+        showTransientStatus("${stalledState.statusPill} timed out")
         _state.value = SessionVisualState.IDLE
         notifyStatusIfRunning("Ready")
     }
 
     /**
      * Fatal error latch: transitions ONCE to ERROR, stops listening/recording/playback,
-     * and never silently substitutes Android system TTS or loops endlessly.
+     * shows the short reason on Home StatusPill for 3s, and never substitutes Android system TTS.
      */
     internal fun latchFatalVoiceError(message: String, showActionBanner: Boolean = false) {
         cancelWatchdog()
@@ -268,6 +304,7 @@ class SpeechSessionController(private val context: Context) {
         stopAudioPlayback()
         _audioLevel.value = 0f
         _lastError.value = message
+        showTransientStatus(shortStatusLabel(message))
         if (showActionBanner) {
             _voiceFallbackBanner.value = message
         }
@@ -373,8 +410,13 @@ class SpeechSessionController(private val context: Context) {
                         cancelWatchdog()
                     }
                     if (isError) {
-                        _lastError.value = status
-                        _voiceFallbackBanner.value = status
+                        val formatted = if (status.contains("429")) {
+                            triggerRateLimitCooldown()
+                            RATE_LIMIT_429_MESSAGE
+                        } else status
+                        _lastError.value = formatted
+                        _voiceFallbackBanner.value = formatted
+                        showTransientStatus(shortStatusLabel(formatted))
                     } else {
                         _lastError.value = null
                         _voiceFallbackBanner.value = null
@@ -478,6 +520,7 @@ class SpeechSessionController(private val context: Context) {
                     if (_state.value == SessionVisualState.LISTENING) {
                         _state.value = SessionVisualState.IDLE
                         _lastError.value = "No speech detected. Tap reactor to speak."
+                        showTransientStatus("No speech detected")
                     }
                     notifyStatusIfRunning("Ready")
                 }
@@ -803,7 +846,8 @@ class SpeechSessionController(private val context: Context) {
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                return false to "STT HTTP ${resp.code}: ${raw.take(200)}"
+                if (resp.code == 429) triggerRateLimitCooldown()
+                return false to formatTtsError(resp.code, raw, modelId = model, providerLabel = "STT")
             }
             val text = JSONObject(raw).optString("text").trim()
             return if (text.isNotBlank()) true to text else false to "Transcription returned empty text."
@@ -851,7 +895,8 @@ class SpeechSessionController(private val context: Context) {
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                return false to "Gemini STT HTTP ${resp.code}: ${raw.take(200)}"
+                if (resp.code == 429) triggerRateLimitCooldown()
+                return false to formatTtsError(resp.code, raw, modelId = cleanModel, providerLabel = "Gemini STT")
             }
             val parts = JSONObject(raw).optJSONArray("candidates")
                 ?.optJSONObject(0)
@@ -920,6 +965,17 @@ class SpeechSessionController(private val context: Context) {
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val clean = text.trim()
         if (clean.isEmpty()) return@withContext false to "Enter text to speak."
+
+        if (isInRateLimitCooldown()) {
+            val waitSec = remainingCooldownSeconds()
+            val msg = "$RATE_LIMIT_429_MESSAGE (Retry paused for ${waitSec}s.)"
+            mainHandler.post {
+                _lastError.value = msg
+                _voiceFallbackBanner.value = msg
+                showTransientStatus("API Quota Reached (429)")
+            }
+            return@withContext false to msg
+        }
 
         playbackCancelled = false
         mainHandler.post { stopPcmCaptureInternal() }
@@ -993,6 +1049,17 @@ class SpeechSessionController(private val context: Context) {
         val clean = text.trim()
         if (clean.isEmpty()) return
 
+        if (isInRateLimitCooldown()) {
+            val waitSec = remainingCooldownSeconds()
+            val msg = "$RATE_LIMIT_429_MESSAGE (Retry paused for ${waitSec}s.)"
+            mainHandler.post {
+                _lastError.value = msg
+                _voiceFallbackBanner.value = msg
+                showTransientStatus("API Quota Reached (429)")
+            }
+            return
+        }
+
         mainHandler.post { stopPcmCaptureInternal() }
 
         val (resolvedProvider, resolvedKey) = resolveEffectiveVoiceTarget(activeProvider, apiKey)
@@ -1042,12 +1109,9 @@ class SpeechSessionController(private val context: Context) {
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val err = resp.body?.string().orEmpty().take(180)
-                    val msg = if (resp.code == 404 || resp.code == 400) {
-                        "Active model does not support AI Voice/TTS (HTTP ${resp.code}). Tap Auto-Verify & Select Voice Model."
-                    } else {
-                        "Provider TTS HTTP ${resp.code}: $err"
-                    }
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.code == 429) triggerRateLimitCooldown()
+                    val msg = formatTtsError(resp.code, raw, modelId = ttsModel, providerLabel = "Provider TTS")
                     mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
                     return@runCatching false to msg
                 }
@@ -1155,11 +1219,8 @@ class SpeechSessionController(private val context: Context) {
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val msg = if (resp.code == 404 || resp.code == 400) {
-                        "Active model ($ttsModel) does not support AI Voice output (HTTP ${resp.code}). Tap Auto-Verify & Select Voice Model."
-                    } else {
-                        "Gemini TTS HTTP ${resp.code}: ${raw.take(200)}"
-                    }
+                    if (resp.code == 429) triggerRateLimitCooldown()
+                    val msg = formatTtsError(resp.code, raw, modelId = ttsModel, providerLabel = "Gemini TTS")
                     mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
                     return@runCatching false to msg
                 }
@@ -1338,5 +1399,54 @@ class SpeechSessionController(private val context: Context) {
     companion object {
         const val SAMPLE_RATE_IN = 16000
         const val WATCHDOG_TIMEOUT_MS = 8_000L
+        const val RATE_LIMIT_COOLDOWN_MS = 30_000L
+        const val TRANSIENT_STATUS_DURATION_MS = 3_000L
+        const val RATE_LIMIT_429_MESSAGE = "API Free Quota Reached (429). Wait 60s or switch API key / model."
+
+        /**
+         * Formats HTTP errors from TTS/STT/Voice APIs cleanly so users never see raw JSON dumps.
+         */
+        fun formatTtsError(
+            code: Int,
+            rawBody: String,
+            modelId: String = "",
+            providerLabel: String = "AI Voice"
+        ): String {
+            if (code == 429) return RATE_LIMIT_429_MESSAGE
+            if (code == 404 || code == 400) {
+                val modelPart = if (modelId.isNotBlank()) " ($modelId)" else ""
+                return "Active model$modelPart does not support AI Voice output (HTTP $code). Tap Auto-Verify & Select Voice Model."
+            }
+            val parsedMsg = runCatching {
+                val root = JSONObject(rawBody)
+                val errObj = root.optJSONObject("error")
+                val msg = errObj?.optString("message").orEmpty().ifBlank { root.optString("message").orEmpty() }
+                msg.trim()
+            }.getOrDefault("")
+            val cleanMsg = parsedMsg.replace(Regex("\\s+"), " ").take(140)
+            return if (cleanMsg.isNotBlank()) {
+                "$providerLabel HTTP $code: $cleanMsg"
+            } else {
+                "$providerLabel failed (HTTP $code). Please retry."
+            }
+        }
+
+        /**
+         * Short single-line reason suitable for the Home Screen StatusPill.
+         */
+        fun shortStatusLabel(message: String): String {
+            val l = message.lowercase(Locale.ROOT)
+            return when {
+                l.contains("429") || l.contains("quota") -> "API Quota Reached (429)"
+                l.contains("timed out") -> "Voice timed out"
+                l.contains("no speech") -> "No speech detected"
+                l.contains("api key missing") -> "API key missing"
+                l.contains("not configured") -> "Voice not configured"
+                l.contains("permission") -> "Mic permission needed"
+                l.contains("does not support") -> "Voice model unsupported"
+                l.contains("empty") -> "No audio returned"
+                else -> message.replace(Regex("\\s+"), " ").trim().take(34)
+            }
+        }
     }
 }
