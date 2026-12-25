@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,9 +26,17 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -37,12 +47,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,7 +80,7 @@ import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.ThemeMode
 
 /**
- * Settings Hub with EXACTLY 6 destinations (no duplicates).
+ * Settings Hub with 7 destinations (no duplicates).
  */
 @Composable
 fun SettingsHubScreen(
@@ -79,11 +95,12 @@ fun SettingsHubScreen(
         Dest("3. AI Providers", "Smart Router, Direct & Custom API keys", Icons.Rounded.Hub, JarvisRoutes.SETTINGS_PROVIDERS),
         Dest("4. Intelligence & Mind", "Instructions, Memory, Skills & Knowledge Base", Icons.Rounded.Memory, JarvisRoutes.SETTINGS_INTELLIGENCE),
         Dest("5. Vision & Attachments", "Camera/OCR preferences, formats & retention", Icons.Rounded.Visibility, JarvisRoutes.SETTINGS_VISION),
-        Dest("6. Folder Sync & Backup", "SAF folder, Export All & staged Import All", Icons.Rounded.Backup, JarvisRoutes.SETTINGS_BACKUP)
+        Dest("6. Folder Sync & Backup", "SAF folder, Export All & staged Import All", Icons.Rounded.Backup, JarvisRoutes.SETTINGS_BACKUP),
+        Dest("7. App Control & System Tools", "Installed apps, Phone Controls & Skills", Icons.Rounded.GridView, JarvisRoutes.TOOLS)
     )
 
     Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
-        SubScreenHeader("Settings", "6 destinations", onBack)
+        SubScreenHeader("Settings", "7 destinations", onBack)
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             destinations.forEach { d ->
                 JarvisCard(
@@ -246,120 +263,451 @@ fun AppearanceSettingsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VoiceSettingsScreen(
     settings: JarvisSettings,
     availableVoices: List<VoiceOption>,
     audioApiReady: Boolean,
+    speechState: SessionVisualState = SessionVisualState.IDLE,
+    voiceError: String? = null,
     onUpdate: ((JarvisSettings) -> JarvisSettings) -> Unit,
     onPreviewVoice: (VoiceOption) -> Unit,
+    onStopPreview: () -> Unit = {},
     onReset: () -> Unit,
     onBack: () -> Unit
 ) {
     val colors = JarvisTheme.colors
-    var genderTab by remember(settings.voiceGender) { mutableIntStateOf(if (settings.voiceGender == "MALE") 0 else 1) }
+    var genderTab by remember(settings.voiceGender) {
+        mutableIntStateOf(if (settings.voiceGender == "MALE") 0 else 1)
+    }
+    var languageMenuExpanded by remember { mutableStateOf(false) }
+    var playingVoiceId by remember { mutableStateOf<String?>(null) }
+    var sawSpeaking by remember { mutableStateOf(false) }
+    var previewAttempted by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize().background(colors.background).verticalScroll(rememberScrollState())) {
+    LaunchedEffect(speechState) {
+        if (speechState == SessionVisualState.SPEAKING) {
+            sawSpeaking = true
+        } else if (sawSpeaking || speechState == SessionVisualState.ERROR || speechState == SessionVisualState.INTERRUPTED) {
+            playingVoiceId = null
+            sawSpeaking = false
+        }
+    }
+
+    LaunchedEffect(voiceError) {
+        if (!voiceError.isNullOrBlank() && previewAttempted) {
+            playingVoiceId = null
+            sawSpeaking = false
+        }
+    }
+
+    val selectedLanguage = remember(settings.speechLanguage) {
+        SpeechLanguage.fromName(settings.speechLanguage)
+    }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (languageMenuExpanded) 180f else 0f,
+        label = "lang_chevron"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .verticalScroll(rememberScrollState())
+    ) {
         SubScreenHeader("Voice & Speech", "Language & genuine provider voices", onBack)
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Card 1: Core Voice Toggles
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingSwitchRow("Voice Assistant", settings.voiceAssistantEnabled) { v -> onUpdate { it.copy(voiceAssistantEnabled = v) } }
-                    SettingSwitchRow("Auto Speak Responses", settings.autoSpeak) { v -> onUpdate { it.copy(autoSpeak = v) } }
-                    SettingSwitchRow("Live Conversation Loop", settings.liveConversation) { v -> onUpdate { it.copy(liveConversation = v) } }
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
+                ) {
+                    VoiceCompactSwitchRow(
+                        label = "Voice Assistant",
+                        checked = settings.voiceAssistantEnabled,
+                        testTag = "voice_toggle_assistant"
+                    ) { v -> onUpdate { it.copy(voiceAssistantEnabled = v) } }
+                    VoiceCompactSwitchRow(
+                        label = "Auto Speak Responses",
+                        checked = settings.autoSpeak,
+                        testTag = "voice_toggle_auto_speak"
+                    ) { v -> onUpdate { it.copy(autoSpeak = v) } }
+                    VoiceCompactSwitchRow(
+                        label = "Live Conversation Loop",
+                        checked = settings.liveConversation,
+                        testTag = "voice_toggle_live_loop"
+                    ) { v -> onUpdate { it.copy(liveConversation = v) } }
                 }
             }
 
-            // Speech Language (Auto Detect default; priority Hindi, Hinglish, Bhojpuri, English)
+            // Card 2: Speech Language (Slim Dropdown)
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Speech Language", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                    SpeechLanguage.entries.forEach { lang ->
-                        val sel = settings.speechLanguage == lang.name
-                        Surface(
-                            onClick = { onUpdate { it.copy(speechLanguage = lang.name) } },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (sel) colors.accent.copy(alpha = 0.14f) else colors.raised,
-                            border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Speech Language",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.raised)
+                                .border(
+                                    1.dp,
+                                    if (languageMenuExpanded) colors.accent else colors.border,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .testTag("speech_language_dropdown")
+                                .clickable { languageMenuExpanded = true }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                lang.label,
+                                text = selectedLanguage.label,
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = if (sel) colors.accent else colors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Select speech language",
+                                tint = colors.textSecondary,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .rotate(chevronRotation)
                             )
                         }
-                    }
-                }
-            }
-
-            // AI Voice Selector (Male / Female tabs — tap to preview, NO separate Test/Stop rows)
-            JarvisCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("AI Voice Selector (tap voice to preview)", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
-                    SecondaryTabRow(selectedTabIndex = genderTab, containerColor = colors.surface, contentColor = colors.accent) {
-                        Tab(selected = genderTab == 0, onClick = { genderTab = 0; onUpdate { it.copy(voiceGender = "MALE") } }, text = { Text("Male", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
-                        Tab(selected = genderTab == 1, onClick = { genderTab = 1; onUpdate { it.copy(voiceGender = "FEMALE") } }, text = { Text("Female", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) })
-                    }
-                    val targetGender = if (genderTab == 0) "MALE" else "FEMALE"
-                    val filteredVoices = availableVoices.filter { it.gender == targetGender }
-                    if (filteredVoices.isEmpty()) {
-                        Text(
-                            if (!audioApiReady) "Configure & auto-verify an AI Voice model in AI Providers." else "No $targetGender voices available.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        )
-                    } else {
-                        filteredVoices.forEach { v ->
-                            val sel = settings.selectedVoiceId == v.id
-                            Surface(
-                                onClick = {
-                                    onUpdate { it.copy(selectedVoiceId = v.id, voiceGender = targetGender) }
-                                    onPreviewVoice(v)
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (sel) colors.accent.copy(alpha = 0.16f) else colors.raised,
-                                border = BorderStroke(1.dp, if (sel) colors.accent else colors.border)
-                            ) {
-                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(v.displayName, style = MaterialTheme.typography.bodyMedium, color = if (sel) colors.accent else colors.textPrimary)
-                                        Text(v.locale, style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
-                                    }
-                                    Text("Preview", style = MaterialTheme.typography.labelSmall, color = colors.accent)
-                                }
+                        DropdownMenu(
+                            expanded = languageMenuExpanded,
+                            onDismissRequest = { languageMenuExpanded = false },
+                            modifier = Modifier
+                                .fillMaxWidth(0.86f)
+                                .background(colors.surface)
+                                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                        ) {
+                            SpeechLanguage.entries.forEach { lang ->
+                                val sel = settings.speechLanguage == lang.name
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = lang.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (sel) colors.accent else colors.textPrimary,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    onClick = {
+                                        onUpdate { it.copy(speechLanguage = lang.name) }
+                                        languageMenuExpanded = false
+                                    },
+                                    modifier = Modifier.testTag("speech_lang_option_${lang.name.lowercase()}")
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Speech Speed slider for AI Voice playback
+            // Card 3: AI Voices (Slim single-line rows + circular cyan Play/Stop button)
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text("Speech Speed (${String.format("%.2f", settings.speechRate)}x)", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "AI Voices",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    SecondaryTabRow(
+                        selectedTabIndex = genderTab,
+                        containerColor = colors.surface,
+                        contentColor = colors.accent,
+                        indicator = {
+                            TabRowDefaults.SecondaryIndicator(
+                                modifier = Modifier.tabIndicatorOffset(genderTab, matchContentSize = false),
+                                height = 2.dp,
+                                color = colors.accent
+                            )
+                        },
+                        divider = {
+                            HorizontalDivider(thickness = 1.dp, color = colors.border)
+                        }
+                    ) {
+                        Tab(
+                            selected = genderTab == 0,
+                            onClick = {
+                                genderTab = 0
+                                onUpdate { it.copy(voiceGender = "MALE") }
+                            },
+                            modifier = Modifier.testTag("voice_tab_male"),
+                            text = {
+                                Text(
+                                    "Male",
+                                    color = if (genderTab == 0) colors.accent else colors.textSecondary,
+                                    fontWeight = if (genderTab == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        )
+                        Tab(
+                            selected = genderTab == 1,
+                            onClick = {
+                                genderTab = 1
+                                onUpdate { it.copy(voiceGender = "FEMALE") }
+                            },
+                            modifier = Modifier.testTag("voice_tab_female"),
+                            text = {
+                                Text(
+                                    "Female",
+                                    color = if (genderTab == 1) colors.accent else colors.textSecondary,
+                                    fontWeight = if (genderTab == 1) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        )
+                    }
+
+                    val targetGender = if (genderTab == 0) "MALE" else "FEMALE"
+                    val filteredVoices = remember(availableVoices, targetGender) {
+                        availableVoices.filter { it.gender == targetGender }
+                    }
+                    if (filteredVoices.isEmpty()) {
+                        Text(
+                            if (!audioApiReady) {
+                                "Configure & auto-verify an AI Voice model in AI Providers."
+                            } else {
+                                "No $targetGender voices available."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            filteredVoices.forEach { v ->
+                                val sel = settings.selectedVoiceId == v.id
+                                val isPlaying = playingVoiceId == v.id
+                                val label = remember(v.displayName) { formatConciseVoiceLabel(v.displayName) }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (sel) colors.accent.copy(alpha = 0.14f) else colors.raised)
+                                        .border(
+                                            width = if (sel) 1.5.dp else 1.dp,
+                                            color = if (sel) colors.accent else colors.border,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .testTag("voice_row_${v.id}")
+                                        .clickable {
+                                            onUpdate { it.copy(selectedVoiceId = v.id, voiceGender = targetGender) }
+                                        }
+                                        .padding(start = 12.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontSize = 14.sp,
+                                        color = if (sel) colors.accent else colors.textPrimary,
+                                        fontWeight = if (sel) FontWeight.Medium else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("voice_play_btn_${v.id}")
+                                            .clickable {
+                                                onUpdate { it.copy(selectedVoiceId = v.id, voiceGender = targetGender) }
+                                                if (isPlaying) {
+                                                    playingVoiceId = null
+                                                    sawSpeaking = false
+                                                    onStopPreview()
+                                                } else {
+                                                    previewAttempted = true
+                                                    sawSpeaking = false
+                                                    playingVoiceId = v.id
+                                                    onPreviewVoice(v)
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.accent),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                                contentDescription = if (isPlaying) "Stop voice sample" else "Play voice sample",
+                                                tint = colors.background,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (previewAttempted && !voiceError.isNullOrBlank()) {
+                        Text(
+                            text = voiceError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("voice_error_text")
+                        )
+                    }
+                }
+            }
+
+            // Card 4: Audio Properties (Speech Adjustments)
+            JarvisCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        "Audio Properties (Speech Adjustments)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                    Text(
+                        "Speech Speed (${String.format("%.2f", settings.speechRate)}x)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
                     Slider(
                         value = settings.speechRate,
                         onValueChange = { v -> onUpdate { it.copy(speechRate = v) } },
                         valueRange = 0.6f..1.6f,
-                        colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent)
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accent,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = colors.border
+                        ),
+                        modifier = Modifier.testTag("voice_speed_slider")
                     )
-                    Text("Speech Pitch (${String.format("%.2f", settings.speechPitch)}x)", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    Text(
+                        "Speech Pitch (${String.format("%.2f", settings.speechPitch)}x)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
                     Slider(
                         value = settings.speechPitch,
                         onValueChange = { v -> onUpdate { it.copy(speechPitch = v) } },
                         valueRange = 0.6f..1.5f,
-                        colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent)
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accent,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = colors.border
+                        ),
+                        modifier = Modifier.testTag("voice_pitch_slider")
                     )
                 }
             }
 
-            OutlinedButton(onClick = onReset, modifier = Modifier.fillMaxWidth()) { Text("Reset Voice & Speech") }
-            Spacer(modifier = Modifier.height(16.dp))
+            OutlinedButton(
+                onClick = onReset,
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, colors.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .testTag("voice_reset_btn")
+            ) {
+                Text("Reset Voice & Speech", color = colors.textSecondary, style = MaterialTheme.typography.labelLarge)
+            }
+            Spacer(modifier = Modifier.height(12.dp))
         }
+    }
+}
+
+private fun formatConciseVoiceLabel(raw: String): String {
+    val withoutPrefix = raw
+        .substringAfter("•", missingDelimiterValue = raw)
+        .trim()
+    val parenStart = withoutPrefix.indexOf('(')
+    val parenEnd = withoutPrefix.indexOf(')')
+    return if (parenStart > 0 && parenEnd > parenStart) {
+        val name = withoutPrefix.substring(0, parenStart).trim()
+        val tone = withoutPrefix.substring(parenStart + 1, parenEnd).trim()
+        "$name • $tone"
+    } else {
+        withoutPrefix
+    }
+}
+
+@Composable
+private fun VoiceCompactSwitchRow(
+    label: String,
+    checked: Boolean,
+    testTag: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val colors = JarvisTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clickable { onCheckedChange(!checked) }
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textPrimary,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = colors.background,
+                checkedTrackColor = colors.accent,
+                checkedBorderColor = colors.accent,
+                uncheckedThumbColor = colors.textSecondary,
+                uncheckedTrackColor = colors.raised,
+                uncheckedBorderColor = colors.border
+            )
+        )
     }
 }
 

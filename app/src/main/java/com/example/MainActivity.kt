@@ -126,7 +126,6 @@ private fun JarvisRoot(
             JarvisRoutes.CHAT,
             JarvisRoutes.VISION,
             JarvisRoutes.STUDIOS,
-            JarvisRoutes.TOOLS,
             JarvisRoutes.PROFILE
         )
     }

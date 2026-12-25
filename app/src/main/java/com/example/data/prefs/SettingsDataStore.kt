@@ -31,7 +31,19 @@ enum class SpeechLanguage(val label: String, val localeTag: String) {
     HINDI("Hindi (हिंदी)", "hi-IN"),
     HINGLISH("Hinglish", "en-IN"),
     BHOJPURI("Bhojpuri (भोजपुरी)", "bho-IN"),
-    ENGLISH("English", "en-US");
+    ENGLISH("English", "en-US"),
+    MARATHI("Marathi (मराठी)", "mr-IN"),
+    BENGALI("Bengali (বাংলা)", "bn-IN"),
+    TAMIL("Tamil (தமிழ்)", "ta-IN"),
+    TELUGU("Telugu (తెలుగు)", "te-IN"),
+    GUJARATI("Gujarati (ગુજરાતી)", "gu-IN"),
+    PUNJABI("Punjabi (ਪੰਜਾਬੀ)", "pa-IN"),
+    URDU("Urdu (اردو)", "ur-IN"),
+    SPANISH("Spanish (Español)", "es-ES"),
+    FRENCH("French (Français)", "fr-FR"),
+    GERMAN("German (Deutsch)", "de-DE"),
+    JAPANESE("Japanese (日本語)", "ja-JP"),
+    ARABIC("Arabic (العربية)", "ar-SA");
 
     companion object {
         fun fromName(name: String): SpeechLanguage = entries.firstOrNull { it.name == name } ?: AUTO

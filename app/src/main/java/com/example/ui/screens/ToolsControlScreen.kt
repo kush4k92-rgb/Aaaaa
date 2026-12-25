@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Launch
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Brightness6
@@ -76,6 +77,7 @@ fun ToolsControlScreen(
     onToggleFloatingOverlay: (Boolean) -> Unit = {},
     onToggleAutoSend: (Boolean) -> Unit = {},
     onOpenPermissions: () -> Unit = {},
+    onBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = JarvisTheme.colors
@@ -88,9 +90,11 @@ fun ToolsControlScreen(
             .background(colors.background)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            HudIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
+            Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("App Control & System Tools", style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
                 Text("Real PackageManager, AudioManager & CameraManager", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)

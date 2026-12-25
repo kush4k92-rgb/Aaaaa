@@ -235,7 +235,8 @@ fun JarvisNavGraph(
                 onToggleAutoSend = { enabled ->
                     settingsVm.updateSettings { it.copy(autoSendMessages = enabled) }
                 },
-                onOpenPermissions = { navigateSingleTop(JarvisRoutes.PERMISSIONS) }
+                onOpenPermissions = { navigateSingleTop(JarvisRoutes.PERMISSIONS) },
+                onBack = { navController.popBackStack() }
             )
         }
 
@@ -310,7 +311,12 @@ fun JarvisNavGraph(
 
         composable(JarvisRoutes.SETTINGS_HUB) {
             SettingsHubScreen(
-                onOpenDestination = { navigateSingleTop(it) },
+                onOpenDestination = { route ->
+                    if (route == JarvisRoutes.TOOLS) {
+                        onSetToolsInitialTab(0)
+                    }
+                    navigateSingleTop(route)
+                },
                 onBack = { navController.popBackStack() }
             )
         }
@@ -325,12 +331,17 @@ fun JarvisNavGraph(
         }
 
         composable(JarvisRoutes.SETTINGS_VOICE) {
+            val voiceSpeechState by settingsVm.speechState.collectAsStateWithLifecycle()
+            val voiceError by settingsVm.voiceError.collectAsStateWithLifecycle()
             VoiceSettingsScreen(
                 settings = settings,
                 availableVoices = availableVoices,
                 audioApiReady = audioApiReady,
+                speechState = voiceSpeechState,
+                voiceError = voiceError,
                 onUpdate = { settingsVm.updateSettings(it) },
                 onPreviewVoice = { settingsVm.previewVoice(it) },
+                onStopPreview = { settingsVm.stopVoicePreview() },
                 onReset = { settingsVm.resetVoice() },
                 onBack = { navController.popBackStack() }
             )
@@ -367,6 +378,7 @@ fun JarvisNavGraph(
                 docs = docs,
                 onUpdateSettings = { settingsVm.updateSettings(it) },
                 onSaveMemory = { l, v -> settingsVm.saveMemory(l, v) },
+                onUpdateMemory = { id, l, v -> settingsVm.updateMemory(id, l, v) },
                 onDeleteMemory = { settingsVm.deleteMemory(it) },
                 onClearMemories = { settingsVm.clearMemories() },
                 onToggleSkill = { id, en -> settingsVm.setSkillEnabled(id, en) },

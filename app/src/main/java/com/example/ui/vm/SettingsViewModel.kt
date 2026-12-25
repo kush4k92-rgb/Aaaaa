@@ -71,6 +71,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     val availableVoices: StateFlow<List<VoiceOption>> = speechController.availableVoices
     val audioApiReady: StateFlow<Boolean> = speechController.audioApiReady
+    val speechState: StateFlow<com.example.ui.components.SessionVisualState> = speechController.state
+    val voiceError: StateFlow<String?> = speechController.lastError
 
     private val _isVerifyingModels = MutableStateFlow(false)
     val isVerifyingModels: StateFlow<Boolean> = _isVerifyingModels.asStateFlow()
@@ -420,12 +422,24 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    fun stopVoicePreview() {
+        speechController.stopSpeaking()
+    }
+
     // ---- Memory, Skills, Knowledge Base ----
 
     fun saveMemory(label: String, value: String, category: String = "General") {
         if (label.isBlank() || value.isBlank()) return
         viewModelScope.launch {
             dao.upsertMemory(MemoryItemEntity(UUID.randomUUID().toString(), label.trim(), value.trim(), category))
+            refreshBackupSummary()
+        }
+    }
+
+    fun updateMemory(id: String, label: String, value: String, category: String = "General") {
+        if (id.isBlank() || label.isBlank() || value.isBlank()) return
+        viewModelScope.launch {
+            dao.upsertMemory(MemoryItemEntity(id, label.trim(), value.trim(), category))
             refreshBackupSummary()
         }
     }

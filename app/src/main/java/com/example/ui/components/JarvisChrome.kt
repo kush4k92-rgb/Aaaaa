@@ -71,7 +71,6 @@ val jarvisBottomTabs = listOf(
     BottomNavTab(JarvisRoutes.CHAT, "Chat", Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline),
     BottomNavTab(JarvisRoutes.VISION, "Vision", Icons.Rounded.Visibility, Icons.Outlined.Visibility),
     BottomNavTab(JarvisRoutes.STUDIOS, "Studios", Icons.Rounded.AutoAwesomeMosaic, Icons.Outlined.AutoAwesomeMosaic),
-    BottomNavTab(JarvisRoutes.TOOLS, "Tools", Icons.Rounded.GridView, Icons.Outlined.GridView),
     BottomNavTab(JarvisRoutes.PROFILE, "Profile", Icons.Rounded.Person, Icons.Outlined.PersonOutline)
 )
 
