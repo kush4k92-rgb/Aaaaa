@@ -26,12 +26,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -53,7 +54,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,7 +80,6 @@ import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.RouterMode
 import com.example.ui.components.JarvisCard
 import com.example.ui.theme.JarvisTheme
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -122,6 +121,9 @@ private data class ActiveModelSheet(
     val onSelect: (String) -> Unit
 )
 
+private val ActiveGreenDot = Color(0xFF22C55E)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProvidersSettingsScreen(
     settings: JarvisSettings,
@@ -138,11 +140,16 @@ fun ProvidersSettingsScreen(
     onCancelDiscovery: () -> Unit,
     onDiscoverModels: suspend (baseUrl: String, protocol: String, apiKey: String?) -> ModelDiscoveryResult,
     onTestConnection: suspend (baseUrl: String, protocol: String, modelId: String, apiKey: String?) -> Pair<Boolean, String>,
+    @Suppress("UNUSED_PARAMETER")
     onTestAndVerify: (suspend (baseUrl: String, protocol: String, modelId: String, apiKey: String?) -> AutoVerifyReport)? = null,
     onSelectCapabilitySlot: (slot: String, modelId: String) -> Unit = { _, _ -> },
+    @Suppress("UNUSED_PARAMETER")
     isVerifyingModels: Boolean = false,
     verifyingMediaSlot: String? = null,
+    mediaSlotErrors: Map<String, String> = emptyMap(),
+    @Suppress("UNUSED_PARAMETER")
     verifyProgress: String? = null,
+    @Suppress("UNUSED_PARAMETER")
     onReVerifyAllModels: () -> Unit = {},
     onVerifyMediaSlot: (slot: String) -> Unit = {},
     onBack: () -> Unit
@@ -152,48 +159,24 @@ fun ProvidersSettingsScreen(
     val scrollState = rememberScrollState()
     val defaultProvider = remember(providers) { providers.firstOrNull { it.isDefault } ?: providers.firstOrNull() }
 
-    var formTab by remember { mutableIntStateOf(if (defaultProvider?.tabType == "CUSTOM") 1 else 0) }
-    var selectedVendor by remember {
-        mutableStateOf(
-            defaultProvider?.takeIf { it.tabType == "DIRECT" }?.vendor
-                ?: ProviderPresets.directVendors.first().vendor
-        )
-    }
-    var baseUrl by remember {
-        mutableStateOf(defaultProvider?.baseUrl ?: ProviderPresets.directVendors.first().baseUrl)
-    }
-    var protocol by remember {
-        mutableStateOf(
-            inferProtocol(
-                defaultProvider?.baseUrl ?: ProviderPresets.directVendors.first().baseUrl,
-                defaultProvider?.protocol ?: ProviderPresets.directVendors.first().protocol
-            )
-        )
-    }
-    var modelId by remember {
-        mutableStateOf(
-            settings.chatModelId
-                .ifBlank { defaultProvider?.modelId.orEmpty() }
-                .ifBlank { ProviderPresets.directVendors.first().defaultModel }
-        )
-    }
-    var apiKey by remember { mutableStateOf("") }
-    var showProviderForm by remember { mutableStateOf(false) }
+    // Modal Bottom Sheet state for Add / Edit Provider
+    var showProviderSheet by remember { mutableStateOf(false) }
     var editingProfileId by remember { mutableStateOf<String?>(null) }
     var editingProfileLabel by remember { mutableStateOf("") }
     var editingProfileHasKey by remember { mutableStateOf(false) }
+    var formTab by remember { mutableIntStateOf(0) }
+    var selectedVendor by remember { mutableStateOf(ProviderPresets.directVendors.first().vendor) }
+    var baseUrl by remember { mutableStateOf(ProviderPresets.directVendors.first().baseUrl) }
+    var protocol by remember { mutableStateOf(ProviderPresets.directVendors.first().protocol) }
+    var modelId by remember { mutableStateOf(ProviderPresets.directVendors.first().defaultModel) }
+    var apiKey by remember { mutableStateOf("") }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
-    var statusText by remember { mutableStateOf("") }
-    var statusIsError by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var lastAutoFetchKey by remember { mutableStateOf("") }
-    var activeModelSheet by remember { mutableStateOf<ActiveModelSheet?>(null) }
+    var fetchingModels by remember { mutableStateOf(false) }
+    var testingConnection by remember { mutableStateOf(false) }
+    var testStatusText by remember { mutableStateOf("") }
+    var testStatusOk by remember { mutableStateOf<Boolean?>(null) }
 
-    LaunchedEffect(settings.chatModelId) {
-        if (editingProfileId == null && settings.chatModelId.isNotBlank() && isChatSlotModel(settings.chatModelId)) {
-            modelId = settings.chatModelId
-        }
-    }
+    var activeModelSheet by remember { mutableStateOf<ActiveModelSheet?>(null) }
 
     val allKnownModels = remember(discoveredModels, settings.discoveredModelsCsv) {
         val persisted = settings.discoveredModelsCsv.split(",").map { stripModelsPrefix(it) }.filter { it.isNotBlank() }
@@ -201,33 +184,45 @@ fun ProvidersSettingsScreen(
         (fresh + persisted).distinct().sorted()
     }
 
-    LaunchedEffect(apiKey, baseUrl, protocol) {
-        val trimmed = apiKey.trim()
-        if (trimmed.length >= 16 && !settings.localOnly && trimmed != lastAutoFetchKey) {
-            delay(700L)
-            if (apiKey.trim() == trimmed && !busy) {
-                lastAutoFetchKey = trimmed
-                val effectiveProto = inferProtocol(baseUrl, protocol)
-                protocol = effectiveProto
-                busy = true
-                val res = onDiscoverModels(baseUrl, effectiveProto, trimmed)
-                if (!res.cancelledAsStale) {
-                    if (res.ok && res.models.isNotEmpty()) {
-                        discoveredModels = res.models.map { stripModelsPrefix(it) }.distinct()
-                        val firstChat = discoveredModels.firstOrNull { isChatSlotModel(it) } ?: discoveredModels.first()
-                        if (modelId.isBlank()) {
-                            modelId = firstChat
-                        }
-                        statusText = "Fetched ${discoveredModels.size} live models."
-                        statusIsError = false
-                    } else {
-                        statusText = res.message
-                        statusIsError = true
-                    }
-                }
-                busy = false
-            }
+    fun openAddProviderSheet() {
+        onCancelDiscovery()
+        val preset = ProviderPresets.directVendors.first()
+        editingProfileId = null
+        editingProfileLabel = ""
+        editingProfileHasKey = false
+        formTab = 0
+        selectedVendor = preset.vendor
+        baseUrl = preset.baseUrl
+        protocol = preset.protocol
+        modelId = settings.chatModelId.ifBlank { preset.defaultModel }.let(::stripModelsPrefix)
+        apiKey = ""
+        testStatusText = ""
+        testStatusOk = null
+        fetchingModels = false
+        testingConnection = false
+        showProviderSheet = true
+    }
+
+    fun openEditProviderSheet(p: ProviderProfileEntity) {
+        onCancelDiscovery()
+        editingProfileId = p.id
+        editingProfileLabel = p.name.ifBlank { p.vendor }
+        editingProfileHasKey = p.hasApiKey
+        formTab = if (p.tabType == "CUSTOM") 1 else 0
+        if (p.tabType == "DIRECT") {
+            selectedVendor = ProviderPresets.directVendors
+                .firstOrNull { it.vendor.equals(p.vendor, ignoreCase = true) }?.vendor
+                ?: p.vendor
         }
+        baseUrl = p.baseUrl
+        protocol = inferProtocol(p.baseUrl, p.protocol)
+        modelId = stripModelsPrefix(p.modelId.ifBlank { settings.chatModelId })
+        apiKey = ""
+        testStatusText = ""
+        testStatusOk = null
+        fetchingModels = false
+        testingConnection = false
+        showProviderSheet = true
     }
 
     Column(
@@ -236,13 +231,13 @@ fun ProvidersSettingsScreen(
             .background(colors.background)
             .verticalScroll(scrollState)
     ) {
-        SubScreenHeader("AI Providers", "Encrypted via Android Keystore", onBack)
+        SubScreenHeader("AI Providers", "Encrypted via Keystore", onBack)
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             AnimatedVisibility(visible = settings.localOnly) {
                 Row(
@@ -266,8 +261,8 @@ fun ProvidersSettingsScreen(
                     Button(
                         onClick = onDisableLocalOnly,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.heightIn(min = 34.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 36.dp)
                     ) {
                         Text("Turn Off", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
@@ -277,20 +272,20 @@ fun ProvidersSettingsScreen(
             // CARD 1: Router & Mode
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "Router & Mode",
-                        style = MaterialTheme.typography.titleSmall,
+                        text = "Router & Mode",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
                         color = colors.textPrimary,
                         fontWeight = FontWeight.SemiBold
                     )
 
                     val activeMode = RouterMode.fromName(settings.routerMode)
                     CompactDropdownRow(
-                        labelText = "Smart Router Mode: ${activeMode.label}",
-                        options = RouterMode.entries.map { it.name to "${it.label} — ${it.subtitle}" },
+                        labelText = "Smart Router: ${activeMode.label}",
+                        options = RouterMode.entries.map { it.name to it.label },
                         selectedKey = activeMode.name,
                         testTag = "router_mode_dropdown",
                         onSelect = { key -> onUpdateSettings { it.copy(routerMode = key) } }
@@ -303,7 +298,7 @@ fun ProvidersSettingsScreen(
                         onCheckedChange = { v -> onUpdateSettings { it.copy(freeModelsOnly = v) } }
                     )
                     CompactSwitchRow(
-                        label = "Local Only (block external network)",
+                        label = "Local Only",
                         checked = settings.localOnly,
                         testTag = "local_only_switch",
                         onCheckedChange = { v -> onUpdateSettings { it.copy(localOnly = v) } }
@@ -311,499 +306,120 @@ fun ProvidersSettingsScreen(
                 }
             }
 
-            // + Add Provider trigger button (keeps screen clean when form is collapsed)
-            Button(
-                onClick = {
-                    if (showProviderForm && editingProfileId == null) {
-                        showProviderForm = false
-                        onCancelDiscovery()
-                    } else {
-                        onCancelDiscovery()
-                        editingProfileId = null
-                        editingProfileLabel = ""
-                        editingProfileHasKey = false
-                        formTab = 0
-                        val preset = ProviderPresets.directVendors.first()
-                        selectedVendor = preset.vendor
-                        baseUrl = preset.baseUrl
-                        protocol = preset.protocol
-                        modelId = preset.defaultModel
-                        apiKey = ""
-                        statusText = ""
-                        statusIsError = false
-                        lastAutoFetchKey = ""
-                        showProviderForm = true
-                    }
-                },
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accent.copy(alpha = 0.16f),
-                    contentColor = colors.accent
-                ),
-                border = BorderStroke(1.2.dp, colors.accent.copy(alpha = 0.7f)),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("add_provider_btn")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "Add provider",
-                    tint = colors.accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (showProviderForm && editingProfileId == null) "Hide Provider Form" else "Add Provider",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.accent,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-
-            // CARD 2: Collapsible Add / Edit Provider Form (hidden by default)
-            AnimatedVisibility(visible = showProviderForm) {
-            JarvisCard(modifier = Modifier.fillMaxWidth().testTag("provider_form_card")) {
+            // CARD 2: Saved Providers
+            JarvisCard(modifier = Modifier.fillMaxWidth().testTag("saved_providers_card")) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    AnimatedVisibility(visible = editingProfileId != null) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.accent.copy(alpha = 0.12f))
-                                .border(1.dp, colors.accent.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                                .testTag("editing_provider_banner"),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                Icons.Rounded.Edit,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Editing: ${editingProfileLabel.ifBlank { selectedVendor }}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.accent,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "Cancel",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textPrimary,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("cancel_edit_provider_btn")
-                                    .clickable {
-                                        editingProfileId = null
-                                        editingProfileLabel = ""
-                                        editingProfileHasKey = false
-                                        apiKey = ""
-                                        statusText = ""
-                                        showProviderForm = false
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = if (editingProfileId != null) "Update Provider" else "Add / Configure Provider",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.textPrimary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
-                    // Direct API / Custom API tabs
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            listOf(0 to "Direct API", 1 to "Custom API").forEach { (idx, label) ->
-                                val selected = formTab == idx
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .clickable {
-                                            onCancelDiscovery()
-                                            formTab = idx
-                                            if (idx == 0) {
-                                                val preset = ProviderPresets.byVendor(selectedVendor)
-                                                baseUrl = preset.baseUrl
-                                                protocol = preset.protocol
-                                                if (modelId.isBlank()) {
-                                                    modelId = preset.defaultModel
-                                                }
-                                            } else {
-                                                protocol = inferProtocol(baseUrl, protocol)
-                                            }
-                                        },
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (selected) colors.accent else colors.textSecondary,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(vertical = 8.dp)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(if (selected) 2.5.dp else 1.dp)
-                                            .background(if (selected) colors.accent else colors.border)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (formTab == 0) {
-                        CompactDropdownRow(
-                            labelText = "Provider: $selectedVendor",
-                            options = ProviderPresets.directVendors.map { it.vendor to it.vendor },
-                            selectedKey = selectedVendor,
-                            testTag = "provider_vendor_dropdown",
-                            onSelect = { vendorName ->
-                                onCancelDiscovery()
-                                val preset = ProviderPresets.byVendor(vendorName)
-                                selectedVendor = preset.vendor
-                                baseUrl = preset.baseUrl
-                                protocol = preset.protocol
-                                modelId = preset.defaultModel
-                                discoveredModels = emptyList()
-                                statusText = ""
-                                lastAutoFetchKey = ""
-                            }
-                        )
-                    } else {
-                        val protoLabel = when (protocol) {
-                            "gemini" -> "Gemini REST"
-                            "anthropic" -> "Anthropic"
-                            else -> "OpenAI Compatible"
-                        }
-                        CompactDropdownRow(
-                            labelText = "Protocol: $protoLabel",
-                            options = listOf(
-                                "openai_compat" to "OpenAI Compatible",
-                                "gemini" to "Gemini REST",
-                                "anthropic" to "Anthropic"
-                            ),
-                            selectedKey = protocol,
-                            testTag = "custom_protocol_dropdown",
-                            onSelect = { picked ->
-                                onCancelDiscovery()
-                                protocol = inferProtocol(baseUrl, picked)
-                            }
-                        )
-                        SlimInputField(
-                            value = baseUrl,
-                            onValueChange = { updated ->
-                                onCancelDiscovery()
-                                baseUrl = updated
-                                protocol = inferProtocol(updated, protocol)
-                            },
-                            placeholder = "Base URL (e.g. https://api.openai.com/v1)",
-                            testTag = "provider_base_url_input"
-                        )
-                    }
-
-                    SlimInputField(
-                        value = apiKey,
-                        onValueChange = {
-                            onCancelDiscovery()
-                            apiKey = it
-                        },
-                        placeholder = if ((editingProfileId != null && editingProfileHasKey) || (editingProfileId == null && formTab == 0 && defaultProvider?.hasApiKey == true)) {
-                            "Leave blank to keep encrypted key"
-                        } else if (formTab == 0) {
-                            "API Key (encrypted locally)"
-                        } else {
-                            "API Key (optional for local)"
-                        },
-                        isPassword = true,
-                        leadingLock = true,
-                        floatingLabel = "API Key (encrypted locally)",
-                        testTag = "provider_api_key_input"
-                    )
-
-                    // Slim Model ID searchable picker trigger + inline Refresh icon button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        val displayModel = stripModelsPrefix(modelId).ifBlank { "Select model" }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.background.copy(alpha = 0.55f))
-                                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                                .testTag("provider_model_dropdown")
-                                .clickable {
-                                    activeModelSheet = ActiveModelSheet(
-                                        slotKey = "chat",
-                                        title = "Select Model ID (${allKnownModels.size} fetched)",
-                                        selectedModel = modelId,
-                                        verified = settings.chatModelVerified,
-                                        onSelect = { picked ->
-                                            val clean = stripModelsPrefix(picked)
-                                            modelId = clean
-                                            onSelectCapabilitySlot("chat", clean)
-                                        }
-                                    )
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Text(
-                                text = "Model ID",
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = colors.textSecondary,
-                                maxLines = 1
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = displayModel,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(
-                                    Icons.Rounded.ArrowDropDown,
-                                    contentDescription = "Choose Model ID",
-                                    tint = colors.textSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
+                        Text(
+                            text = "Saved Providers (${providers.size})",
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        // Compact solid Neon Cyan + Add pill with 48dp minimum touch target
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .testTag("provider_refresh_models_btn")
-                                .clickable(enabled = !busy) {
-                                    busy = true
-                                    val effectiveProto = inferProtocol(baseUrl, protocol)
-                                    protocol = effectiveProto
-                                    scope.launch {
-                                        val r = onDiscoverModels(baseUrl, effectiveProto, apiKey.ifBlank { null })
-                                        if (!r.cancelledAsStale) {
-                                            if (r.ok && r.models.isNotEmpty()) {
-                                                discoveredModels = r.models.map { stripModelsPrefix(it) }.distinct()
-                                                if (modelId.isBlank()) {
-                                                    modelId = discoveredModels.firstOrNull { isChatSlotModel(it) }
-                                                        ?: discoveredModels.first()
-                                                }
-                                                statusText = "Fetched ${discoveredModels.size} live models."
-                                                statusIsError = false
-                                            } else {
-                                                statusText = r.message
-                                                statusIsError = true
-                                            }
-                                        }
-                                        busy = false
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
+                                .testTag("add_provider_btn")
+                                .clickable { openAddProviderSheet() },
+                            contentAlignment = Alignment.CenterEnd
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(colors.raised)
-                                    .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
-                                contentAlignment = Alignment.Center
+                                    .clip(RoundedCornerShape(50))
+                                    .background(colors.accent)
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                if (busy) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        color = colors.accent,
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    Icon(
-                                        Icons.Rounded.Refresh,
-                                        contentDescription = "Fetch models",
-                                        tint = colors.textSecondary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "Add provider",
+                                    tint = colors.background,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Add",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+                                    color = colors.background,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
                             }
                         }
                     }
 
-                    if (statusText.isNotBlank()) {
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (statusIsError) colors.error else colors.success,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("provider_status_text")
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                onCancelDiscovery()
-                                editingProfileId = null
-                                editingProfileLabel = ""
-                                editingProfileHasKey = false
-                                apiKey = ""
-                                statusText = ""
-                                statusIsError = false
-                                showProviderForm = false
-                            },
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, colors.border),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("provider_cancel_btn")
-                        ) {
-                            Text(
-                                "Cancel",
-                                color = colors.textSecondary,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-
-                        Button(
-                            onClick = {
-                                val effectiveProto = inferProtocol(baseUrl, protocol)
-                                val cleanModel = stripModelsPrefix(modelId)
-                                val effectiveVendor = if (formTab == 0) selectedVendor else "Custom"
-                                val wasEditing = editingProfileId != null
-                                val targetId = editingProfileId
-                                val targetName = if (wasEditing && editingProfileLabel.isNotBlank()) editingProfileLabel else effectiveVendor
-                                onSaveProvider(
-                                    targetId,
-                                    targetName,
-                                    if (formTab == 0) "DIRECT" else "CUSTOM",
-                                    effectiveVendor,
-                                    baseUrl,
-                                    effectiveProto,
-                                    cleanModel,
-                                    cleanModel.contains("flash", ignoreCase = true) || cleanModel.contains(":free", ignoreCase = true),
-                                    apiKey,
-                                    true
-                                )
-                                editingProfileId = null
-                                editingProfileLabel = ""
-                                editingProfileHasKey = false
-                                apiKey = ""
-                                statusText = ""
-                                statusIsError = false
-                                showProviderForm = false
-                            },
-                            shape = RoundedCornerShape(50),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = colors.background
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("provider_save_btn")
-                        ) {
-                            Text(
-                                if (editingProfileId != null) "Update Provider" else "Save Provider",
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-            }
-
-            // Saved Providers list (prominent, editable in-place)
-            JarvisCard(modifier = Modifier.fillMaxWidth().testTag("saved_providers_card")) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        "Saved Providers (${providers.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.textPrimary,
-                        fontWeight = FontWeight.SemiBold
-                    )
                     if (providers.isEmpty()) {
                         Text(
-                            "No API keys saved yet. Tap + Add Provider above to connect directly.",
+                            text = "No providers added yet. Tap + Add to connect.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
-                            modifier = Modifier.padding(vertical = 4.dp)
+                            modifier = Modifier.padding(vertical = 8.dp)
                         )
                     } else {
                         providers.forEachIndexed { idx, p ->
                             if (idx > 0) {
-                                HorizontalDivider(color = colors.border.copy(alpha = 0.5f), thickness = 0.5.dp)
+                                HorizontalDivider(color = colors.border.copy(alpha = 0.55f), thickness = 0.6.dp)
                             }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .minimumInteractiveComponentSize()
                                     .clickable { onSetDefault(p.id) }
-                                    .padding(vertical = 4.dp)
+                                    .padding(vertical = 6.dp)
                                     .testTag("saved_provider_row_${p.id}"),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                // Glowing active dot
                                 Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(if (p.isDefault) colors.success else colors.border)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
+                                    modifier = Modifier.size(18.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (p.isDefault) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clip(CircleShape)
+                                                .background(ActiveGreenDot.copy(alpha = 0.28f))
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(if (p.isDefault) ActiveGreenDot else colors.border)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = p.name.ifBlank { p.vendor },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (p.isDefault) FontWeight.SemiBold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.5.sp),
+                                        fontWeight = if (p.isDefault) FontWeight.SemiBold else FontWeight.Medium,
                                         color = if (p.isDefault) colors.textPrimary else colors.textSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    Spacer(modifier = Modifier.height(1.dp))
                                     Text(
                                         text = buildString {
                                             append(stripModelsPrefix(p.modelId).ifBlank { "default model" })
                                             if (p.isDefault) append(" • Active")
                                         },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (p.isDefault) colors.accent else colors.textSecondary,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                                        color = colors.textSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -812,32 +428,14 @@ fun ProvidersSettingsScreen(
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
                                         .testTag("edit_provider_btn_${p.id}")
-                                        .clickable {
-                                            onCancelDiscovery()
-                                            editingProfileId = p.id
-                                            editingProfileLabel = p.name.ifBlank { p.vendor }
-                                            editingProfileHasKey = p.hasApiKey
-                                            formTab = if (p.tabType == "CUSTOM") 1 else 0
-                                            if (p.tabType == "DIRECT") {
-                                                selectedVendor = p.vendor
-                                            }
-                                            baseUrl = p.baseUrl
-                                            protocol = inferProtocol(p.baseUrl, p.protocol)
-                                            modelId = stripModelsPrefix(p.modelId.ifBlank { settings.chatModelId })
-                                            apiKey = ""
-                                            lastAutoFetchKey = ""
-                                            statusText = "Editing ${p.name.ifBlank { p.vendor }} — leave key blank to keep saved encrypted key."
-                                            statusIsError = false
-                                            showProviderForm = true
-                                            scope.launch { scrollState.animateScrollTo(0) }
-                                        },
+                                        .clickable { openEditProviderSheet(p) },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        Icons.Rounded.Edit,
+                                        imageVector = Icons.Outlined.Edit,
                                         contentDescription = "Edit provider",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp)
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                                 Box(
@@ -846,21 +444,18 @@ fun ProvidersSettingsScreen(
                                         .testTag("delete_provider_btn_${p.id}")
                                         .clickable {
                                             if (editingProfileId == p.id) {
+                                                showProviderSheet = false
                                                 editingProfileId = null
-                                                editingProfileLabel = ""
-                                                editingProfileHasKey = false
-                                                apiKey = ""
-                                                showProviderForm = false
                                             }
                                             onDeleteProvider(p)
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        Icons.Rounded.DeleteOutline,
+                                        imageVector = Icons.Outlined.DeleteOutline,
                                         contentDescription = "Delete provider",
-                                        tint = colors.error.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(18.dp)
+                                        tint = Color(0xFFE05263),
+                                        modifier = Modifier.size(21.dp)
                                     )
                                 }
                             }
@@ -869,102 +464,226 @@ fun ProvidersSettingsScreen(
                 }
             }
 
-            // CARD 3: Image & Video Model Slots ONLY (Chat, Vision & Voice run via Direct API without verification)
-            JarvisCard(modifier = Modifier.fillMaxWidth()) {
+            // CARD 3: Media Models
+            JarvisCard(modifier = Modifier.fillMaxWidth().testTag("media_models_card")) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "Image & Video Model Slots",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            "Chat, Vision & Voice run directly. Verify Image/Video models here.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary
-                        )
-                    }
+                    Text(
+                        text = "Media Models",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
 
-                    AnimatedVisibility(visible = verifyingMediaSlot != null && !verifyProgress.isNullOrBlank()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.raised)
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                color = colors.accent,
-                                strokeWidth = 2.dp
-                            )
-                            Text(
-                                verifyProgress.orEmpty(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("verify_progress_text")
-                            )
-                        }
-                    }
-
-                    CapabilitySlotTwoRowCard(
-                        slotLabel = "Image Generation Model",
+                    MediaModelSlimRow(
+                        label = "Image",
                         selectedModel = settings.imageModelId,
                         verified = settings.imageModelVerified,
-                        isFree = settings.imageModelFree,
-                        hasFetchedModels = allKnownModels.isNotEmpty(),
                         isVerifying = verifyingMediaSlot == "image",
-                        testTag = "slot_image_model_input",
-                        verifyTestTag = "verify_image_model_btn",
-                        onVerifyClick = { onVerifyMediaSlot("image") },
-                        onClick = {
+                        errorText = mediaSlotErrors["image"],
+                        placeholder = "Select image model",
+                        dropdownTag = "slot_image_model_input",
+                        verifyTag = "verify_image_model_btn",
+                        onOpenPicker = {
                             activeModelSheet = ActiveModelSheet(
                                 slotKey = "image",
-                                title = "Image Generation Model",
+                                title = "Image Model",
                                 selectedModel = settings.imageModelId,
                                 verified = settings.imageModelVerified,
                                 onSelect = { picked ->
                                     onSelectCapabilitySlot("image", stripModelsPrefix(picked))
                                 }
                             )
-                        }
+                        },
+                        onVerify = { onVerifyMediaSlot("image") }
                     )
 
-                    CapabilitySlotTwoRowCard(
-                        slotLabel = "Video Generation Model",
+                    MediaModelSlimRow(
+                        label = "Video",
                         selectedModel = settings.videoModelId,
                         verified = settings.videoModelVerified,
-                        isFree = settings.videoModelFree,
-                        hasFetchedModels = allKnownModels.isNotEmpty(),
                         isVerifying = verifyingMediaSlot == "video",
-                        testTag = "slot_video_model_input",
-                        verifyTestTag = "verify_video_model_btn",
-                        onVerifyClick = { onVerifyMediaSlot("video") },
-                        onClick = {
+                        errorText = mediaSlotErrors["video"],
+                        placeholder = "Select video model",
+                        dropdownTag = "slot_video_model_input",
+                        verifyTag = "verify_video_model_btn",
+                        onOpenPicker = {
                             activeModelSheet = ActiveModelSheet(
                                 slotKey = "video",
-                                title = "Video Generation Model",
+                                title = "Video Model",
                                 selectedModel = settings.videoModelId,
                                 verified = settings.videoModelVerified,
                                 onSelect = { picked ->
                                     onSelectCapabilitySlot("video", stripModelsPrefix(picked))
                                 }
                             )
-                        }
+                        },
+                        onVerify = { onVerifyMediaSlot("video") }
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    // ADD / EDIT PROVIDER MODAL BOTTOM SHEET
+    if (showProviderSheet) {
+        AddEditProviderSheet(
+            isEditing = editingProfileId != null,
+            hasExistingKey = if (editingProfileId != null) editingProfileHasKey else (formTab == 0 && defaultProvider?.hasApiKey == true),
+            formTab = formTab,
+            selectedVendor = selectedVendor,
+            protocol = protocol,
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            modelId = modelId,
+            fetchingModels = fetchingModels,
+            testingConnection = testingConnection,
+            testStatusText = testStatusText,
+            testStatusOk = testStatusOk,
+            onTabChange = { idx ->
+                onCancelDiscovery()
+                formTab = idx
+                testStatusText = ""
+                testStatusOk = null
+                if (idx == 0) {
+                    val preset = ProviderPresets.byVendor(selectedVendor)
+                    baseUrl = preset.baseUrl
+                    protocol = preset.protocol
+                    if (modelId.isBlank()) modelId = preset.defaultModel
+                } else {
+                    protocol = inferProtocol(baseUrl, protocol)
+                }
+            },
+            onVendorSelect = { vendorName ->
+                onCancelDiscovery()
+                val preset = ProviderPresets.byVendor(vendorName)
+                selectedVendor = preset.vendor
+                baseUrl = preset.baseUrl
+                protocol = preset.protocol
+                modelId = preset.defaultModel
+                discoveredModels = emptyList()
+                testStatusText = ""
+                testStatusOk = null
+            },
+            onProtocolSelect = { picked ->
+                onCancelDiscovery()
+                protocol = inferProtocol(baseUrl, picked)
+                testStatusText = ""
+                testStatusOk = null
+            },
+            onBaseUrlChange = { updated ->
+                onCancelDiscovery()
+                baseUrl = updated
+                protocol = inferProtocol(updated, protocol)
+            },
+            onApiKeyChange = { updated ->
+                onCancelDiscovery()
+                apiKey = updated
+            },
+            onOpenModelPicker = {
+                activeModelSheet = ActiveModelSheet(
+                    slotKey = "chat",
+                    title = "Select Model ID",
+                    selectedModel = modelId,
+                    verified = false,
+                    onSelect = { picked ->
+                        modelId = stripModelsPrefix(picked)
+                    }
+                )
+            },
+            onRefreshModels = {
+                if (!fetchingModels) {
+                    fetchingModels = true
+                    testStatusText = ""
+                    testStatusOk = null
+                    val effectiveProto = inferProtocol(baseUrl, protocol)
+                    protocol = effectiveProto
+                    scope.launch {
+                        val res = onDiscoverModels(baseUrl, effectiveProto, apiKey.ifBlank { null })
+                        if (!res.cancelledAsStale) {
+                            if (res.ok && res.models.isNotEmpty()) {
+                                discoveredModels = res.models.map { stripModelsPrefix(it) }.distinct()
+                                if (modelId.isBlank()) {
+                                    modelId = discoveredModels.firstOrNull { isChatSlotModel(it) }
+                                        ?: discoveredModels.first()
+                                }
+                                testStatusOk = true
+                                testStatusText = "Fetched ${discoveredModels.size} models"
+                            } else {
+                                testStatusOk = false
+                                testStatusText = res.message.ifBlank { "Could not fetch models" }
+                            }
+                        }
+                        fetchingModels = false
+                    }
+                }
+            },
+            onTest = {
+                if (!testingConnection) {
+                    testingConnection = true
+                    testStatusText = ""
+                    testStatusOk = null
+                    val effectiveProto = inferProtocol(baseUrl, protocol)
+                    protocol = effectiveProto
+                    val cleanModel = stripModelsPrefix(modelId)
+                    scope.launch {
+                        val (ok, message) = onTestConnection(
+                            baseUrl,
+                            effectiveProto,
+                            cleanModel,
+                            apiKey.ifBlank { null }
+                        )
+                        testStatusOk = ok
+                        testStatusText = if (ok) "Connected" else message
+                        testingConnection = false
+                    }
+                }
+            },
+            onSave = {
+                val effectiveProto = inferProtocol(baseUrl, protocol)
+                val cleanModel = stripModelsPrefix(modelId)
+                val effectiveVendor = if (formTab == 0) selectedVendor else "Custom"
+                val targetId = editingProfileId
+                val targetName = if (targetId != null && editingProfileLabel.isNotBlank()) {
+                    editingProfileLabel
+                } else {
+                    effectiveVendor
+                }
+                onSaveProvider(
+                    targetId,
+                    targetName,
+                    if (formTab == 0) "DIRECT" else "CUSTOM",
+                    effectiveVendor,
+                    baseUrl,
+                    effectiveProto,
+                    cleanModel,
+                    cleanModel.contains("flash", ignoreCase = true) || cleanModel.contains(":free", ignoreCase = true),
+                    apiKey,
+                    true
+                )
+                showProviderSheet = false
+                editingProfileId = null
+                editingProfileLabel = ""
+                editingProfileHasKey = false
+                apiKey = ""
+                testStatusText = ""
+                testStatusOk = null
+            },
+            onDismiss = {
+                onCancelDiscovery()
+                showProviderSheet = false
+                editingProfileId = null
+                editingProfileLabel = ""
+                editingProfileHasKey = false
+                apiKey = ""
+                testStatusText = ""
+                testStatusOk = null
+            }
+        )
     }
 
     activeModelSheet?.let { sheet ->
@@ -983,152 +702,500 @@ fun ProvidersSettingsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CapabilitySlotTwoRowCard(
-    slotLabel: String,
-    selectedModel: String,
-    verified: Boolean,
-    isFree: Boolean,
-    hasFetchedModels: Boolean,
-    isVerifying: Boolean = false,
-    testTag: String,
-    verifyTestTag: String,
-    onVerifyClick: () -> Unit,
-    onClick: () -> Unit
+private fun AddEditProviderSheet(
+    isEditing: Boolean,
+    hasExistingKey: Boolean,
+    formTab: Int,
+    selectedVendor: String,
+    protocol: String,
+    baseUrl: String,
+    apiKey: String,
+    modelId: String,
+    fetchingModels: Boolean,
+    testingConnection: Boolean,
+    testStatusText: String,
+    testStatusOk: Boolean?,
+    onTabChange: (Int) -> Unit,
+    onVendorSelect: (String) -> Unit,
+    onProtocolSelect: (String) -> Unit,
+    onBaseUrlChange: (String) -> Unit,
+    onApiKeyChange: (String) -> Unit,
+    onOpenModelPicker: () -> Unit,
+    onRefreshModels: () -> Unit,
+    onTest: () -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit
 ) {
     val colors = JarvisTheme.colors
-    val rawClean = stripModelsPrefix(selectedModel)
-    val displayValue = when {
-        rawClean.isNotBlank() -> rawClean
-        hasFetchedModels -> "Tap to select model"
-        else -> "Fetch models or select slot"
-    }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.background.copy(alpha = 0.55f))
-            .border(1.dp, if (verified && rawClean.isNotBlank()) colors.success.copy(alpha = 0.4f) else colors.border, RoundedCornerShape(10.dp))
-            .testTag(testTag)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        // Top sub-row: slot label + compact Free / Verified badges
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = slotLabel,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                color = colors.textSecondary,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f)
-            )
-            if (isFree && rawClean.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(colors.accent.copy(alpha = 0.16f))
-                        .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(50))
-                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                ) {
-                    Text(
-                        text = "Free",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                        color = colors.accent,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-            if (rawClean.isNotBlank()) {
-                val badgeColor = if (verified) colors.success else colors.warning
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(badgeColor.copy(alpha = 0.16f))
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(badgeColor)
-                    )
-                    Text(
-                        text = if (verified) "Verified" else "Unverified",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                        color = badgeColor,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-        }
-        // Main row: full readable model name + chevron + dedicated Verify button
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = displayValue,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
-                color = if (rawClean.isBlank()) colors.textSecondary else colors.textPrimary,
-                fontWeight = if (rawClean.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Icon(
-                Icons.Rounded.ArrowDropDown,
-                contentDescription = "Select $slotLabel model",
-                tint = colors.accent,
-                modifier = Modifier.size(20.dp)
-            )
-            Surface(
-                onClick = onVerifyClick,
-                enabled = !isVerifying && rawClean.isNotBlank(),
-                shape = RoundedCornerShape(50),
-                color = colors.accent.copy(alpha = if (rawClean.isNotBlank()) 0.14f else 0.06f),
-                border = BorderStroke(
-                    1.dp,
-                    if (rawClean.isNotBlank()) colors.accent.copy(alpha = 0.65f) else colors.border
-                ),
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF0E1A2B),
+        contentColor = colors.textPrimary,
+        scrimColor = Color.Black.copy(alpha = 0.62f),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            Box(
                 modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag(verifyTestTag)
+                    .padding(top = 12.dp, bottom = 6.dp)
+                    .width(42.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(colors.border.copy(alpha = 0.9f))
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("provider_form_card")
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Header row: title + close button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                Text(
+                    text = if (isEditing) "Edit Provider" else "Add Provider",
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold
+                )
                 Box(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("close_provider_sheet_btn")
+                        .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (isVerifying) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            color = colors.accent,
-                            strokeWidth = 2.dp
-                        )
-                    } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            // Tabs: Direct API | Custom API with Neon Cyan active underline
+            Row(modifier = Modifier.fillMaxWidth()) {
+                listOf(0 to "Direct API", 1 to "Custom API").forEach { (idx, label) ->
+                    val selected = formTab == idx
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag(if (idx == 0) "tab_direct_api" else "tab_custom_api")
+                            .clickable { onTabChange(idx) },
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
                         Text(
-                            text = "Verify",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (rawClean.isNotBlank()) colors.accent else colors.textSecondary,
-                            fontWeight = FontWeight.SemiBold,
+                            text = label,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                            color = if (selected) colors.textPrimary else colors.textSecondary,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
-                            softWrap = false
+                            softWrap = false,
+                            modifier = Modifier.padding(vertical = 10.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(if (selected) 2.5.dp else 1.dp)
+                                .background(if (selected) colors.accent else colors.border)
                         )
                     }
                 }
             }
+
+            if (formTab == 0) {
+                // Direct API Tab: 3 slim fields (Provider, API Key, Model ID)
+                LabeledField(label = "Provider") {
+                    CompactDropdownRow(
+                        labelText = selectedVendor,
+                        options = ProviderPresets.directVendors.map { it.vendor to it.vendor },
+                        selectedKey = selectedVendor,
+                        testTag = "provider_vendor_dropdown",
+                        onSelect = onVendorSelect
+                    )
+                }
+
+                LabeledField(label = "API Key") {
+                    SlimInputField(
+                        value = apiKey,
+                        onValueChange = onApiKeyChange,
+                        placeholder = if (isEditing && hasExistingKey) {
+                            "Leave blank to keep existing key"
+                        } else {
+                            "Paste encrypted API key..."
+                        },
+                        isPassword = true,
+                        leadingLock = true,
+                        testTag = "provider_api_key_input"
+                    )
+                }
+            } else {
+                // Custom API Tab: 4 slim fields (Protocol, Base URL, API Key (optional), Model ID)
+                val protoLabel = when (protocol) {
+                    "gemini" -> "Gemini REST"
+                    "anthropic" -> "Anthropic"
+                    else -> "OpenAI Compatible"
+                }
+                LabeledField(label = "Protocol") {
+                    CompactDropdownRow(
+                        labelText = "Protocol: $protoLabel",
+                        options = listOf(
+                            "openai_compat" to "OpenAI Compatible",
+                            "gemini" to "Gemini REST",
+                            "anthropic" to "Anthropic"
+                        ),
+                        selectedKey = protocol,
+                        testTag = "custom_protocol_dropdown",
+                        onSelect = onProtocolSelect
+                    )
+                }
+
+                LabeledField(label = "Base URL") {
+                    SlimInputField(
+                        value = baseUrl,
+                        onValueChange = onBaseUrlChange,
+                        placeholder = "https://openrouter.ai/api/v1",
+                        testTag = "provider_base_url_input"
+                    )
+                }
+
+                LabeledField(label = "API Key (optional)") {
+                    SlimInputField(
+                        value = apiKey,
+                        onValueChange = onApiKeyChange,
+                        placeholder = if (isEditing && hasExistingKey) {
+                            "Leave blank to keep existing key"
+                        } else {
+                            "Paste encrypted API key..."
+                        },
+                        isPassword = true,
+                        leadingLock = true,
+                        testTag = "provider_api_key_input"
+                    )
+                }
+            }
+
+            // Model ID searchable dropdown + inline Refresh icon button
+            LabeledField(label = "Model ID") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val displayModel = stripModelsPrefix(modelId).ifBlank { "Select model" }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.background.copy(alpha = 0.45f))
+                            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                            .testTag("provider_model_dropdown")
+                            .clickable(onClick = onOpenModelPicker)
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = displayModel,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp),
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Choose Model ID",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("provider_refresh_models_btn")
+                            .clickable(enabled = !fetchingModels, onClick = onRefreshModels),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.raised.copy(alpha = 0.7f))
+                                .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (fetchingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = colors.accent,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh models",
+                                    tint = colors.textPrimary.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional inline Test status pill (only visible after tapping Test or Refresh)
+            AnimatedVisibility(visible = testStatusText.isNotBlank() && testStatusOk != null) {
+                val ok = testStatusOk == true
+                val statusColor = if (ok) ActiveGreenDot else colors.error
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(statusColor.copy(alpha = 0.14f))
+                        .border(1.dp, statusColor.copy(alpha = 0.55f), RoundedCornerShape(50))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("provider_status_text"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (ok) Icons.Rounded.Check else Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = testStatusText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = statusColor,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(2.dp))
+
+            // Bottom Action Row: Outlined Cyan Test | Solid Cyan Save/Update Provider
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onTest,
+                    enabled = !testingConnection,
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.4.dp, colors.accent),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("provider_test_btn")
+                ) {
+                    if (testingConnection) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = colors.accent,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = if (testingConnection) "Testing" else "Test",
+                        color = colors.accent,
+                        style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                Button(
+                    onClick = onSave,
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.background
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("provider_save_btn")
+                ) {
+                    Text(
+                        text = if (isEditing) "Update Provider" else "Save Provider",
+                        style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LabeledField(
+    label: String,
+    content: @Composable () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+            color = colors.textSecondary,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        content()
+    }
+}
+
+@Composable
+private fun MediaModelSlimRow(
+    label: String,
+    selectedModel: String,
+    verified: Boolean,
+    isVerifying: Boolean,
+    errorText: String?,
+    placeholder: String,
+    dropdownTag: String,
+    verifyTag: String,
+    onOpenPicker: () -> Unit,
+    onVerify: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val cleanModel = stripModelsPrefix(selectedModel)
+    val pillAccent = when {
+        verified && cleanModel.isNotBlank() && errorText.isNullOrBlank() -> ActiveGreenDot
+        !errorText.isNullOrBlank() -> colors.error
+        else -> colors.accent
+    }
+    val pillLabel = when {
+        verified && cleanModel.isNotBlank() && errorText.isNullOrBlank() -> "Verified"
+        else -> "Verify"
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+            color = colors.textSecondary,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.background.copy(alpha = 0.45f))
+                    .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                    .testTag(dropdownTag)
+                    .clickable(onClick = onOpenPicker)
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = cleanModel.ifBlank { placeholder },
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp),
+                    color = if (cleanModel.isBlank()) colors.textSecondary else colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "Select $label model",
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            // Outlined Neon Cyan Verify pill (turns green Verified after passing)
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag(verifyTag)
+                    .clickable(enabled = !isVerifying && cleanModel.isNotBlank(), onClick = onVerify),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = pillAccent.copy(alpha = if (cleanModel.isNotBlank()) 0.08f else 0.03f),
+                    border = BorderStroke(
+                        1.3.dp,
+                        if (cleanModel.isNotBlank()) pillAccent else colors.border
+                    )
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isVerifying) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                color = colors.accent,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Text(
+                                text = pillLabel,
+                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+                                color = if (cleanModel.isNotBlank()) pillAccent else colors.textSecondary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (!errorText.isNullOrBlank()) {
+            Text(
+                text = errorText,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.error,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 2.dp)
+            )
         }
     }
 }
@@ -1171,7 +1238,7 @@ private fun ModelPickerBottomSheet(
                 .fillMaxWidth()
                 .heightIn(max = 540.dp)
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
+                .padding(bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
@@ -1201,11 +1268,10 @@ private fun ModelPickerBottomSheet(
                 }
             }
 
-            // Search bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = 46.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(colors.background)
                     .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
@@ -1217,7 +1283,7 @@ private fun ModelPickerBottomSheet(
                 Box(modifier = Modifier.weight(1f)) {
                     if (query.isEmpty()) {
                         Text(
-                            "Search all fetched models...",
+                            "Search fetched models...",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary
                         )
@@ -1234,14 +1300,19 @@ private fun ModelPickerBottomSheet(
                     )
                 }
                 if (query.isNotEmpty()) {
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = "Clear search",
-                        tint = colors.textSecondary,
+                    Box(
                         modifier = Modifier
-                            .size(18.dp)
-                            .clickable { query = "" }
-                    )
+                            .minimumInteractiveComponentSize()
+                            .clickable { query = "" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 
@@ -1253,7 +1324,7 @@ private fun ModelPickerBottomSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (query.isNotBlank()) "No models match \"$query\"." else "No models fetched yet. Tap Refresh in Add / Configure Provider.",
+                        text = if (query.isNotBlank()) "No models match \"$query\"." else "No models fetched yet. Tap Refresh in Add Provider.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
@@ -1268,7 +1339,7 @@ private fun ModelPickerBottomSheet(
                     if (filteredRec.isNotEmpty()) {
                         item(key = "header_recommended") {
                             Text(
-                                text = "Recommended / Verified (${filteredRec.size})",
+                                text = "Recommended (${filteredRec.size})",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.accent,
                                 fontWeight = FontWeight.Bold,
@@ -1338,7 +1409,7 @@ private fun ModelSheetRow(
     ) {
         Text(
             text = modelName,
-            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
             color = if (isSelected) colors.accent else colors.textPrimary,
             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
             modifier = Modifier.weight(1f)
@@ -1346,7 +1417,7 @@ private fun ModelSheetRow(
         if (looksFree) {
             Text(
                 text = "Free",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                 color = colors.accent,
                 fontWeight = FontWeight.Bold
             )
@@ -1354,8 +1425,8 @@ private fun ModelSheetRow(
         if (verified) {
             Text(
                 text = "Verified",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                color = colors.success,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = ActiveGreenDot,
                 fontWeight = FontWeight.Bold
             )
         }
@@ -1385,25 +1456,26 @@ private fun CompactDropdownRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 42.dp)
+                .heightIn(min = 46.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(colors.background.copy(alpha = 0.55f))
+                .background(colors.background.copy(alpha = 0.45f))
                 .border(1.dp, colors.border, RoundedCornerShape(10.dp))
                 .testTag(testTag)
                 .clickable { expanded = true }
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+                .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = labelText,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp),
                 color = colors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            Spacer(modifier = Modifier.width(6.dp))
             Icon(
-                Icons.Rounded.ArrowDropDown,
+                imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = "Expand options",
                 tint = colors.textSecondary,
                 modifier = Modifier.size(20.dp)
@@ -1422,7 +1494,7 @@ private fun CompactDropdownRow(
                     text = {
                         Text(
                             text = display,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodyMedium,
                             color = if (isSelected) colors.accent else colors.textPrimary,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1,
@@ -1450,12 +1522,12 @@ private fun CompactSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 38.dp),
+            .heightIn(min = 42.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
             color = colors.textPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1483,60 +1555,52 @@ private fun SlimInputField(
     placeholder: String,
     testTag: String,
     isPassword: Boolean = false,
-    leadingLock: Boolean = false,
-    floatingLabel: String? = null
+    leadingLock: Boolean = false
 ) {
     val colors = JarvisTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 46.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(colors.background.copy(alpha = 0.55f))
+            .background(colors.background.copy(alpha = 0.45f))
             .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (leadingLock) {
             Icon(
-                Icons.Rounded.Lock,
+                imageVector = Icons.Rounded.Lock,
                 contentDescription = null,
                 tint = colors.textSecondary,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(18.dp)
             )
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(10.dp))
         }
-        Column(modifier = Modifier.weight(1f)) {
-            if (!floatingLabel.isNullOrBlank()) {
+        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) {
                 Text(
-                    text = floatingLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = colors.textSecondary,
-                    maxLines = 1
+                    text = placeholder,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp),
+                    color = colors.textSecondary.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary.copy(alpha = 0.7f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
-                    cursorBrush = SolidColor(colors.accent),
-                    visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag(testTag)
-                )
-            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = colors.textPrimary,
+                    fontSize = 14.5.sp
+                ),
+                cursorBrush = SolidColor(colors.accent),
+                visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag(testTag)
+            )
         }
     }
 }

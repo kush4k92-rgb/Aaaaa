@@ -431,4 +431,34 @@ class JarvisCallAndProviderTest {
             db.close()
         }
     }
+
+    @Test
+    fun `formatHttpError strips raw JSON and resolveProtocol auto-detects Gemini endpoints`() = kotlinx.coroutines.runBlocking {
+        val ai = com.example.core.AiProviderClient()
+        assertEquals(
+            "gemini",
+            ai.resolveProtocolForBaseUrl("https://generativelanguage.googleapis.com/v1beta", "openai_compat")
+        )
+        assertEquals(
+            "Invalid API key (401)",
+            ai.formatHttpError(401, """{"error":{"message":"API key not valid."}}""")
+        )
+        assertEquals(
+            "Rate limit reached (429)",
+            ai.formatHttpError(429, """{"error":{"message":"Quota exceeded"}}""")
+        )
+        val err500 = ai.formatHttpError(500, """{"error":{"message":"Internal server failure"}}""")
+        assertEquals("HTTP 500: Internal server failure", err500)
+        assertTrue(!err500.contains("{"))
+
+        val missingKey = ai.testConnection(
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            protocol = "openai_compat",
+            modelId = "gemini-2.5-flash",
+            apiKey = "",
+            localOnly = false
+        )
+        assertTrue(!missingKey.ok)
+        assertEquals("API key is required", missingKey.error)
+    }
 }

@@ -1015,33 +1015,73 @@ class AiProviderClient(
         modelId: String,
         apiKey: String?,
         localOnly: Boolean = false
-    ): ApiCallResult {
+    ): ApiCallResult = withContext(Dispatchers.IO) {
         val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
         val cleanBase = normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val cleanModel = normalizeModelId(modelId, effectiveProtocol)
+        val cleanKey = apiKey?.trim().orEmpty()
+        if (cleanBase.isBlank()) {
+            return@withContext ApiCallResult(false, "", "", cleanModel, "Enter a valid Base URL.")
+        }
         if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
-            return ApiCallResult(
+            return@withContext ApiCallResult(
                 ok = false,
                 text = "",
-                modelUsed = modelId,
-                error = "Blocked by Local Only mode: external endpoint \"$cleanBase\" is disallowed."
+                modelUsed = cleanModel,
+                error = "Blocked by Local Only mode"
             )
         }
+        if (cleanKey.isBlank() && !isLoopbackBaseUrl(cleanBase)) {
+            return@withContext ApiCallResult(false, "", "", cleanModel, "API key is required")
+        }
+        if (cleanModel.isBlank()) {
+            return@withContext ApiCallResult(false, "", "", "", "Select a model ID first")
+        }
+        val fastClient = client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .build()
         val dummyMsg = listOf(
-            ChatMessageEntity(id = "ping", threadId = "ping", role = "user", content = "Reply with OK only.")
+            ChatMessageEntity(id = "ping", threadId = "ping", role = "user", content = "Reply with OK.")
         )
-        return generateReply(
-            baseUrl = cleanBase,
-            protocol = effectiveProtocol,
-            modelId = modelId,
-            apiKey = apiKey?.trim(),
-            systemPrompt = "You are a connectivity test. Reply with OK.",
-            history = dummyMsg,
-            routerMode = RouterMode.FAST,
-            maxTokens = 16,
-            imageBase64 = null,
-            imageMimeType = "image/jpeg",
-            onPartialChunk = null
-        )
+        runCatching {
+            val request = when (effectiveProtocol) {
+                "gemini" -> buildGeminiRequest(
+                    cleanBase, cleanModel, cleanKey, "Connectivity test. Reply OK.", dummyMsg, 0.1, 8, null, "image/jpeg"
+                )
+                "anthropic" -> buildAnthropicRequest(
+                    cleanBase, cleanModel, cleanKey, "Connectivity test. Reply OK.", dummyMsg, 16, null, "image/jpeg"
+                )
+                else -> buildOpenAiRequest(
+                    cleanBase, cleanModel, cleanKey.ifBlank { null }, "Connectivity test. Reply OK.", dummyMsg, 0.1, 8, false, null, "image/jpeg"
+                )
+            }
+            fastClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty()
+                    ApiCallResult(
+                        ok = false,
+                        text = "",
+                        modelUsed = cleanModel,
+                        error = formatHttpError(resp.code, errBody)
+                    )
+                } else {
+                    ApiCallResult(
+                        ok = true,
+                        text = "Connected",
+                        partialText = "Connected",
+                        modelUsed = cleanModel
+                    )
+                }
+            }
+        }.getOrElse { e ->
+            val msg = when (e) {
+                is SocketTimeoutException -> "Connection timed out (5s)"
+                else -> e.localizedMessage?.take(100) ?: "Connection failed"
+            }
+            ApiCallResult(false, "", "", cleanModel, msg)
+        }
     }
 
     suspend fun chat(
@@ -1303,15 +1343,37 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         return norm == "MAX_TOKENS" || norm == "LENGTH"
     }
 
-    private fun formatHttpError(code: Int, body: String): String {
-        val hint = when (code) {
-            401 -> "Unauthorized (check API key)"
-            403 -> "Forbidden (key permissions or region)"
+    internal fun formatHttpError(code: Int, body: String): String {
+        val cleanDetail = extractCleanErrorMessage(body)
+        return when (code) {
+            401 -> "Invalid API key (401)"
+            403 -> "Access denied (403)${if (cleanDetail.isNotBlank()) ": $cleanDetail" else ""}"
             404 -> "Model or endpoint not found (404)"
-            429 -> "Rate limited (429 — try again shortly)"
-            else -> "HTTP $code"
+            429 -> "Rate limit reached (429)"
+            else -> if (cleanDetail.isNotBlank()) "HTTP $code: $cleanDetail" else "HTTP $code error"
         }
-        return "$hint: ${body.take(240)}"
+    }
+
+    internal fun extractCleanErrorMessage(rawBody: String): String {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsed = runCatching {
+            val obj = JSONObject(trimmed)
+            val errObj = obj.optJSONObject("error")
+            when {
+                errObj != null && errObj.optString("message").isNotBlank() -> errObj.optString("message")
+                obj.optString("message").isNotBlank() -> obj.optString("message")
+                obj.optString("error").isNotBlank() && !obj.optString("error").trim().startsWith("{") -> obj.optString("error")
+                else -> ""
+            }
+        }.getOrDefault("")
+        val candidate = parsed.ifBlank {
+            if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("<")) "" else trimmed
+        }
+        return candidate
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(96)
     }
 
     internal fun buildGeminiRequest(

@@ -88,6 +88,7 @@ fun JarvisNavGraph(
     val audioApiReady by settingsVm.audioApiReady.collectAsStateWithLifecycle()
     val isVerifyingModels by settingsVm.isVerifyingModels.collectAsStateWithLifecycle()
     val verifyingMediaSlot by settingsVm.verifyingMediaSlot.collectAsStateWithLifecycle()
+    val mediaSlotErrors by settingsVm.mediaSlotErrors.collectAsStateWithLifecycle()
     val verifyProgress by settingsVm.verifyProgress.collectAsStateWithLifecycle()
     val backupSummary by settingsVm.backupSummary.collectAsStateWithLifecycle()
     val stagedImport by settingsVm.stagedImport.collectAsStateWithLifecycle()
@@ -383,6 +384,7 @@ fun JarvisNavGraph(
                 onSelectCapabilitySlot = { slot, model -> settingsVm.selectCapabilitySlot(slot, model) },
                 isVerifyingModels = isVerifyingModels,
                 verifyingMediaSlot = verifyingMediaSlot,
+                mediaSlotErrors = mediaSlotErrors,
                 verifyProgress = verifyProgress,
                 onReVerifyAllModels = { settingsVm.reVerifyAllModels() },
                 onVerifyMediaSlot = { slot -> settingsVm.verifyMediaSlot(slot) },

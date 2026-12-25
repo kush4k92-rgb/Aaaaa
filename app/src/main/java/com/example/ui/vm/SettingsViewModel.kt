@@ -80,6 +80,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val _verifyingMediaSlot = MutableStateFlow<String?>(null)
     val verifyingMediaSlot: StateFlow<String?> = _verifyingMediaSlot.asStateFlow()
 
+    private val _mediaSlotErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val mediaSlotErrors: StateFlow<Map<String, String>> = _mediaSlotErrors.asStateFlow()
+
     private val _verifyProgress = MutableStateFlow<String?>(null)
     val verifyProgress: StateFlow<String?> = _verifyProgress.asStateFlow()
 
@@ -269,6 +272,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
+                if (res.verified) {
+                    _mediaSlotErrors.value = _mediaSlotErrors.value - cleanSlot
+                } else {
+                    _mediaSlotErrors.value = _mediaSlotErrors.value + (cleanSlot to res.detail)
+                }
                 _settingsToast.value = "${cleanSlot.replaceFirstChar { it.uppercase() }} (${res.modelId}): ${res.detail}"
             } finally {
                 _verifyingMediaSlot.value = null
@@ -454,6 +462,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     else -> cur
                 }
             }
+            if (slot == "image" || slot == "video") {
+                _mediaSlotErrors.value = _mediaSlotErrors.value - slot
+            }
             val active = dao.getAllProvidersOnce().let { list ->
                 list.firstOrNull { it.isDefault } ?: list.firstOrNull()
             }
@@ -521,8 +532,22 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     suspend fun testProviderConnection(baseUrl: String, protocol: String, modelId: String, apiKey: String?): Pair<Boolean, String> {
-        val report = testAndVerifyProvider(baseUrl, protocol, modelId, apiKey)
-        return report.ok to report.message
+        val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
+        val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey)
+        val targetModel = aiClient.normalizeModelId(modelId, effectiveProtocol)
+        val res = aiClient.testConnection(
+            baseUrl = normalizedUrl,
+            protocol = effectiveProtocol,
+            modelId = targetModel,
+            apiKey = effectiveKey,
+            localOnly = settings.value.localOnly
+        )
+        return if (res.ok) {
+            true to "Connected"
+        } else {
+            false to res.error.ifBlank { "Connection failed" }
+        }
     }
 
     fun previewVoice(voice: VoiceOption) {
