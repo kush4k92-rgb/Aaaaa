@@ -453,7 +453,7 @@ class GeminiLiveWebSocketTransport(
                             .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
                             .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
                             .put("prefixPaddingMs", 300)
-                            .put("silenceDurationMs", config.serverVadSilenceMs.coerceIn(1200, 3000))
+                            .put("silenceDurationMs", config.serverVadSilenceMs.coerceIn(700, 1800))
                     )
                 )
                 .put("inputAudioTranscription", JSONObject())

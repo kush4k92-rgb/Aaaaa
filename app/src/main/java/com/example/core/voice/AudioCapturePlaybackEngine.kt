@@ -22,6 +22,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -91,11 +92,19 @@ class AudioCapturePlaybackEngine(
 
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
-    private var playbackQueue: Channel<Pair<ByteArray, Int>> = Channel(Channel.UNLIMITED)
+    private var playbackQueue: Channel<PlaybackItem> = Channel(Channel.UNLIMITED)
+    private val playbackBurstSeq = AtomicLong(0L)
+    private val totalFramesWritten = AtomicLong(0L)
 
     private val isCapturing = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
     private val isMuted = AtomicBoolean(false)
+
+    private data class PlaybackItem(
+        val pcm16: ByteArray,
+        val sampleRateHz: Int,
+        val onFirstAudible: (() -> Unit)?
+    )
 
     val capturing: Boolean get() = isCapturing.get()
     val playing: Boolean get() = isPlaying.get()
@@ -405,13 +414,16 @@ class AudioCapturePlaybackEngine(
 
     /**
      * Ensures the streaming [AudioTrack] playback loop is active and enqueues a PCM16 chunk.
-     * Automatically strips WAV headers if present and handles dynamic sample rates safely.
+     * Uses `AudioTrack.playbackHeadPosition` against `totalFramesWritten` to detect TRUE
+     * speaker drain completion rather than firing `playing = false` the moment the last
+     * chunk leaves the Kotlin channel.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     fun enqueuePlayback(
         pcm16: ByteArray,
         sampleRateHz: Int = defaultOutputSampleRateHz,
         scope: CoroutineScope = ownScope,
+        onFirstAudible: (() -> Unit)? = null,
         onPlaybackStateChanged: ((playing: Boolean) -> Unit)? = null
     ) {
         if (pcm16.isEmpty()) return
@@ -421,31 +433,63 @@ class AudioCapturePlaybackEngine(
         synchronized(playbackLock) {
             if (playbackJob?.isActive != true) {
                 val myPlaySeq = playbackSessionSeq.incrementAndGet()
-                val queue = Channel<Pair<ByteArray, Int>>(Channel.UNLIMITED)
+                val queue = Channel<PlaybackItem>(Channel.UNLIMITED)
                 playbackQueue = queue
                 playbackJob = scope.launch(Dispatchers.IO) {
                     try {
-                        for ((bytes, rate) in queue) {
+                        for (item in queue) {
                             if (!isActive || playbackSessionSeq.get() != myPlaySeq) break
+                            val burstAtStart = playbackBurstSeq.get()
                             val track = synchronized(playbackLock) {
-                                ensureTrackLocked(rate)
+                                ensureTrackLocked(item.sampleRateHz)
                             } ?: continue
-                            if (!isPlaying.getAndSet(true)) {
+                            val startingNewBurst = !isPlaying.getAndSet(true)
+                            if (startingNewBurst) {
                                 onPlaybackStateChanged?.invoke(true)
                             }
                             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                                 runCatching { track.play() }
                             }
+                            val bytes = item.pcm16
                             var offset = 0
-                            while (offset < bytes.size && isActive && isPlaying.get() && playbackSessionSeq.get() == myPlaySeq) {
+                            var firedFirst = false
+                            while (offset < bytes.size && isActive && isPlaying.get() &&
+                                playbackSessionSeq.get() == myPlaySeq &&
+                                playbackBurstSeq.get() == burstAtStart
+                            ) {
                                 val written = runCatching {
                                     track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_BLOCKING)
                                 }.getOrDefault(-1)
                                 if (written <= 0) break
+                                totalFramesWritten.addAndGet((written / 2).toLong())
+                                if (!firedFirst) {
+                                    firedFirst = true
+                                    item.onFirstAudible?.invoke()
+                                }
                                 offset += written
                             }
-                            if (queue.isEmpty && isPlaying.getAndSet(false)) {
-                                onPlaybackStateChanged?.invoke(false)
+
+                            // Wait for AudioTrack hardware head to actually finish draining before signalling idle
+                            if (queue.isEmpty && isPlaying.get() && playbackSessionSeq.get() == myPlaySeq && playbackBurstSeq.get() == burstAtStart) {
+                                val targetFrames = totalFramesWritten.get()
+                                val startHead = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
+                                val remainingFrames = (targetFrames - startHead).coerceAtLeast(0L)
+                                val maxWaitMs = ((remainingFrames * 1000L) / item.sampleRateHz.coerceAtLeast(8000)) + 320L
+                                val waitStartMs = System.currentTimeMillis()
+                                while (isActive && queue.isEmpty && isPlaying.get() &&
+                                    playbackSessionSeq.get() == myPlaySeq &&
+                                    playbackBurstSeq.get() == burstAtStart
+                                ) {
+                                    val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                    val elapsed = System.currentTimeMillis() - waitStartMs
+                                    if (PlaybackDrainTracker.isDrained(targetFrames, head, elapsed, maxWaitMs)) {
+                                        break
+                                    }
+                                    delay(15L)
+                                }
+                                if (queue.isEmpty && playbackBurstSeq.get() == burstAtStart && isPlaying.getAndSet(false)) {
+                                    onPlaybackStateChanged?.invoke(false)
+                                }
                             }
                         }
                     } finally {
@@ -455,16 +499,19 @@ class AudioCapturePlaybackEngine(
                     }
                 }
             }
-            playbackQueue.trySend(cleanPcm to effectiveRate)
+            playbackQueue.trySend(PlaybackItem(cleanPcm, effectiveRate, onFirstAudible))
         }
     }
 
     /**
-     * Instant barge-in flush: clears pending chunks and immediately pauses/flushes `AudioTrack`.
+     * Instant barge-in flush: bumps burst sequence, drains queued chunks, resets written frame count,
+     * and pauses/flushes `AudioTrack` cleanly without tearing down the reusable track handle.
      */
     fun flushPlayback() {
         synchronized(playbackLock) {
+            playbackBurstSeq.incrementAndGet()
             isPlaying.set(false)
+            totalFramesWritten.set(0L)
             while (playbackQueue.tryReceive().isSuccess) {
                 // Drain queued audio chunks immediately
             }
@@ -508,6 +555,7 @@ class AudioCapturePlaybackEngine(
         if (audioTrack != null && currentTrackSampleRate == sampleRateHz) return audioTrack
         val old = audioTrack
         audioTrack = null
+        totalFramesWritten.set(0L)
         if (old != null) {
             runCatching {
                 old.pause()
@@ -520,7 +568,7 @@ class AudioCapturePlaybackEngine(
             sampleRateHz,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(sampleRateHz / 5 * 2) // >= ~200ms buffer
+        ).coerceAtLeast(sampleRateHz / 10 * 2) // Low-latency ~100ms base frame buffer
         val created = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -649,6 +697,23 @@ class AudioCapturePlaybackEngine(
                     return false
                 }
                 return (nowMs - silentSinceMs) >= timeoutMs
+            }
+        }
+
+        /**
+         * Pure-Kotlin evaluator verifying true `AudioTrack` drain completion using written frames vs
+         * `playbackHeadPosition` with a bounded safety ceiling so playback never prematurely reports finished.
+         */
+        object PlaybackDrainTracker {
+            fun isDrained(
+                writtenFrames: Long,
+                playbackHeadFrames: Long,
+                elapsedWaitMs: Long,
+                maxWaitMs: Long
+            ): Boolean {
+                if (writtenFrames <= 0L) return true
+                if (playbackHeadFrames >= writtenFrames) return true
+                return elapsedWaitMs >= maxWaitMs
             }
         }
     }

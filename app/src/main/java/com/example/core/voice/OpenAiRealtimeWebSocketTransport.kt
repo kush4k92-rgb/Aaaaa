@@ -380,7 +380,7 @@ class OpenAiRealtimeWebSocketTransport(
                     "turn_detection",
                     JSONObject()
                         .put("type", "server_vad")
-                        .put("silence_duration_ms", config.serverVadSilenceMs.coerceIn(1200, 3000))
+                        .put("silence_duration_ms", config.serverVadSilenceMs.coerceIn(650, 1800))
                         .put("prefix_padding_ms", 300)
                 )
 

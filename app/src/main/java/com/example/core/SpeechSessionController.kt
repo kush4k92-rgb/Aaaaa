@@ -17,10 +17,13 @@ import com.example.core.voice.TransportSessionConfig
 import com.example.core.voice.VadSignal
 import com.example.core.voice.VoiceActivityDetector
 import com.example.core.voice.VoiceError
+import com.example.core.voice.VoiceLatencySummary
+import com.example.core.voice.VoiceLatencyTracker
 import com.example.core.voice.VoiceSessionOrchestrator
 import com.example.core.voice.VoiceSessionState
 import com.example.core.voice.VoiceSlotType
 import com.example.core.voice.VoiceToolCallHandler
+import com.example.core.voice.SentenceChunker
 import com.example.data.db.ProviderProfileEntity
 import com.example.service.JarvisSessionService
 import com.example.ui.components.SessionVisualState
@@ -31,16 +34,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class VoiceOption(
     val id: String,
@@ -87,10 +92,20 @@ class SpeechSessionController(private val context: Context) {
 
     val audioEngine = AudioCapturePlaybackEngine(context)
     val orchestrator = VoiceSessionOrchestrator(ownScope = scope)
+    val latencyTracker = VoiceLatencyTracker()
+    val latencySummary: StateFlow<VoiceLatencySummary> = latencyTracker.summary
+
+    @Volatile
+    private var fastStreamingToolHandler: (suspend (NluIntent) -> String?)? = null
+
     val streamingPipeline = StreamingVoicePipeline(
         audioEngine = audioEngine,
+        latencyTracker = latencyTracker,
         onStateChanged = { st -> onVoiceStateTransition(st) },
         onAudioLevel = { lvl -> _audioLevel.value = lvl },
+        onStageHint = { hint ->
+            if (!hint.isNullOrBlank()) showTransientStatus(hint, 6_000L)
+        },
         onUserPartialTranscript = { partial ->
             mainHandler.post { _partialTranscript.value = partial }
         },
@@ -106,10 +121,13 @@ class SpeechSessionController(private val context: Context) {
             }
         },
         onError = { err -> orchestrator.onError(err) },
-        historyProvider = { getConversationMemorySnapshot() }
+        historyProvider = { getConversationMemorySnapshot() },
+        fastToolActionHandler = { intent -> fastStreamingToolHandler?.invoke(intent) }
     )
 
+    @Volatile
     private var nativePipeline: NativeSpeechToSpeechPipeline? = null
+    private val nativeSessionGen = AtomicLong(0L)
     private var orchestratorSyncJob: Job? = null
     private var transientStatusJob: Job? = null
     private var watchdogJob: Job? = null
@@ -201,11 +219,13 @@ class SpeechSessionController(private val context: Context) {
     init {
         audioEngine.setOnFocusChange { pausedByFocusLoss ->
             if (pausedByFocusLoss && orchestrator.isUserVoiceSessionActive.value) {
-                orchestrator.setMuted(true)
+                orchestrator.pause()
                 _isMuted.value = true
                 showTransientStatus("Paused during call")
-            } else if (!pausedByFocusLoss && orchestrator.isUserVoiceSessionActive.value) {
-                orchestrator.setMuted(false)
+            } else if (!pausedByFocusLoss && orchestrator.isUserVoiceSessionActive.value &&
+                orchestrator.state.value == VoiceSessionState.PAUSED
+            ) {
+                orchestrator.resume()
                 _isMuted.value = false
             }
         }
@@ -383,33 +403,52 @@ class SpeechSessionController(private val context: Context) {
             apiKey = effectiveKey,
             voiceName = cleanVoice,
             systemInstruction = enrichedInstruction,
-            serverVadSilenceMs = 1900,
+            serverVadSilenceMs = 850,
             tools = LiveToolCatalog.coreDeclarations()
         )
 
+        streamingPipeline.stop()
+        val previousNative = nativePipeline
+        val myGen = nativeSessionGen.incrementAndGet()
         var latestResumption: String? = null
         val pipeline = NativeSpeechToSpeechPipeline(
             transport = transport,
             audioEngine = audioEngine,
-            vad = VoiceActivityDetector(endOfSpeechSilenceMs = 1750L, maxUtteranceMs = 30_000L, bargeInHoldMs = 180L),
-            onStateChanged = { st -> onVoiceStateTransition(st) },
-            onAudioLevel = { lvl -> _audioLevel.value = lvl },
+            vad = VoiceActivityDetector(maxUtteranceMs = 30_000L, bargeInHoldMs = 180L),
+            latencyTracker = latencyTracker,
+            onStateChanged = { st ->
+                if (nativeSessionGen.get() == myGen) onVoiceStateTransition(st)
+            },
+            onAudioLevel = { lvl ->
+                if (nativeSessionGen.get() == myGen) _audioLevel.value = lvl
+            },
+            onStageHint = { hint ->
+                if (nativeSessionGen.get() == myGen && !hint.isNullOrBlank()) {
+                    showTransientStatus(hint, 6_000L)
+                }
+            },
             onUserTranscript = { txt, isFinal ->
-                mainHandler.post {
-                    _partialTranscript.value = txt
-                    if (isFinal) onUserTranscript?.invoke(txt)
+                if (nativeSessionGen.get() == myGen) {
+                    mainHandler.post {
+                        _partialTranscript.value = txt
+                        if (isFinal) onUserTranscript?.invoke(txt)
+                    }
                 }
             },
             onAssistantTranscript = { txt, isFinal ->
-                mainHandler.post {
-                    if (isFinal) onAssistantReply?.invoke(txt)
+                if (nativeSessionGen.get() == myGen) {
+                    mainHandler.post {
+                        if (isFinal) onAssistantReply?.invoke(txt)
+                    }
                 }
             },
             toolCallHandler = onToolCall,
             onResumptionHandle = { handle -> latestResumption = handle },
-            onError = { err -> orchestrator.onError(err) },
+            onError = { err ->
+                if (nativeSessionGen.get() == myGen) orchestrator.onError(err)
+            },
             onDisconnected = { code, reason ->
-                if (code != 1000 && orchestrator.isUserVoiceSessionActive.value) {
+                if (nativeSessionGen.get() == myGen && code != 1000 && orchestrator.isUserVoiceSessionActive.value) {
                     val err = VoiceError.NetworkDisconnected(reason.ifBlank { "socket closed ($code)" }, "Live WebSocket", cleanModel)
                     orchestrator.onError(err)
                 }
@@ -424,6 +463,8 @@ class SpeechSessionController(private val context: Context) {
 
         orchestrator.startSession(
             starter = {
+                previousNative?.stop()
+                if (nativeSessionGen.get() != myGen) return@startSession
                 val cfgWithResume = if (!latestResumption.isNullOrBlank()) {
                     config.copy(resumptionHandle = latestResumption)
                 } else config
@@ -467,7 +508,8 @@ class SpeechSessionController(private val context: Context) {
         languageTag: String,
         systemPrompt: String,
         onUserTranscript: ((String) -> Unit)? = null,
-        onAssistantReply: ((String) -> Unit)? = null
+        onAssistantReply: ((String) -> Unit)? = null,
+        fastToolActionHandler: (suspend (NluIntent) -> String?)? = null
     ): Boolean {
         if (sttSlot == null) {
             latchVoiceError(VoiceError.SlotNotConfigured(VoiceSlotType.STT.displayTitle))
@@ -482,6 +524,10 @@ class SpeechSessionController(private val context: Context) {
             return false
         }
 
+        nativeSessionGen.incrementAndGet()
+        val previousNative = nativePipeline
+        nativePipeline = null
+        fastStreamingToolHandler = fastToolActionHandler
         activeUserTranscriptListener = onUserTranscript
         activeAssistantTranscriptListener = onAssistantReply
         _lastError.value = null
@@ -494,6 +540,7 @@ class SpeechSessionController(private val context: Context) {
 
         orchestrator.startSession(
             starter = {
+                previousNative?.stop()
                 streamingPipeline.start(
                     sttSlot = sttSlot,
                     brainSlot = brainSlot,
@@ -539,7 +586,7 @@ class SpeechSessionController(private val context: Context) {
         val sttSlot = ResolvedModelSlot(VoiceSlotType.STT, provider, provider.modelId, apiKey.trim())
         if (useForegroundService) JarvisSessionService.startVoiceSession(context, "Listening...")
 
-        val vad = VoiceActivityDetector(endOfSpeechSilenceMs = 1900L, maxUtteranceMs = 30_000L)
+        val vad = VoiceActivityDetector(maxUtteranceMs = 30_000L)
         val pcmBuffer = ByteArrayOutputStream()
         var speechStarted = false
         _lastError.value = null
@@ -550,8 +597,13 @@ class SpeechSessionController(private val context: Context) {
         val err = audioEngine.startCapture(scope = effectiveScope) { chunk, _, rms ->
             _audioLevel.value = rms
             if (chunk.isEmpty()) return@startCapture
+            vad.pushPreRollFrame(chunk)
             val signals = vad.processFrame(rms, System.currentTimeMillis(), isAssistantSpeaking = false)
-            if (VadSignal.SpeechStart in signals) speechStarted = true
+            if (VadSignal.SpeechStart in signals) {
+                speechStarted = true
+                val preRoll = vad.drainPreRoll()
+                if (preRoll.isNotEmpty()) pcmBuffer.write(preRoll)
+            }
             if (speechStarted) pcmBuffer.write(chunk)
             if (VadSignal.SpeechEnd in signals) {
                 audioEngine.stopCapture()
@@ -567,13 +619,7 @@ class SpeechSessionController(private val context: Context) {
                 val wavBytes = StreamingVoicePipeline.wrapPcm16AsWav(raw, 16000, 1)
                 oneShotSttJob = effectiveScope.launch {
                     mainHandler.post { _state.value = SessionVisualState.TRANSCRIBING }
-                    val tmp = File.createTempFile("jarvis_once_", ".wav")
-                    val res = try {
-                        tmp.writeBytes(wavBytes)
-                        streamingPipeline.transcribeFileWithSlot(sttSlot, tmp, languageTag)
-                    } finally {
-                        tmp.delete()
-                    }
+                    val res = streamingPipeline.transcribeWavWithSlot(sttSlot, wavBytes, languageTag)
                     mainHandler.post {
                         when (res) {
                             is SlotResult.Success -> {
@@ -688,6 +734,8 @@ class SpeechSessionController(private val context: Context) {
         activeProvider: ProviderProfileEntity? = null,
         apiKey: String? = null
     ): Pair<Boolean, String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return true to "Nothing to speak"
         val prov = activeProvider ?: configuredVoiceProvider
         val key = apiKey?.trim()?.takeIf { it.isNotBlank() } ?: configuredVoiceApiKey
         if (prov == null || prov.modelId.isBlank()) {
@@ -701,12 +749,26 @@ class SpeechSessionController(private val context: Context) {
             return false to err.userMessage
         }
         val slot = ResolvedModelSlot(VoiceSlotType.TTS, prov, prov.modelId, key)
+        val chunks = if (clean.length > 180) {
+            val chunker = SentenceChunker()
+            (chunker.append(clean) + chunker.flush()).filter { it.isNotBlank() }.ifEmpty { listOf(clean) }
+        } else {
+            listOf(clean)
+        }
+        audioEngine.requestAudioFocus()
         mainHandler.post { _state.value = SessionVisualState.SPEAKING }
-        return when (val res = streamingPipeline.synthesizeSpeechWithSlot(slot, text, voiceId)) {
-            is SlotResult.Success -> {
-                audioEngine.requestAudioFocus()
-                audioEngine.enqueuePlayback(res.value.pcm16, res.value.sampleRateHz, effectiveScope) { playing ->
-                    if (!playing && !orchestrator.isUserVoiceSessionActive.value) {
+        val turnId = latencyTracker.startTurn("TEXT_TO_VOICE", prov.name.ifBlank { prov.vendor }, prov.modelId)
+        for ((index, phrase) in chunks.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val isLast = index == chunks.lastIndex
+            val err = streamingPipeline.streamSingleSentenceTts(
+                ttsSlot = slot,
+                sentence = phrase,
+                voiceName = voiceId,
+                scope = effectiveScope,
+                latencyTurnId = turnId,
+                onBecameIdle = {
+                    if (isLast && !orchestrator.isUserVoiceSessionActive.value) {
                         mainHandler.post {
                             if (_state.value == SessionVisualState.SPEAKING) {
                                 _state.value = SessionVisualState.IDLE
@@ -714,19 +776,19 @@ class SpeechSessionController(private val context: Context) {
                         }
                     }
                 }
-                true to "Playing"
-            }
-            is SlotResult.Failure -> {
-                latchVoiceError(res.error)
-                false to res.error.userMessage
+            )
+            if (err != null) {
+                latchVoiceError(err)
+                return false to err.userMessage
             }
         }
+        return true to "Playing"
     }
 
     // ---- Session Controls ----
 
     fun pauseSession() {
-        orchestrator.setMuted(true)
+        orchestrator.pause()
         _isMuted.value = true
         audioEngine.flushPlayback()
         _state.value = SessionVisualState.PAUSED
@@ -734,6 +796,9 @@ class SpeechSessionController(private val context: Context) {
 
     fun toggleMute() {
         val next = orchestrator.toggleMute()
+        if (!next && orchestrator.state.value == VoiceSessionState.PAUSED) {
+            orchestrator.resume()
+        }
         _isMuted.value = next
         runCatching { audioManager.isMicrophoneMute = next }
     }
@@ -785,8 +850,14 @@ class SpeechSessionController(private val context: Context) {
         cancelWatchdog()
         oneShotSttJob?.cancel()
         oneShotTtsJob?.cancel()
-        orchestrator.stop()
+        nativeSessionGen.incrementAndGet()
+        fastStreamingToolHandler = null
+        val prevNative = nativePipeline
         nativePipeline = null
+        orchestrator.stop()
+        if (prevNative != null) {
+            scope.launch(Dispatchers.IO) { runCatching { prevNative.stop() } }
+        }
         streamingPipeline.stop()
         audioEngine.releaseAll()
         runCatching { audioManager.isMicrophoneMute = false }
@@ -868,7 +939,7 @@ class SpeechSessionController(private val context: Context) {
         val clean = content.trim()
         if (clean.isEmpty()) return
         synchronized(conversationMemory) {
-            conversationMemory.addLast(role to clean.take(500))
+            conversationMemory.addLast(role to clean.take(1500))
             while (conversationMemory.size > MAX_MEMORY_TURNS) {
                 conversationMemory.removeFirst()
             }

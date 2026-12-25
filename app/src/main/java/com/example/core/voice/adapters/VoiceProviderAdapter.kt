@@ -23,6 +23,7 @@ data class ProviderCapabilities(
     val supportsBatchStt: Boolean,
     val supportsAiBrain: Boolean,
     val supportsTts: Boolean,
+    val supportsIncrementalTtsStream: Boolean = false,
     val sttSampleRateHz: Int = 16000,
     val ttsSampleRateHz: Int = 24000,
     val defaultVoices: List<ProviderVoicePreset> = emptyList()
@@ -48,7 +49,8 @@ interface VoiceProviderAdapter {
         systemPrompt: String,
         userText: String,
         history: List<Pair<String, String>> = emptyList(),
-        maxTokens: Int = 2048
+        maxTokens: Int = 2048,
+        preferLowLatency: Boolean = true
     ): SlotResult<Request>
 
     fun extractStreamDelta(sseData: String): String

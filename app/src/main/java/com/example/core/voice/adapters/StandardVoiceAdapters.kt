@@ -27,12 +27,25 @@ private val WAV_MEDIA = "audio/wav".toMediaType()
 internal fun sanitizeBase(raw: String, fallback: String): String =
     raw.trim().trimEnd('/').ifBlank { fallback }
 
+internal fun isComplexReasoningQuery(userText: String): Boolean {
+    val l = userText.trim().lowercase()
+    if (l.isEmpty()) return false
+    val markers = listOf(
+        "step by step", "step-by-step", "deep analysis", "analyze deeply",
+        "detailed explanation", "write complete code", "full architecture",
+        "prove that", "mathematical proof", "compare in detail",
+        "vistaar se", "detail me", "detail mein", "poora code"
+    )
+    return l.length > 260 || markers.any { l.contains(it) }
+}
+
 internal fun openAiChatBody(
     modelId: String,
     systemPrompt: String,
     userText: String,
     history: List<Pair<String, String>>,
-    maxTokens: Int
+    maxTokens: Int,
+    preferLowLatency: Boolean = true
 ): JSONObject {
     val msgs = JSONArray()
     if (systemPrompt.isNotBlank()) {
@@ -42,11 +55,19 @@ internal fun openAiChatBody(
         msgs.put(JSONObject().put("role", if (role == "user") "user" else "assistant").put("content", text))
     }
     msgs.put(JSONObject().put("role", "user").put("content", userText))
-    return JSONObject()
-        .put("model", modelId.trim())
+    val cleanModel = modelId.trim()
+    val body = JSONObject()
+        .put("model", cleanModel)
         .put("stream", true)
         .put("max_tokens", maxTokens.coerceIn(64, 4096))
         .put("messages", msgs)
+    val lower = cleanModel.lowercase()
+    val isReasoningModel = lower.startsWith("o1") || lower.startsWith("o3") ||
+        lower.startsWith("o4") || lower.startsWith("gpt-5")
+    if (preferLowLatency && isReasoningModel && !isComplexReasoningQuery(userText)) {
+        body.put("reasoning_effort", "low")
+    }
+    return body
 }
 
 internal fun parseOpenAiSseDelta(data: String): String {
@@ -194,7 +215,8 @@ class GeminiVoiceAdapter : VoiceProviderAdapter {
         systemPrompt: String,
         userText: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int
+        maxTokens: Int,
+        preferLowLatency: Boolean
     ): SlotResult<Request> {
         val model = GeminiLiveWebSocketTransport.normalizeGeminiModel(modelId)
         val contents = JSONArray()
@@ -210,8 +232,12 @@ class GeminiVoiceAdapter : VoiceProviderAdapter {
                 .put("role", "user")
                 .put("parts", JSONArray().put(JSONObject().put("text", userText)))
         )
+        val genConfig = JSONObject().put("maxOutputTokens", maxTokens.coerceIn(64, 4096))
+        if (preferLowLatency && model.contains("2.5", ignoreCase = true) && !isComplexReasoningQuery(userText)) {
+            genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
         val body = JSONObject().put("contents", contents)
-            .put("generationConfig", JSONObject().put("maxOutputTokens", maxTokens.coerceIn(64, 4096)))
+            .put("generationConfig", genConfig)
         if (systemPrompt.isNotBlank()) {
             body.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
         }
@@ -397,6 +423,7 @@ open class OpenAiVoiceAdapter(
         supportsBatchStt = true,
         supportsAiBrain = true,
         supportsTts = true,
+        supportsIncrementalTtsStream = true,
         sttSampleRateHz = 16000,
         ttsSampleRateHz = 24000,
         defaultVoices = listOf(
@@ -425,9 +452,10 @@ open class OpenAiVoiceAdapter(
         systemPrompt: String,
         userText: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int
+        maxTokens: Int,
+        preferLowLatency: Boolean
     ): SlotResult<Request> {
-        val body = openAiChatBody(modelId, systemPrompt, userText, history, maxTokens)
+        val body = openAiChatBody(modelId, systemPrompt, userText, history, maxTokens, preferLowLatency)
         val b = Request.Builder()
             .url("${normalizedBaseUrl(baseUrl)}/chat/completions")
             .post(body.toString().toRequestBody(JSON_MEDIA))
@@ -533,7 +561,8 @@ class ClaudeVoiceAdapter : VoiceProviderAdapter {
         systemPrompt: String,
         userText: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int
+        maxTokens: Int,
+        preferLowLatency: Boolean
     ): SlotResult<Request> {
         val msgs = JSONArray()
         for ((role, text) in history.takeLast(12)) {
@@ -653,6 +682,7 @@ class ElevenLabsVoiceAdapter : VoiceProviderAdapter {
         supportsBatchStt = true,
         supportsAiBrain = false,
         supportsTts = true,
+        supportsIncrementalTtsStream = true,
         sttSampleRateHz = 16000,
         ttsSampleRateHz = 24000,
         defaultVoices = listOf(
@@ -667,7 +697,7 @@ class ElevenLabsVoiceAdapter : VoiceProviderAdapter {
 
     override fun authHeaders(apiKey: String): Map<String, String> = mapOf("xi-api-key" to apiKey.trim())
 
-    override fun buildChatStreamRequest(baseUrl: String, modelId: String, apiKey: String, systemPrompt: String, userText: String, history: List<Pair<String, String>>, maxTokens: Int): SlotResult<Request> =
+    override fun buildChatStreamRequest(baseUrl: String, modelId: String, apiKey: String, systemPrompt: String, userText: String, history: List<Pair<String, String>>, maxTokens: Int, preferLowLatency: Boolean): SlotResult<Request> =
         SlotResult.Failure(VoiceError.EndpointIncompatible(VoiceSlotType.AI_BRAIN.displayTitle, modelId, "ElevenLabs does not provide a chat AI Brain."))
 
     override fun extractStreamDelta(sseData: String): String = ""
@@ -747,6 +777,7 @@ class DeepgramVoiceAdapter : VoiceProviderAdapter {
         supportsBatchStt = true,
         supportsAiBrain = false,
         supportsTts = true,
+        supportsIncrementalTtsStream = true,
         sttSampleRateHz = 16000,
         ttsSampleRateHz = 24000,
         defaultVoices = listOf(
@@ -774,10 +805,10 @@ class DeepgramVoiceAdapter : VoiceProviderAdapter {
             .removeSuffix("/v1")
         val model = URLEncoder.encode(modelId.trim().ifBlank { "nova-2" }, "UTF-8")
         val langPart = if (languageTag.isNotBlank()) "&language=${URLEncoder.encode(languageTag, "UTF-8")}" else "&detect_language=true"
-        return "$cleanBase/v1/listen?model=$model&encoding=linear16&sample_rate=$sampleRateHz&channels=1&interim_results=true&punctuate=true&endpointing=1500$langPart"
+        return "$cleanBase/v1/listen?model=$model&encoding=linear16&sample_rate=$sampleRateHz&channels=1&interim_results=true&punctuate=true&endpointing=800&utterance_end_ms=1000$langPart"
     }
 
-    override fun buildChatStreamRequest(baseUrl: String, modelId: String, apiKey: String, systemPrompt: String, userText: String, history: List<Pair<String, String>>, maxTokens: Int): SlotResult<Request> =
+    override fun buildChatStreamRequest(baseUrl: String, modelId: String, apiKey: String, systemPrompt: String, userText: String, history: List<Pair<String, String>>, maxTokens: Int, preferLowLatency: Boolean): SlotResult<Request> =
         SlotResult.Failure(VoiceError.EndpointIncompatible(VoiceSlotType.AI_BRAIN.displayTitle, modelId, "Deepgram does not provide a chat AI Brain."))
 
     override fun extractStreamDelta(sseData: String): String = ""
@@ -872,6 +903,7 @@ class CustomOpenAiCompatAdapter(
         supportsStreamingStt = false,
         supportsBatchStt = true,
         supportsAiBrain = true,
-        supportsTts = true
+        supportsTts = true,
+        supportsIncrementalTtsStream = true
     )
 )

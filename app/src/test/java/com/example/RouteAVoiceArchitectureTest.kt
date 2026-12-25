@@ -14,6 +14,7 @@ import com.example.core.voice.VadSignal
 import com.example.core.voice.VoiceActivityDetector
 import com.example.core.voice.VoiceError
 import com.example.core.voice.VoiceErrorParser
+import com.example.core.voice.VoiceLatencyTracker
 import com.example.core.voice.VoicePipelineMode
 import com.example.core.voice.VoiceSessionOrchestrator
 import com.example.core.voice.VoiceSessionState
@@ -275,6 +276,35 @@ class RouteAVoiceArchitectureTest {
     }
 
     @Test
+    fun `streaming sentence chunker flushes first phrase within 35 to 60 chars or 500ms without clipping long replies`() {
+        val chunker = SentenceChunker()
+        // 1) Phrase >= 35..60 chars at word boundary flushes even before punctuation arrives
+        val early = chunker.appendStreaming(
+            "Here is the complete explanation about quantum tunneling ",
+            nowMs = 1000L
+        )
+        assertEquals(1, early.size)
+        assertTrue("First phrase must be <= 60 chars, was ${early[0].length}", early[0].length in 35..60)
+
+        // 2) Short leading phrase flushes on 500ms timer poll
+        val timerChunker = SentenceChunker()
+        assertTrue(timerChunker.appendStreaming("Haan bilkul suno yaar", nowMs = 100L).isEmpty())
+        assertTrue(timerChunker.pollTimeFlush(nowMs = 550L).isEmpty())
+        val timedOut = timerChunker.pollTimeFlush(nowMs = 620L)
+        assertEquals(1, timedOut.size)
+        assertTrue(timedOut[0].startsWith("Haan"))
+
+        // 3) Full 1,200+ char multi-sentence text is NEVER clipped at 500 chars
+        val longReply = (1..15).joinToString(" ") { idx ->
+            "Sentence number $idx explains the complete configuration step clearly without any truncation."
+        }
+        assertTrue(longReply.length > 1200)
+        val fullChunker = SentenceChunker()
+        val spokenChunks = fullChunker.append(longReply) + fullChunker.flush()
+        assertEquals(longReply.length, spokenChunks.joinToString(" ").length)
+    }
+
+    @Test
     fun `streaming pipeline dispatches sentences to locked TTS slot in strict FIFO order`() = runBlocking {
         val dispatched = CopyOnWriteArrayList<String>()
         val ttsUsedModels = CopyOnWriteArrayList<String>()
@@ -406,13 +436,16 @@ class RouteAVoiceArchitectureTest {
         val toolResponses = CopyOnWriteArrayList<Triple<String, String, String>>()
         var cancelledCount = AtomicInteger(0)
         var disconnected = false
+        val sentAudioSizes = CopyOnWriteArrayList<Int>()
 
         override suspend fun connect(config: TransportSessionConfig) {
             connectedConfig = config
             _events.emit(TransportEvent.Connected)
         }
 
-        override suspend fun sendAudioChunk(pcm16: ByteArray, sampleRateHz: Int) {}
+        override suspend fun sendAudioChunk(pcm16: ByteArray, sampleRateHz: Int) {
+            sentAudioSizes.add(pcm16.size)
+        }
 
         override suspend fun signalEndOfUserTurn() {}
 
@@ -500,6 +533,80 @@ class RouteAVoiceArchitectureTest {
 
         pipeline.stop()
         assertTrue(fake.disconnected)
+        scope.cancel()
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Monotonic Latency Tracker, P50/P95 & Generation Guard
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `latency tracker computes monotonic breakdowns P50 P95 ceiling flag and ignores stale turns`() = runBlocking {
+        var clockNs = 1_000_000_000L
+        val tracker = VoiceLatencyTracker(nanoClock = { clockNs })
+
+        // Turn 1: 1,200ms total
+        val t1 = tracker.startTurn("STREAMING_STT_BRAIN_TTS", "OpenAI", "gpt-4o-mini", speechEndDetectionMs = 520L)
+        clockNs += 180_000_000L
+        tracker.markSttFinal(t1)
+        clockNs += 320_000_000L
+        tracker.markAiFirstToken(t1)
+        clockNs += 550_000_000L
+        tracker.markTtsFirstAudioByte(t1)
+        clockNs += 150_000_000L
+        val m1 = tracker.markFirstAudibleFrame(t1)
+        assertNotNull(m1)
+        assertEquals(520L, m1!!.speechEndDetectionMs)
+        assertEquals(180L, m1.sttFinalizationMs)
+        assertEquals(320L, m1.aiTimeToFirstTokenMs)
+        assertEquals(550L, m1.ttsTimeToFirstAudioByteMs)
+        assertEquals(150L, m1.audioPlaybackStartupMs)
+        assertEquals(1200L, m1.totalTimeToFirstAudibleMs)
+        assertFalse(m1.exceededCeiling)
+
+        // Turn 2: 900ms total
+        val t2 = tracker.startTurn("NATIVE_SPEECH_TO_SPEECH", "Gemini", "gemini-2.5-flash-native-audio-latest", 800L)
+        clockNs += 900_000_000L
+        tracker.markFirstAudibleFrame(t2)
+        // Stale turn 1 update MUST be ignored
+        assertNull(tracker.markFirstAudibleFrame(t1))
+
+        // Turn 3: 5,400ms (> 5,000ms ceiling)
+        val t3 = tracker.startTurn("STREAMING_STT_BRAIN_TTS", "Gemini", "gemini-2.5-flash", 800L)
+        clockNs += 5_400_000_000L
+        val m3 = tracker.markFirstAudibleFrame(t3)
+        assertTrue(m3!!.exceededCeiling)
+
+        val sum = tracker.summary.value
+        assertEquals(3, sum.turnCount)
+        assertEquals(1200L, sum.p50TotalMs)
+        assertEquals(5400L, sum.p95TotalMs)
+        assertEquals(1, sum.exceededCeilingCount)
+
+        // Generation ID advances cleanly on barge-in and stop
+        val fake = FakeWebRtcReadyTransport()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val np = NativeSpeechToSpeechPipeline(transport = fake)
+        np.start(
+            TransportSessionConfig(
+                providerLabel = "Gemini",
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+                protocol = "gemini",
+                modelId = "gemini-2.5-flash-native-audio-latest",
+                apiKey = "k",
+                voiceName = "Kore",
+                systemInstruction = "Test"
+            ),
+            scope = scope,
+            skipAudioHardware = true
+        )
+        delay(30)
+        val s1 = np.currentSessionGeneration
+        val g1 = np.currentTurnGeneration
+        np.bargeInInterrupt()
+        assertTrue(np.currentTurnGeneration > g1)
+        np.stop()
+        assertTrue(np.currentSessionGeneration > s1)
         scope.cancel()
     }
 }

@@ -283,6 +283,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                                     viewModelScope.launch(Dispatchers.IO + crashGuard) {
                                         mirrorVoiceMessageToChat("assistant", replyText, toolName = "Streaming Voice")
                                     }
+                                },
+                                fastToolActionHandler = { intent ->
+                                    executeFastStreamingNluTool(intent)
                                 }
                             )
                         }
@@ -505,6 +508,86 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 summary
             }
             else -> "Unknown tool: $name"
+        }
+    }
+
+    /**
+     * Fast direct tool execution path (<1.5s) for Streaming STT -> AI Brain -> TTS voice commands
+     * so opening apps, torch/volume/settings, messaging, and automation confirm concisely right away.
+     */
+    internal suspend fun executeFastStreamingNluTool(intent: NluIntent): String? {
+        val activeSkillIds = dao.getAllSkillsOnce().filter { it.isEnabled }.map { it.id }.toSet()
+        return when (intent) {
+            is NluIntent.Interrupt -> {
+                speechController.interrupt()
+                "Paused."
+            }
+            is NluIntent.SelectReferent -> {
+                if ("app_launcher" !in activeSkillIds) return null
+                val res = toolRegistry.execute(PlanStep("sv_sel", "app.launch", mapOf("query" to intent.resolvedItem)))
+                res.summary
+            }
+            is NluIntent.OpenApp -> {
+                if ("app_launcher" !in activeSkillIds) return "App Launcher skill is disabled."
+                val args = mutableMapOf("query" to intent.appQuery)
+                if (!intent.actionQuery.isNullOrBlank()) args["action"] = intent.actionQuery
+                val res = toolRegistry.execute(PlanStep("sv_open", "app.launch", args))
+                res.summary
+            }
+            is NluIntent.AppAutomation -> {
+                val tid = ensureActiveThread()
+                activeAutomationJob?.cancel()
+                automationOrchestrator.cancelActiveFlow(stopService = false)
+                activeAutomationJob = viewModelScope.launch(crashGuard) {
+                    runUniversalAutomation(tid, intent.appQuery, intent.goal, sourceMode = "VOICE")
+                }
+                "Opening ${intent.appQuery} to ${intent.goal}."
+            }
+            is NluIntent.SendMessage -> {
+                val s = settings.value
+                val res = automationOrchestrator.runSendMessageFlow(
+                    appQuery = intent.appQuery,
+                    contactName = intent.contactName,
+                    messageText = intent.messageText,
+                    autoSend = s.autoSendMessages,
+                    showOverlay = s.floatingOverlayEnabled,
+                    executionMode = ExecutionMode.fromName(s.executionMode)
+                )
+                res.summary
+            }
+            is NluIntent.AiCallRequest -> {
+                val (_, msg) = callAssistantManager.stageCallRequest(
+                    contactName = intent.contactName,
+                    instruction = intent.instruction,
+                    rawCommand = intent.rawCommand
+                )
+                msg
+            }
+            is NluIntent.CallContact -> deviceController.callContact(intent.contactName).message
+            is NluIntent.ToggleTorch -> toolRegistry.execute(
+                PlanStep("sv_torch", "device.torch", mapOf("enabled" to intent.enable.toString()))
+            ).summary
+            is NluIntent.AdjustVolume -> {
+                val action = when (intent.direction) {
+                    VolumeDirection.UP -> "up"
+                    VolumeDirection.DOWN -> "down"
+                    VolumeDirection.MUTE -> "mute"
+                }
+                toolRegistry.execute(PlanStep("sv_vol", "device.volume", mapOf("action" to action))).summary
+            }
+            is NluIntent.OpenSystemSetting -> toolRegistry.execute(
+                PlanStep("sv_set", "device.settings_panel", mapOf("target" to intent.target))
+            ).summary
+            is NluIntent.CreateTask -> {
+                dao.upsertTask(TaskEntity(id = UUID.randomUUID().toString(), title = intent.title))
+                "Added task: ${intent.title}."
+            }
+            is NluIntent.WebSearch -> deviceController.openWebSearch(intent.query).message
+            is NluIntent.MathQuery -> {
+                val res = toolRegistry.execute(PlanStep("sv_math", "math.evaluate", mapOf("expression" to intent.expression)))
+                if (res.ok) res.summary else null
+            }
+            else -> null
         }
     }
 
@@ -1303,7 +1386,7 @@ Rules:
             )
             if (ttsResolved != null) {
                 speechController.speak(
-                    text = content.take(500),
+                    text = content,
                     voiceId = s.selectedVoiceId,
                     rate = s.speechRate,
                     activeProvider = ttsResolved.provider.copy(modelId = ttsResolved.modelId),

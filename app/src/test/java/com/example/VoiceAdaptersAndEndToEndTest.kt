@@ -4,11 +4,13 @@ import com.example.core.voice.AudioCapturePlaybackEngine
 import com.example.core.voice.GeminiLiveWebSocketTransport
 import com.example.core.voice.LockedModelSlot
 import com.example.core.voice.OpenAiRealtimeWebSocketTransport
+import com.example.core.voice.PreRollPcmBuffer
 import com.example.core.voice.ResolvedModelSlot
 import com.example.core.voice.SlotResult
 import com.example.core.voice.StreamingVoicePipeline
 import com.example.core.voice.SynthesizedAudio
 import com.example.core.voice.TransportEvent
+import com.example.core.voice.VadSignal
 import com.example.core.voice.VoiceActivityDetector
 import com.example.core.voice.VoiceError
 import com.example.core.voice.VoiceErrorParser
@@ -16,6 +18,7 @@ import com.example.core.voice.VoiceSessionOrchestrator
 import com.example.core.voice.VoiceSessionState
 import com.example.core.voice.VoiceSlotType
 import com.example.core.voice.adapters.DeepgramLiveSttClient
+import com.example.core.voice.adapters.DeepgramTranscriptAggregator
 import com.example.core.voice.adapters.VoiceProviderAdapterRegistry
 import com.example.data.db.ProviderProfileEntity
 import com.example.data.prefs.JarvisSettings
@@ -184,10 +187,74 @@ class VoiceAdaptersAndEndToEndTest {
             onError = { errors.add(it) }
         )
 
-        assertEquals(listOf("hello wor"), partials)
+        assertTrue(partials.contains("hello wor"))
         assertEquals(listOf("hello world"), finals)
         assertEquals(1, errors.size)
         assertTrue(errors[0].actionableReason.contains("Invalid token"))
+    }
+
+    @Test
+    fun `deepgram aggregator deduplicates is_final chunks preserves interim and flushes on UtteranceEnd`() {
+        val client = DeepgramLiveSttClient()
+        val partials = mutableListOf<String>()
+        val finals = mutableListOf<String>()
+        val utterances = mutableListOf<String>()
+        val errors = mutableListOf<VoiceError>()
+
+        client.handleMessage(
+            raw = """{"is_final":false,"channel":{"alternatives":[{"transcript":"mera naam"}]}}""",
+            onPartial = { partials.add(it) },
+            onFinal = { finals.add(it) },
+            onUtteranceEnd = { utterances.add(it) },
+            onError = { errors.add(it) }
+        )
+        assertEquals("mera naam", partials.last())
+        assertTrue(utterances.isEmpty())
+
+        // Finalized segment 1 + exact duplicate should only record once
+        client.handleMessage(
+            raw = """{"is_final":true,"speech_final":false,"channel":{"alternatives":[{"transcript":"mera naam jarvis hai"}]}}""",
+            onPartial = { partials.add(it) },
+            onFinal = { finals.add(it) },
+            onUtteranceEnd = { utterances.add(it) },
+            onError = { errors.add(it) }
+        )
+        client.handleMessage(
+            raw = """{"is_final":true,"speech_final":false,"channel":{"alternatives":[{"transcript":"mera naam jarvis hai"}]}}""",
+            onPartial = { partials.add(it) },
+            onFinal = { finals.add(it) },
+            onUtteranceEnd = { utterances.add(it) },
+            onError = { errors.add(it) }
+        )
+        assertEquals(listOf("mera naam jarvis hai"), finals)
+
+        // Trailing interim followed by UtteranceEnd commits full turn cleanly
+        client.handleMessage(
+            raw = """{"is_final":false,"channel":{"alternatives":[{"transcript":"batao"}]}}""",
+            onPartial = { partials.add(it) },
+            onFinal = { finals.add(it) },
+            onUtteranceEnd = { utterances.add(it) },
+            onError = { errors.add(it) }
+        )
+        client.handleMessage(
+            raw = """{"type":"UtteranceEnd"}""",
+            onPartial = { partials.add(it) },
+            onFinal = { finals.add(it) },
+            onUtteranceEnd = { utterances.add(it) },
+            onError = { errors.add(it) }
+        )
+        assertEquals(listOf("mera naam jarvis hai batao"), utterances)
+
+        // Consecutive turn on same persistent client resets cleanly
+        client.handleMessage(
+            raw = """{"is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"open maps"}]}}""",
+            onPartial = { partials.add(it) },
+            onFinal = { finals.add(it) },
+            onUtteranceEnd = { utterances.add(it) },
+            onError = { errors.add(it) }
+        )
+        assertEquals(listOf("mera naam jarvis hai batao", "open maps"), utterances)
+        assertTrue(errors.isEmpty())
     }
 
     // -------------------------------------------------------------------------
@@ -200,9 +267,30 @@ class VoiceAdaptersAndEndToEndTest {
 
         // Gemini
         val gemini = VoiceProviderAdapterRegistry.resolve(provider("g", "Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta"))
-        val gChat = (gemini.buildChatStreamRequest("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", "g-key", "sys", "hi") as SlotResult.Success).value
-        assertEquals("g-key", gChat.header("x-goog-api-key"))
-        assertTrue(gChat.url.toString().contains(":streamGenerateContent?alt=sse"))
+        val gChatFast = (gemini.buildChatStreamRequest(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-flash",
+            "g-key",
+            "sys",
+            "aaj ka weather kya hai",
+            preferLowLatency = true
+        ) as SlotResult.Success).value
+        assertEquals("g-key", gChatFast.header("x-goog-api-key"))
+        assertTrue(gChatFast.url.toString().contains(":streamGenerateContent?alt=sse"))
+        val gFastBody = Buffer().also { gChatFast.body!!.writeTo(it) }.readUtf8()
+        assertTrue("Expected thinkingBudget=0 for ordinary Gemini 2.5 voice turn: $gFastBody", gFastBody.contains("\"thinkingBudget\":0"))
+
+        val gChatComplex = (gemini.buildChatStreamRequest(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-flash",
+            "g-key",
+            "sys",
+            "Compare merge sort and quicksort step by step with proof",
+            preferLowLatency = true
+        ) as SlotResult.Success).value
+        val gComplexBody = Buffer().also { gChatComplex.body!!.writeTo(it) }.readUtf8()
+        assertFalse("Complex reasoning query should preserve thinking budget: $gComplexBody", gComplexBody.contains("\"thinkingBudget\":0"))
+
         assertEquals("Namaste", gemini.extractStreamDelta("""{"candidates":[{"content":{"parts":[{"text":"Namaste"}]}}]}"""))
 
         val gTts = (gemini.buildTtsRequest("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash-preview-tts", "g-key", "hello", "Aoede") as SlotResult.Success).value
@@ -441,20 +529,71 @@ class VoiceAdaptersAndEndToEndTest {
     }
 
     // -------------------------------------------------------------------------
-    // 8. Quiet Short Hindi/English Commands in VAD & Locked voiceId Storage
+    // 8. Adaptive Endpointing, 350ms Circular Pre-Roll & Playback Drain Check
     // -------------------------------------------------------------------------
 
     @Test
-    fun `vad detects short quiet commands and jarvis settings persists voiceId and streaming flag`() {
-        val vad = VoiceActivityDetector()
-        // Short 200ms utterance ("haan" / "ruko")
-        assertTrue(vad.processFrame(0.09f, 0L, isAssistantSpeaking = false).isNotEmpty())
-        assertTrue(vad.processFrame(0.09f, 200L, isAssistantSpeaking = false).isEmpty())
-        // Patient 1750ms multilingual tail
-        assertTrue(vad.processFrame(0.005f, 1800L, isAssistantSpeaking = false).isEmpty())
+    fun `vad adapts silence tail across short commands normal sentences hesitations and preserves 350ms preroll`() {
+        // 1) Short complete command ("haan") commits fast (~520ms)
+        val fastVad = VoiceActivityDetector()
+        assertTrue(fastVad.processFrame(0.09f, 0L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isNotEmpty())
+        assertTrue(fastVad.processFrame(0.09f, 200L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isEmpty())
+        assertTrue(fastVad.processFrame(0.005f, 650L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isEmpty())
         assertEquals(
-            listOf(com.example.core.voice.VadSignal.SpeechEnd),
-            vad.processFrame(0.005f, 1960L, isAssistantSpeaking = false)
+            listOf(VadSignal.SpeechEnd),
+            fastVad.processFrame(0.005f, 740L, isAssistantSpeaking = false, partialTranscriptHint = "haan")
+        )
+
+        // 2) Normal sentence commits ~800ms after last speech
+        val normalVad = VoiceActivityDetector()
+        assertEquals(listOf(VadSignal.SpeechStart), normalVad.processFrame(0.22f, 0L, isAssistantSpeaking = false))
+        assertTrue(normalVad.processFrame(0.22f, 400L, isAssistantSpeaking = false).isEmpty())
+        assertTrue(normalVad.processFrame(0.005f, 1100L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now").isEmpty())
+        assertEquals(
+            listOf(VadSignal.SpeechEnd),
+            normalVad.processFrame(0.005f, 1220L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now")
+        )
+
+        // 3) Hesitation / trailing conjunction ("haan toh aur") extends tail to 1600ms
+        val hesitantVad = VoiceActivityDetector()
+        hesitantVad.processFrame(0.22f, 0L, isAssistantSpeaking = false)
+        hesitantVad.processFrame(0.22f, 400L, isAssistantSpeaking = false)
+        assertTrue(
+            hesitantVad.processFrame(0.005f, 1600L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur").isEmpty()
+        )
+        assertEquals(
+            listOf(VadSignal.SpeechEnd),
+            hesitantVad.processFrame(0.005f, 2050L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur")
+        )
+
+        // 4) Circular 350ms PreRollPcmBuffer retains exact newest 11,200 bytes in chronological order
+        val preRoll = PreRollPcmBuffer(capacityMs = 350, sampleRateHz = 16000, channels = 1)
+        val firstChunk = ByteArray(8000) { 1 }
+        val secondChunk = ByteArray(8000) { 2 }
+        preRoll.write(firstChunk)
+        preRoll.write(secondChunk)
+        val drained = preRoll.drain()
+        assertEquals(11200, drained.size)
+        assertEquals(1.toByte(), drained[0])
+        assertEquals(2.toByte(), drained[11199])
+        assertEquals(0, preRoll.drain().size)
+
+        // 5) PlaybackDrainTracker refuses early completion until playbackHeadFrames >= writtenFrames or maxWaitMs
+        assertFalse(
+            AudioCapturePlaybackEngine.Companion.PlaybackDrainTracker.isDrained(
+                writtenFrames = 24000L,
+                playbackHeadFrames = 12000L,
+                elapsedWaitMs = 400L,
+                maxWaitMs = 1500L
+            )
+        )
+        assertTrue(
+            AudioCapturePlaybackEngine.Companion.PlaybackDrainTracker.isDrained(
+                writtenFrames = 24000L,
+                playbackHeadFrames = 24000L,
+                elapsedWaitMs = 500L,
+                maxWaitMs = 1500L
+            )
         )
 
         val settings = JarvisSettings()

@@ -25,7 +25,7 @@ data class TransportSessionConfig(
     val systemInstruction: String,
     val inputSampleRateHz: Int = 16000,
     val outputSampleRateHz: Int = 24000,
-    val serverVadSilenceMs: Int = 1750,
+    val serverVadSilenceMs: Int = 850,
     val tools: List<TransportToolDeclaration> = emptyList(),
     val resumptionHandle: String? = null
 )

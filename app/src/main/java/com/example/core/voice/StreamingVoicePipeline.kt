@@ -1,5 +1,7 @@
 package com.example.core.voice
 
+import com.example.core.MultilingualNlu
+import com.example.core.NluIntent
 import com.example.core.voice.adapters.DeepgramLiveSttClient
 import com.example.core.voice.adapters.VoiceProviderAdapterRegistry
 import kotlinx.coroutines.CancellationException
@@ -8,11 +10,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
@@ -20,50 +26,147 @@ import java.io.File
 import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Buffers streamed AI Brain text tokens and flushes complete clauses/sentences
- * at `.`, `?`, `!`, `।`, or `\n` so TTS can start speaking sentence 1 while
- * sentence 2 is still being generated.
+ * Buffers streamed AI Brain text tokens and flushes speech-ready phrases cleanly:
+ * - `append(delta)` flushes on strong sentence terminators (`.`, `?`, `!`, `।`, `\n`) while preserving decimals (`3.14`).
+ * - `appendStreaming(delta, nowMs)` & `pollTimeFlush(nowMs)` also flush the FIRST phrase within
+ *   35–60 characters at a word boundary OR 500ms after the first buffered token, cutting TTS startup latency drastically.
  */
 class SentenceChunker(
-    private val minClauseChars: Int = 12
+    private val minClauseChars: Int = 12,
+    private val firstPhraseMinChars: Int = 35,
+    private val firstPhraseMaxChars: Int = 60,
+    private val firstFlushTimeoutMs: Long = 500L
 ) {
     private val buffer = StringBuilder()
+    private var firstTokenAtMs: Long = 0L
+    private var hasFlushedFirstChunk: Boolean = false
 
     fun append(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
+        if (buffer.isEmpty()) firstTokenAtMs = 0L
         buffer.append(delta)
         val emitted = mutableListOf<String>()
         while (true) {
-            val splitIdx = findSplitIndex(buffer)
+            val splitIdx = findSentenceSplitIndex(buffer, allowSoftClause = false)
             if (splitIdx < 0) break
             val sentence = buffer.substring(0, splitIdx + 1).trim()
             buffer.delete(0, splitIdx + 1)
             if (sentence.isNotEmpty()) {
                 emitted += sentence
+                hasFlushedFirstChunk = true
             }
         }
         return emitted
     }
 
+    fun appendStreaming(delta: String, nowMs: Long = System.currentTimeMillis()): List<String> {
+        if (delta.isEmpty()) return pollTimeFlush(nowMs)
+        if (buffer.isEmpty()) {
+            firstTokenAtMs = nowMs
+        }
+        buffer.append(delta)
+        val emitted = mutableListOf<String>()
+
+        while (true) {
+            val splitIdx = findSentenceSplitIndex(buffer, allowSoftClause = hasFlushedFirstChunk)
+            if (splitIdx >= 0) {
+                val sentence = buffer.substring(0, splitIdx + 1).trim()
+                buffer.delete(0, splitIdx + 1)
+                if (sentence.isNotEmpty()) {
+                    emitted += sentence
+                    hasFlushedFirstChunk = true
+                    firstTokenAtMs = if (buffer.isNotEmpty()) nowMs else 0L
+                    continue
+                }
+            }
+            if (!hasFlushedFirstChunk) {
+                val earlyIdx = findEarlyFirstPhraseSplit(buffer, nowMs)
+                if (earlyIdx >= 0) {
+                    val phrase = buffer.substring(0, earlyIdx + 1).trim()
+                    buffer.delete(0, earlyIdx + 1)
+                    if (phrase.isNotEmpty()) {
+                        emitted += phrase
+                        hasFlushedFirstChunk = true
+                        firstTokenAtMs = if (buffer.isNotEmpty()) nowMs else 0L
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        return emitted
+    }
+
+    fun pollTimeFlush(nowMs: Long = System.currentTimeMillis()): List<String> {
+        if (hasFlushedFirstChunk || buffer.isEmpty() || firstTokenAtMs <= 0L) return emptyList()
+        if ((nowMs - firstTokenAtMs) < firstFlushTimeoutMs) return emptyList()
+        if (buffer.length < minClauseChars) return emptyList()
+        val lastSpace = buffer.lastIndexOf(' ')
+        val cutIdx = if (lastSpace >= minClauseChars) lastSpace else buffer.length - 1
+        val phrase = buffer.substring(0, cutIdx + 1).trim()
+        if (phrase.isEmpty()) return emptyList()
+        buffer.delete(0, cutIdx + 1)
+        hasFlushedFirstChunk = true
+        firstTokenAtMs = if (buffer.isNotEmpty()) nowMs else 0L
+        return listOf(phrase)
+    }
+
     fun flush(): List<String> {
         val tail = buffer.toString().trim()
         buffer.clear()
+        firstTokenAtMs = 0L
+        hasFlushedFirstChunk = false
         return if (tail.isNotEmpty()) listOf(tail) else emptyList()
     }
 
     fun clear() {
         buffer.clear()
+        firstTokenAtMs = 0L
+        hasFlushedFirstChunk = false
     }
 
-    private fun findSplitIndex(text: CharSequence): Int {
+    private fun findEarlyFirstPhraseSplit(text: CharSequence, nowMs: Long): Int {
+        // 1) Comma/colon/semicolon after at least 20 chars -> clean natural pause
         for (i in 0 until text.length) {
             val c = text[i]
-            val isBoundary = c == '.' || c == '?' || c == '!' || c == '।' || c == '\n'
-            if (!isBoundary) continue
+            if ((c == ',' || c == ':' || c == ';' || c == '—') && i + 1 >= 20) {
+                return i
+            }
+        }
+        // 2) Length within [35..60] at a word boundary
+        if (text.length >= firstPhraseMinChars) {
+            val scanLimit = text.length.coerceAtMost(firstPhraseMaxChars)
+            for (i in scanLimit - 1 downTo firstPhraseMinChars - 1) {
+                if (text[i].isWhitespace()) {
+                    return i
+                }
+            }
+            if (text.length >= firstPhraseMaxChars) {
+                return firstPhraseMaxChars - 1
+            }
+        }
+        // 3) Elapsed >= 500ms since first token -> flush cleanly at word boundary
+        if (firstTokenAtMs > 0L && (nowMs - firstTokenAtMs) >= firstFlushTimeoutMs && text.length >= minClauseChars) {
+            for (i in text.length - 1 downTo minClauseChars - 1) {
+                if (text[i].isWhitespace()) return i
+            }
+            if (text.length >= 24) return text.length - 1
+        }
+        return -1
+    }
+
+    private fun findSentenceSplitIndex(text: CharSequence, allowSoftClause: Boolean): Int {
+        for (i in 0 until text.length) {
+            val c = text[i]
+            val isStrong = c == '.' || c == '?' || c == '!' || c == '।' || c == '\n'
+            val isSoft = allowSoftClause && (c == ',' || c == ':' || c == ';') && (i + 1) >= 42
+            if (!isStrong && !isSoft) continue
             if (c == '.') {
                 val prevIsDigit = i > 0 && text[i - 1].isDigit()
                 val nextIsDigit = i + 1 < text.length && text[i + 1].isDigit()
@@ -89,38 +192,55 @@ data class SynthesizedAudio(
 )
 
 /**
- * Pipeline 2: Modular Streaming STT -> AI Brain -> Streaming TTS using dedicated
- * provider-specific adapters (`VoiceProviderAdapterRegistry`).
- * - STT uses genuine WebSocket streaming for Deepgram (live partials + finals), and honest
- *   VAD-bounded batch WAV transcription for Groq Whisper, OpenAI Whisper REST, Gemini audio,
- *   and ElevenLabs Scribe.
- * - AI Brain streams tokens over SSE from the locked `aiBrainSlot` with multi-turn context.
- * - TTS segments clauses/sentences and plays decoded audio chunks sequentially using the
- *   locked `ttsSlot` + saved `voiceId`.
+ * Pipeline 2: Low-latency Streaming STT -> Streaming AI Brain -> Incremental Streaming TTS.
+ * - Keeps `AudioRecord` and Deepgram Live WebSocket continuously open across turns (zero per-turn reconnects).
+ * - Preserves 350ms pre-roll PCM and uses adaptive endpointing (520ms/800ms/1600ms).
+ * - Streams AI Brain tokens incrementally (`thinkingBudget = 0` on ordinary Gemini 2.5 turns).
+ * - Flushes TTS at 35–60 char phrases / 500ms first-token timeout and streams audio bytes directly into `AudioTrack`.
+ * - Tracks monotonic `turnGenerationId` and cancels inflight HTTP calls instantly on barge-in.
  * - ZERO automatic model switching, ZERO provider switching, ZERO key rotation.
  */
 class StreamingVoicePipeline(
     private val audioEngine: AudioCapturePlaybackEngine? = null,
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val vad: VoiceActivityDetector = VoiceActivityDetector(),
+    private val latencyTracker: VoiceLatencyTracker = VoiceLatencyTracker(),
     private val onStateChanged: (VoiceSessionState) -> Unit = {},
     private val onAudioLevel: (Float) -> Unit = {},
+    private val onStageHint: (String?) -> Unit = {},
     private val onUserTranscript: (String) -> Unit = {},
     private val onUserPartialTranscript: (String) -> Unit = {},
     private val onAssistantTranscript: (String) -> Unit = {},
     private val onError: (VoiceError) -> Unit = {},
     private val historyProvider: () -> List<Pair<String, String>> = { emptyList() },
+    private val fastToolActionHandler: (suspend (NluIntent) -> String?)? = null,
     private val brainOverride: (suspend (userText: String, onToken: (String) -> Unit) -> SlotResult<String>)? = null,
     private val ttsDispatcherOverride: (suspend (sentence: String, slot: ResolvedModelSlot) -> SlotResult<SynthesizedAudio>)? = null
 ) {
+    private sealed interface CapturedTurnInput {
+        data class WavTurn(val wavBytes: ByteArray, val endpointDelayMs: Long, val turnId: Long) : CapturedTurnInput
+        data class StreamingTextTurn(val text: String, val endpointDelayMs: Long, val turnId: Long) : CapturedTurnInput
+    }
+
     private val active = AtomicBoolean(false)
     private val isSpeaking = AtomicBoolean(false)
+    private val sessionGenerationId = AtomicLong(0L)
+    private val turnGenerationId = AtomicLong(0L)
 
-    private var turnJob: Job? = null
-    private var brainJob: Job? = null
+    private var turnProcessorJob: Job? = null
+    private var sttSendJob: Job? = null
+    private var keepAliveJob: Job? = null
+    private var slowHintJob: Job? = null
     private var ttsQueueJob: Job? = null
     private var sentenceChannel: Channel<String>? = null
+    private var turnInputChannel: Channel<CapturedTurnInput>? = null
+    private var sttSendChannel: Channel<ByteArray>? = null
     private var deepgramClient: DeepgramLiveSttClient? = null
+
+    private val inflightCalls = CopyOnWriteArrayList<Call>()
+
+    @Volatile private var latestPartialHint: String = ""
+    @Volatile private var activeTurnUtteranceComplete: CompletableDeferred<String>? = null
 
     private var activeSttSlot: ResolvedModelSlot? = null
     private var activeBrainSlot: ResolvedModelSlot? = null
@@ -128,9 +248,9 @@ class StreamingVoicePipeline(
     private var activeVoiceName: String = ""
     private var activeLanguageTag: String = ""
     private var activeSystemPrompt: String = ""
-    private var activeScope: CoroutineScope? = null
 
     val isActive: Boolean get() = active.get()
+    internal val currentTurnGeneration: Long get() = turnGenerationId.get()
 
     fun start(
         sttSlot: ResolvedModelSlot,
@@ -158,21 +278,22 @@ class StreamingVoicePipeline(
             return
         }
 
+        val mySessionGen = sessionGenerationId.incrementAndGet()
+        turnGenerationId.incrementAndGet()
         activeSttSlot = sttSlot
         activeBrainSlot = brainSlot
         activeTtsSlot = ttsSlot
         activeVoiceName = ttsSlot.voiceId.ifBlank { voiceName }
         activeLanguageTag = languageTag
         activeSystemPrompt = systemPrompt
-        activeScope = scope
         active.set(true)
+        onStageHint(null)
         audioEngine?.requestAudioFocus()
         onStateChanged(VoiceSessionState.READY)
-        startListeningLoop(scope)
+        startContinuousSession(scope, mySessionGen)
     }
 
-    private fun startListeningLoop(scope: CoroutineScope) {
-        if (!active.get()) return
+    private fun startContinuousSession(scope: CoroutineScope, mySessionGen: Long) {
         val engine = audioEngine ?: return
         val sttSlot = activeSttSlot ?: run {
             onError(VoiceError.SlotNotConfigured(VoiceSlotType.STT.displayTitle))
@@ -190,211 +311,352 @@ class StreamingVoicePipeline(
         val sttAdapter = VoiceProviderAdapterRegistry.resolve(sttSlot.provider)
         val useLiveDeepgram = sttAdapter.providerKey == "deepgram" && sttAdapter.capabilities.supportsStreamingStt
 
-        turnJob?.cancel()
-        turnJob = scope.launch(Dispatchers.IO) {
-            while (active.get()) {
-                onStateChanged(VoiceSessionState.LISTENING)
-                val transcriptResult: SlotResult<String>? = if (useLiveDeepgram) {
-                    captureViaDeepgramStreaming(engine, sttSlot, activeLanguageTag, scope)
-                } else {
-                    val wavBytes = captureUtteranceWav(engine, scope) ?: continue
-                    if (!active.get()) break
-                    onStateChanged(VoiceSessionState.TRANSCRIBING)
-                    transcribeWavWithSlot(sttSlot, wavBytes, activeLanguageTag)
+        val turnQueue = Channel<CapturedTurnInput>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        turnInputChannel = turnQueue
+
+        val sttChannel = if (useLiveDeepgram) {
+            Channel<ByteArray>(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        } else null
+        sttSendChannel = sttChannel
+
+        val dgClient = if (useLiveDeepgram) DeepgramLiveSttClient().also { deepgramClient = it } else null
+
+        if (useLiveDeepgram && dgClient != null && sttChannel != null) {
+            val wsUrl = sttAdapter.buildStreamingSttUrl(
+                baseUrl = sttSlot.provider.baseUrl,
+                modelId = sttSlot.modelId,
+                sampleRateHz = 16000,
+                languageTag = activeLanguageTag
+            )
+            if (wsUrl == null) {
+                onError(VoiceError.EndpointIncompatible(VoiceSlotType.STT.displayTitle, sttSlot.modelId, "Missing streaming STT URL"))
+                stop()
+                return
+            }
+
+            sttSendJob = scope.launch(Dispatchers.IO) {
+                val connected = dgClient.connect(
+                    url = wsUrl,
+                    apiKey = sttSlot.apiKey,
+                    modelId = sttSlot.modelId,
+                    onPartial = { partial ->
+                        if (active.get() && sessionGenerationId.get() == mySessionGen) {
+                            latestPartialHint = partial
+                            onUserPartialTranscript(partial)
+                        }
+                    },
+                    onFinal = { _ -> },
+                    onUtteranceEnd = { full ->
+                        activeTurnUtteranceComplete?.complete(full)
+                    },
+                    onError = { err ->
+                        if (active.get() && sessionGenerationId.get() == mySessionGen) {
+                            onError(err)
+                        }
+                    }
+                )
+                if (!connected) {
+                    if (active.get() && sessionGenerationId.get() == mySessionGen) {
+                        onError(VoiceError.NetworkDisconnected("Could not open Deepgram live STT stream.", "STT Stream", sttSlot.modelId))
+                        stop()
+                    }
+                    return@launch
                 }
 
-                if (!active.get()) break
-                if (transcriptResult == null) continue
-
-                val userText = when (transcriptResult) {
-                    is SlotResult.Success -> transcriptResult.value.trim()
-                    is SlotResult.Failure -> {
-                        onError(transcriptResult.error)
-                        stop()
-                        return@launch
+                for (pcm in sttChannel) {
+                    if (!active.get() || sessionGenerationId.get() != mySessionGen) break
+                    if (!dgClient.isConnected) {
+                        dgClient.connect(
+                            url = wsUrl,
+                            apiKey = sttSlot.apiKey,
+                            modelId = sttSlot.modelId,
+                            onPartial = { partial ->
+                                latestPartialHint = partial
+                                onUserPartialTranscript(partial)
+                            },
+                            onFinal = { _ -> },
+                            onUtteranceEnd = { full -> activeTurnUtteranceComplete?.complete(full) },
+                            onError = { err -> if (active.get() && sessionGenerationId.get() == mySessionGen) onError(err) }
+                        )
+                    }
+                    if (pcm.isNotEmpty()) {
+                        dgClient.sendPcm16(pcm, pcm.size)
                     }
                 }
-                if (userText.isEmpty()) continue
+            }
+
+            keepAliveJob = scope.launch(Dispatchers.IO) {
+                while (active.get() && sessionGenerationId.get() == mySessionGen) {
+                    delay(8_000L)
+                    if (active.get() && dgClient.isConnected && !vad.isSpeechActive) {
+                        dgClient.sendKeepAlive()
+                    }
+                }
+            }
+        }
+
+        // Single continuous AudioRecord capture across ALL turns (0ms inter-turn restart overhead!)
+        val pcmBuffer = ByteArrayOutputStream()
+        var capturingSpeech = false
+        vad.reset()
+
+        val micErr = engine.startCapture(
+            scope = scope,
+            sampleRateHz = 16000,
+            resetMute = true,
+            onCaptureError = { err ->
+                if (active.get() && sessionGenerationId.get() == mySessionGen) {
+                    onError(err)
+                }
+            }
+        ) { chunk, length, rms ->
+            if (!active.get() || sessionGenerationId.get() != mySessionGen) return@startCapture
+            onAudioLevel(rms)
+            if (chunk.isEmpty() || length <= 0) return@startCapture
+
+            if (!vad.isSpeechActive && !isSpeaking.get()) {
+                vad.pushPreRollFrame(chunk, length)
+            }
+
+            val signals = vad.processFrame(
+                rmsLevel = rms,
+                nowMs = System.currentTimeMillis(),
+                isAssistantSpeaking = isSpeaking.get(),
+                partialTranscriptHint = latestPartialHint
+            )
+
+            if (VadSignal.BargeInDetected in signals) {
+                cancelActiveTurn()
+                capturingSpeech = true
+                pcmBuffer.reset()
+                dgClient?.resetTurn()
+                latestPartialHint = ""
+                val preRoll = vad.drainPreRoll()
+                if (preRoll.isNotEmpty()) {
+                    if (useLiveDeepgram) sttChannel?.trySend(preRoll)
+                    else pcmBuffer.write(preRoll)
+                }
+            }
+
+            if (VadSignal.SpeechStart in signals && !capturingSpeech) {
+                capturingSpeech = true
+                pcmBuffer.reset()
+                dgClient?.resetTurn()
+                latestPartialHint = ""
+                val preRoll = vad.drainPreRoll()
+                if (preRoll.isNotEmpty()) {
+                    if (useLiveDeepgram) sttChannel?.trySend(preRoll)
+                    else pcmBuffer.write(preRoll)
+                }
+            }
+
+            if (capturingSpeech) {
+                val frame = if (length == chunk.size) chunk else chunk.copyOf(length)
+                if (useLiveDeepgram) {
+                    sttChannel?.trySend(frame)
+                } else {
+                    if (pcmBuffer.size() + length <= MAX_TURN_PCM_BYTES) {
+                        pcmBuffer.write(frame)
+                    } else {
+                        capturingSpeech = false
+                        val wav = wrapPcm16AsWav(pcmBuffer.toByteArray(), 16000, 1)
+                        pcmBuffer.reset()
+                        val turnId = latencyTracker.startTurn(
+                            pipelineMode = VoicePipelineMode.STREAMING_STT_BRAIN_TTS.name,
+                            providerLabel = brainSlot.provider.vendor,
+                            modelId = brainSlot.modelId,
+                            speechEndDetectionMs = vad.lastCommitSilenceMs
+                        )
+                        turnQueue.trySend(CapturedTurnInput.WavTurn(wav, vad.lastCommitSilenceMs, turnId))
+                    }
+                }
+            }
+
+            if (VadSignal.SpeechEnd in signals) {
+                capturingSpeech = false
+                if (useLiveDeepgram && dgClient != null) {
+                    val turnId = latencyTracker.startTurn(
+                        pipelineMode = VoicePipelineMode.STREAMING_STT_BRAIN_TTS.name,
+                        providerLabel = brainSlot.provider.vendor,
+                        modelId = brainSlot.modelId,
+                        speechEndDetectionMs = vad.lastCommitSilenceMs
+                    )
+                    val waitDeferred = CompletableDeferred<String>()
+                    activeTurnUtteranceComplete = waitDeferred
+                    dgClient.finalizeStream()
+                    scope.launch(Dispatchers.IO) {
+                        val settled = withTimeoutOrNull(750L) { waitDeferred.await() }
+                        activeTurnUtteranceComplete = null
+                        val finalText = settled?.ifBlank { null }
+                            ?: dgClient.aggregator.drainUtterance()
+                        latestPartialHint = ""
+                        if (finalText.isNotBlank() && active.get() && sessionGenerationId.get() == mySessionGen) {
+                            latencyTracker.markSttFinal(turnId)
+                            turnQueue.trySend(CapturedTurnInput.StreamingTextTurn(finalText, vad.lastCommitSilenceMs, turnId))
+                        }
+                    }
+                } else {
+                    val rawPcm = pcmBuffer.toByteArray()
+                    pcmBuffer.reset()
+                    if (rawPcm.size > 3200) {
+                        val wav = wrapPcm16AsWav(rawPcm, 16000, 1)
+                        val turnId = latencyTracker.startTurn(
+                            pipelineMode = VoicePipelineMode.STREAMING_STT_BRAIN_TTS.name,
+                            providerLabel = brainSlot.provider.vendor,
+                            modelId = brainSlot.modelId,
+                            speechEndDetectionMs = vad.lastCommitSilenceMs
+                        )
+                        turnQueue.trySend(CapturedTurnInput.WavTurn(wav, vad.lastCommitSilenceMs, turnId))
+                    }
+                }
+            }
+        }
+
+        if (micErr != null) {
+            onError(micErr)
+            stop()
+            return
+        }
+
+        onStateChanged(VoiceSessionState.LISTENING)
+
+        turnProcessorJob = scope.launch(Dispatchers.IO) {
+            for (input in turnQueue) {
+                if (!active.get() || sessionGenerationId.get() != mySessionGen) break
+                val thisTurnGen = turnGenerationId.incrementAndGet()
+
+                val userText: String = when (input) {
+                    is CapturedTurnInput.StreamingTextTurn -> input.text.trim()
+                    is CapturedTurnInput.WavTurn -> {
+                        onStateChanged(VoiceSessionState.TRANSCRIBING)
+                        scheduleSlowStageHint(scope, mySessionGen, thisTurnGen, "${sttAdapter.displayName} (STT)")
+                        val sttRes = transcribeWavWithSlot(sttSlot, input.wavBytes, activeLanguageTag)
+                        slowHintJob?.cancel()
+                        onStageHint(null)
+                        if (!active.get() || sessionGenerationId.get() != mySessionGen || turnGenerationId.get() != thisTurnGen) {
+                            continue
+                        }
+                        when (sttRes) {
+                            is SlotResult.Failure -> {
+                                onError(sttRes.error)
+                                stop()
+                                return@launch
+                            }
+                            is SlotResult.Success -> {
+                                latencyTracker.markSttFinal(input.turnId)
+                                sttRes.value.trim()
+                            }
+                        }
+                    }
+                }
+
+                if (userText.isEmpty() || !active.get() || turnGenerationId.get() != thisTurnGen) {
+                    if (active.get()) onStateChanged(VoiceSessionState.LISTENING)
+                    continue
+                }
+
+                val activeTurnId = when (input) {
+                    is CapturedTurnInput.WavTurn -> input.turnId
+                    is CapturedTurnInput.StreamingTextTurn -> input.turnId
+                }
+
                 onUserPartialTranscript("")
                 onUserTranscript(userText)
 
-                onStateChanged(VoiceSessionState.THINKING)
-                val turnErr = runStreamingTurn(
-                    userText = userText,
-                    brainSlot = brainSlot,
-                    ttsSlot = ttsSlot,
-                    voiceName = activeVoiceName,
-                    systemPrompt = activeSystemPrompt,
-                    scope = scope
-                )
-                if (turnErr != null) {
+                // Fast voice tool bypass: execute instant device/app intents + <1.5s short confirmation
+                val parsedIntent = MultilingualNlu.parse(userText)
+                val quickToolReply = if (fastToolActionHandler != null && isImmediateVoiceTool(parsedIntent)) {
+                    onStateChanged(VoiceSessionState.THINKING)
+                    fastToolActionHandler.invoke(parsedIntent)
+                } else null
+
+                val turnErr = if (!quickToolReply.isNullOrBlank()) {
+                    latencyTracker.markAiFirstToken(activeTurnId)
+                    synthesizeAndPlaySinglePhrase(ttsSlot, quickToolReply, activeVoiceName, scope, activeTurnId, mySessionGen, thisTurnGen)
+                } else {
+                    onStateChanged(VoiceSessionState.THINKING)
+                    runStreamingTurn(
+                        userText = userText,
+                        brainSlot = brainSlot,
+                        ttsSlot = ttsSlot,
+                        voiceName = activeVoiceName,
+                        systemPrompt = activeSystemPrompt,
+                        scope = scope,
+                        latencyTurnId = activeTurnId,
+                        expectedSessionGen = mySessionGen,
+                        expectedTurnGen = thisTurnGen
+                    )
+                }
+
+                if (turnErr != null && active.get() && turnGenerationId.get() == thisTurnGen) {
                     onError(turnErr)
                     stop()
                     return@launch
                 }
+                if (active.get() && !isSpeaking.get()) {
+                    onStateChanged(VoiceSessionState.LISTENING)
+                }
             }
         }
     }
 
-    private suspend fun captureViaDeepgramStreaming(
-        engine: AudioCapturePlaybackEngine,
-        sttSlot: ResolvedModelSlot,
-        languageTag: String,
-        scope: CoroutineScope
-    ): SlotResult<String>? {
-        val adapter = VoiceProviderAdapterRegistry.resolve(sttSlot.provider)
-        val wsUrl = adapter.buildStreamingSttUrl(
-            baseUrl = sttSlot.provider.baseUrl,
-            modelId = sttSlot.modelId,
-            sampleRateHz = 16000,
-            languageTag = languageTag
-        ) ?: return null
+    private fun isImmediateVoiceTool(intent: NluIntent): Boolean = when (intent) {
+        is NluIntent.OpenApp,
+        is NluIntent.AppAutomation,
+        is NluIntent.ToggleTorch,
+        is NluIntent.AdjustVolume,
+        is NluIntent.OpenSystemSetting,
+        is NluIntent.CreateTask,
+        is NluIntent.CallContact,
+        is NluIntent.WebSearch,
+        is NluIntent.Interrupt -> true
+        else -> false
+    }
 
-        val done = CompletableDeferred<SlotResult<String>?>()
-        val finalBuffer = StringBuilder()
-        val client = DeepgramLiveSttClient()
-        deepgramClient = client
-
-        val connected = client.connect(
-            url = wsUrl,
-            apiKey = sttSlot.apiKey,
-            modelId = sttSlot.modelId,
-            onPartial = { partial ->
-                onUserPartialTranscript(partial)
-            },
-            onFinal = { text ->
-                synchronized(finalBuffer) {
-                    if (finalBuffer.isNotEmpty()) finalBuffer.append(' ')
-                    finalBuffer.append(text)
+    private suspend fun synthesizeAndPlaySinglePhrase(
+        ttsSlot: ResolvedModelSlot,
+        replyText: String,
+        voiceName: String,
+        scope: CoroutineScope,
+        latencyTurnId: Long,
+        expectedSessionGen: Long,
+        expectedTurnGen: Long
+    ): VoiceError? {
+        onAssistantTranscript(replyText)
+        val err = streamSingleSentenceTts(
+            ttsSlot = ttsSlot,
+            sentence = replyText,
+            voiceName = ttsSlot.voiceId.ifBlank { voiceName },
+            scope = scope,
+            latencyTurnId = latencyTurnId,
+            onBecameIdle = {
+                if (active.get() && sessionGenerationId.get() == expectedSessionGen &&
+                    turnGenerationId.get() == expectedTurnGen && isSpeaking.getAndSet(false)
+                ) {
+                    onStateChanged(VoiceSessionState.LISTENING)
                 }
-                onUserPartialTranscript(synchronized(finalBuffer) { finalBuffer.toString() })
-            },
-            onError = { err ->
-                if (!done.isCompleted) done.complete(SlotResult.Failure(err))
             }
         )
-        if (!connected) {
-            deepgramClient = null
-            if (done.isCompleted) return done.await()
-            return SlotResult.Failure(
-                VoiceError.NetworkDisconnected("Could not open Deepgram live STT stream.", "STT Stream", sttSlot.modelId)
-            )
-        }
-
-        vad.reset()
-        var startedSpeech = false
-        val err = engine.startCapture(
-            scope = scope,
-            sampleRateHz = 16000,
-            resetMute = true,
-            onCaptureError = { micErr ->
-                if (!done.isCompleted) done.complete(SlotResult.Failure(micErr))
-            }
-        ) { chunk, length, rms ->
-            onAudioLevel(rms)
-            if (chunk.isEmpty()) return@startCapture
-            val signals = vad.processFrame(rms, System.currentTimeMillis(), isSpeaking.get())
-            if (VadSignal.BargeInDetected in signals) {
-                cancelActiveTurn()
-                startedSpeech = true
-            }
-            if (VadSignal.SpeechStart in signals) {
-                startedSpeech = true
-            }
-            client.sendPcm16(chunk, length)
-            if (VadSignal.SpeechEnd in signals && startedSpeech) {
-                client.finalizeStream()
-                val text = synchronized(finalBuffer) { finalBuffer.toString().trim() }
-                if (!done.isCompleted) {
-                    done.complete(if (text.isNotEmpty()) SlotResult.Success(text) else null)
-                }
-            }
-        }
-        if (err != null) {
-            client.disconnect()
-            deepgramClient = null
-            return SlotResult.Failure(err)
-        }
-
-        return try {
-            done.await()
-        } finally {
-            engine.stopCapture()
-            client.disconnect()
-            deepgramClient = null
-        }
+        return err
     }
 
-    private suspend fun captureUtteranceWav(
-        engine: AudioCapturePlaybackEngine,
-        scope: CoroutineScope
-    ): ByteArray? {
-        val done = CompletableDeferred<ByteArray?>()
-        val pcmStream = ByteArrayOutputStream()
-        var startedSpeech = false
-        vad.reset()
-
-        val err = engine.startCapture(
-            scope = scope,
-            sampleRateHz = 16000,
-            resetMute = true,
-            onCaptureError = { micErr ->
-                onError(micErr)
-                done.complete(null)
+    private fun scheduleSlowStageHint(
+        scope: CoroutineScope,
+        expectedSessionGen: Long,
+        expectedTurnGen: Long,
+        stageLabel: String
+    ) {
+        slowHintJob?.cancel()
+        slowHintJob = scope.launch(Dispatchers.IO) {
+            delay(5_000L)
+            if (active.get() && sessionGenerationId.get() == expectedSessionGen && turnGenerationId.get() == expectedTurnGen) {
+                onStageHint("Waiting on $stageLabel...")
             }
-        ) { chunk, length, rms ->
-            onAudioLevel(rms)
-            if (chunk.isEmpty()) return@startCapture
-            val signals = vad.processFrame(
-                rmsLevel = rms,
-                nowMs = System.currentTimeMillis(),
-                isAssistantSpeaking = isSpeaking.get()
-            )
-            if (VadSignal.BargeInDetected in signals) {
-                cancelActiveTurn()
-                startedSpeech = true
-                pcmStream.reset()
-                pcmStream.write(chunk, 0, length)
-                return@startCapture
-            }
-            if (VadSignal.SpeechStart in signals) {
-                startedSpeech = true
-            }
-            if (startedSpeech) {
-                // Hard 30s PCM16@16kHz buffer bound (~960 KB) to prevent unbounded memory growth
-                if (pcmStream.size() + length <= MAX_TURN_PCM_BYTES) {
-                    pcmStream.write(chunk, 0, length)
-                } else {
-                    val capped = pcmStream.toByteArray()
-                    if (!done.isCompleted) done.complete(wrapPcm16AsWav(capped, 16000, 1))
-                    return@startCapture
-                }
-            }
-            if (VadSignal.SpeechEnd in signals) {
-                val rawPcm = pcmStream.toByteArray()
-                if (!done.isCompleted) {
-                    if (rawPcm.size > 3200) {
-                        done.complete(wrapPcm16AsWav(rawPcm, sampleRate = 16000, channels = 1))
-                    } else {
-                        done.complete(null)
-                    }
-                }
-            }
-        }
-        if (err != null) {
-            onError(err)
-            return null
-        }
-
-        return try {
-            done.await()
-        } finally {
-            engine.stopCapture()
         }
     }
 
     /**
-     * Runs AI Brain SSE streaming -> clause/sentence chunking -> ordered FIFO TTS synthesis & playback.
+     * Runs AI Brain SSE streaming -> phrase + 500ms chunking -> ordered incremental TTS playback.
      * Directly callable from unit tests without Android audio hardware.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -405,6 +667,9 @@ class StreamingVoicePipeline(
         voiceName: String,
         systemPrompt: String,
         scope: CoroutineScope,
+        latencyTurnId: Long = 0L,
+        expectedSessionGen: Long = sessionGenerationId.get(),
+        expectedTurnGen: Long = turnGenerationId.get(),
         onSentenceDispatched: ((String) -> Unit)? = null
     ): VoiceError? {
         val chunker = SentenceChunker()
@@ -413,35 +678,70 @@ class StreamingVoicePipeline(
         var fatalError: VoiceError? = null
         val fullAssistant = StringBuilder()
         val effectiveVoice = ttsSlot.voiceId.ifBlank { voiceName }
+        val brainAdapter = VoiceProviderAdapterRegistry.resolve(brainSlot.provider)
+
+        var firstTokenRecorded = false
+        var timeFlushTickerJob: Job? = null
 
         val ttsConsumer = scope.launch(Dispatchers.IO) {
             for (sentence in queue) {
                 currentCoroutineContext().ensureActive()
-                onSentenceDispatched?.invoke(sentence)
-                val synth = if (ttsDispatcherOverride != null) {
-                    ttsDispatcherOverride.invoke(sentence, ttsSlot)
-                } else {
-                    synthesizeSpeechWithSlot(ttsSlot, sentence, effectiveVoice)
+                if (expectedSessionGen != sessionGenerationId.get() || expectedTurnGen != turnGenerationId.get()) {
+                    break
                 }
-                when (synth) {
-                    is SlotResult.Failure -> {
-                        fatalError = synth.error
-                        queue.close()
-                        break
-                    }
-                    is SlotResult.Success -> {
-                        if (!isSpeaking.getAndSet(true)) {
-                            onStateChanged(VoiceSessionState.SPEAKING)
+                onSentenceDispatched?.invoke(sentence)
+
+                if (ttsDispatcherOverride != null) {
+                    when (val synth = ttsDispatcherOverride.invoke(sentence, ttsSlot)) {
+                        is SlotResult.Failure -> {
+                            fatalError = synth.error
+                            queue.close()
+                            break
                         }
-                        audioEngine?.enqueuePlayback(
-                            pcm16 = synth.value.pcm16,
-                            sampleRateHz = synth.value.sampleRateHz,
-                            scope = scope
-                        ) { playing ->
-                            if (!playing && queue.isEmpty && isSpeaking.getAndSet(false)) {
-                                if (active.get()) onStateChanged(VoiceSessionState.LISTENING)
+                        is SlotResult.Success -> {
+                            if (latencyTurnId > 0L) latencyTracker.markTtsFirstAudioByte(latencyTurnId)
+                            if (!isSpeaking.getAndSet(true)) {
+                                onStateChanged(VoiceSessionState.SPEAKING)
+                            }
+                            if (audioEngine != null) {
+                                audioEngine.enqueuePlayback(
+                                    pcm16 = synth.value.pcm16,
+                                    sampleRateHz = synth.value.sampleRateHz,
+                                    scope = scope,
+                                    onFirstAudible = {
+                                        if (latencyTurnId > 0L) latencyTracker.markFirstAudibleFrame(latencyTurnId)
+                                    }
+                                ) { playing ->
+                                    if (!playing && queue.isEmpty && isSpeaking.getAndSet(false)) {
+                                        if (active.get() && expectedTurnGen == turnGenerationId.get()) {
+                                            onStateChanged(VoiceSessionState.LISTENING)
+                                        }
+                                    }
+                                }
+                            } else if (latencyTurnId > 0L) {
+                                latencyTracker.markFirstAudibleFrame(latencyTurnId)
                             }
                         }
+                    }
+                } else {
+                    val ttsErr = streamSingleSentenceTts(
+                        ttsSlot = ttsSlot,
+                        sentence = sentence,
+                        voiceName = effectiveVoice,
+                        scope = scope,
+                        latencyTurnId = latencyTurnId,
+                        onBecameIdle = {
+                            if (queue.isEmpty && isSpeaking.getAndSet(false)) {
+                                if (active.get() && expectedTurnGen == turnGenerationId.get()) {
+                                    onStateChanged(VoiceSessionState.LISTENING)
+                                }
+                            }
+                        }
+                    )
+                    if (ttsErr != null) {
+                        fatalError = ttsErr
+                        queue.close()
+                        break
                     }
                 }
             }
@@ -449,12 +749,35 @@ class StreamingVoicePipeline(
         ttsQueueJob = ttsConsumer
 
         try {
+            if (latencyTurnId > 0L) {
+                scheduleSlowStageHint(scope, expectedSessionGen, expectedTurnGen, "${brainAdapter.displayName} (AI Brain)")
+            }
+
+            // 500ms first-phrase timeout flush ticker so slow mid-sentence generation never stalls TTS startup
+            timeFlushTickerJob = scope.launch(Dispatchers.IO) {
+                while (true) {
+                    delay(120L)
+                    if (expectedSessionGen != sessionGenerationId.get() || expectedTurnGen != turnGenerationId.get()) break
+                    val flushed = synchronized(chunker) { chunker.pollTimeFlush(System.currentTimeMillis()) }
+                    if (flushed.isNotEmpty()) {
+                        flushed.forEach { queue.trySend(it) }
+                        break
+                    }
+                }
+            }
+
             val brainResult = if (brainOverride != null) {
                 brainOverride.invoke(userText) { token ->
-                    fullAssistant.append(token)
-                    chunker.append(token).forEach { sentence ->
-                        queue.trySend(sentence)
+                    if (!firstTokenRecorded) {
+                        firstTokenRecorded = true
+                        slowHintJob?.cancel()
+                        onStageHint(null)
+                        if (latencyTurnId > 0L) latencyTracker.markAiFirstToken(latencyTurnId)
                     }
+                    fullAssistant.append(token)
+                    synchronized(chunker) {
+                        chunker.appendStreaming(token, System.currentTimeMillis())
+                    }.forEach { phrase -> queue.trySend(phrase) }
                 }
             } else {
                 streamAiBrainWithSlot(
@@ -463,13 +786,23 @@ class StreamingVoicePipeline(
                     systemPrompt = systemPrompt,
                     history = historyProvider(),
                     onToken = { token ->
-                        fullAssistant.append(token)
-                        chunker.append(token).forEach { sentence ->
-                            queue.trySend(sentence)
+                        if (!firstTokenRecorded) {
+                            firstTokenRecorded = true
+                            slowHintJob?.cancel()
+                            onStageHint(null)
+                            if (latencyTurnId > 0L) latencyTracker.markAiFirstToken(latencyTurnId)
                         }
+                        fullAssistant.append(token)
+                        synchronized(chunker) {
+                            chunker.appendStreaming(token, System.currentTimeMillis())
+                        }.forEach { phrase -> queue.trySend(phrase) }
                     }
                 )
             }
+
+            timeFlushTickerJob.cancel()
+            slowHintJob?.cancel()
+            onStageHint(null)
 
             when (brainResult) {
                 is SlotResult.Failure -> {
@@ -478,7 +811,7 @@ class StreamingVoicePipeline(
                     return brainResult.error
                 }
                 is SlotResult.Success -> {
-                    chunker.flush().forEach { sentence ->
+                    synchronized(chunker) { chunker.flush() }.forEach { sentence ->
                         queue.trySend(sentence)
                     }
                     queue.close()
@@ -491,21 +824,164 @@ class StreamingVoicePipeline(
                 }
             }
         } catch (ce: CancellationException) {
+            timeFlushTickerJob?.cancel()
+            slowHintJob?.cancel()
             queue.close()
             ttsConsumer.cancel()
             throw ce
         }
     }
 
+    /**
+     * Streams TTS audio incrementally via `body.byteStream()` for streaming-capable providers
+     * (OpenAI PCM, ElevenLabs `/stream`, Deepgram `/speak`), falling back cleanly to JSON decode
+     * for non-streaming batch TTS (e.g., Gemini REST base64 TTS).
+     */
+    internal suspend fun streamSingleSentenceTts(
+        ttsSlot: ResolvedModelSlot,
+        sentence: String,
+        voiceName: String,
+        scope: CoroutineScope,
+        latencyTurnId: Long,
+        onBecameIdle: () -> Unit
+    ): VoiceError? = withContext(Dispatchers.IO) {
+        val adapter = VoiceProviderAdapterRegistry.resolve(ttsSlot.provider)
+        val effectiveVoice = ttsSlot.voiceId.ifBlank { voiceName }
+        val reqRes = adapter.buildTtsRequest(
+            baseUrl = ttsSlot.provider.baseUrl,
+            modelId = ttsSlot.modelId,
+            apiKey = ttsSlot.apiKey,
+            text = sentence,
+            voiceId = effectiveVoice
+        )
+        val req = when (reqRes) {
+            is SlotResult.Failure -> return@withContext reqRes.error
+            is SlotResult.Success -> reqRes.value
+        }
+
+        val call = httpClient.newCall(req)
+        inflightCalls.add(call)
+        try {
+            call.execute().use { r ->
+                if (!r.isSuccessful) {
+                    val errBody = r.body?.string().orEmpty()
+                    return@withContext VoiceErrorParser.fromHttp(
+                        code = r.code,
+                        rawBody = errBody,
+                        providerLabel = adapter.displayName,
+                        slotType = VoiceSlotType.TTS,
+                        modelId = ttsSlot.modelId,
+                        retryAfterHeader = r.header("Retry-After")
+                    )
+                }
+
+                val body = r.body ?: return@withContext VoiceError.ProtocolError(
+                    0, "Empty TTS response", VoiceSlotType.TTS.displayTitle, ttsSlot.modelId
+                )
+                val ct = r.header("Content-Type").orEmpty()
+
+                if (adapter.capabilities.supportsIncrementalTtsStream && !ct.contains("json", ignoreCase = true)) {
+                    val stream = body.byteStream()
+                    val readBuf = ByteArray(4800) // ~100ms @ 24kHz PCM16 mono
+                    var carryByte: Byte? = null
+                    var checkedHeader = false
+                    var streamRate = adapter.capabilities.ttsSampleRateHz
+                    var emittedAny = false
+
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = stream.read(readBuf)
+                        if (n <= 0) break
+
+                        var slice = readBuf.copyOf(n)
+                        if (!checkedHeader) {
+                            checkedHeader = true
+                            val (stripped, detectedRate) = AudioCapturePlaybackEngine.normalizeAudioChunk(slice, streamRate)
+                            slice = stripped
+                            streamRate = detectedRate
+                        }
+                        if (carryByte != null) {
+                            val merged = ByteArray(slice.size + 1)
+                            merged[0] = carryByte
+                            System.arraycopy(slice, 0, merged, 1, slice.size)
+                            carryByte = null
+                            slice = merged
+                        }
+                        if (slice.size % 2 != 0) {
+                            carryByte = slice[slice.lastIndex]
+                            slice = slice.copyOf(slice.size - 1)
+                        }
+                        if (slice.isEmpty()) continue
+
+                        if (!emittedAny) {
+                            emittedAny = true
+                            if (latencyTurnId > 0L) latencyTracker.markTtsFirstAudioByte(latencyTurnId)
+                            if (!isSpeaking.getAndSet(true)) {
+                                onStateChanged(VoiceSessionState.SPEAKING)
+                            }
+                        }
+                        audioEngine?.enqueuePlayback(
+                            pcm16 = slice,
+                            sampleRateHz = streamRate,
+                            scope = scope,
+                            onFirstAudible = {
+                                if (latencyTurnId > 0L) latencyTracker.markFirstAudibleFrame(latencyTurnId)
+                            }
+                        ) { playing ->
+                            if (!playing) onBecameIdle()
+                        }
+                    }
+
+                    if (!emittedAny) {
+                        return@withContext VoiceError.ProtocolError(
+                            0, "${adapter.displayName} returned empty TTS stream", VoiceSlotType.TTS.displayTitle, ttsSlot.modelId
+                        )
+                    }
+                    null
+                } else {
+                    val bytes = body.bytes()
+                    when (val parsed = adapter.parseTtsResponse(bytes, ct, ttsSlot.modelId)) {
+                        is SlotResult.Failure -> parsed.error
+                        is SlotResult.Success -> {
+                            if (latencyTurnId > 0L) latencyTracker.markTtsFirstAudioByte(latencyTurnId)
+                            if (!isSpeaking.getAndSet(true)) {
+                                onStateChanged(VoiceSessionState.SPEAKING)
+                            }
+                            audioEngine?.enqueuePlayback(
+                                pcm16 = parsed.value.pcm16,
+                                sampleRateHz = parsed.value.sampleRateHz,
+                                scope = scope,
+                                onFirstAudible = {
+                                    if (latencyTurnId > 0L) latencyTracker.markFirstAudibleFrame(latencyTurnId)
+                                }
+                            ) { playing ->
+                                if (!playing) onBecameIdle()
+                            }
+                            null
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            VoiceErrorParser.fromThrowable(t, adapter.displayName, VoiceSlotType.TTS.displayTitle, ttsSlot.modelId)
+        } finally {
+            inflightCalls.remove(call)
+        }
+    }
+
     fun cancelActiveTurn() {
-        brainJob?.cancel()
-        brainJob = null
+        turnGenerationId.incrementAndGet()
+        slowHintJob?.cancel()
+        slowHintJob = null
+        onStageHint(null)
+        inflightCalls.forEach { runCatching { it.cancel() } }
+        inflightCalls.clear()
         sentenceChannel?.close()
         sentenceChannel = null
         ttsQueueJob?.cancel()
         ttsQueueJob = null
-        deepgramClient?.disconnect()
-        deepgramClient = null
         audioEngine?.flushPlayback()
         if (isSpeaking.getAndSet(false) && active.get()) {
             onStateChanged(VoiceSessionState.LISTENING)
@@ -517,10 +993,24 @@ class StreamingVoicePipeline(
     }
 
     fun stop() {
+        sessionGenerationId.incrementAndGet()
+        turnGenerationId.incrementAndGet()
         active.set(false)
         cancelActiveTurn()
-        turnJob?.cancel()
-        turnJob = null
+        keepAliveJob?.cancel()
+        keepAliveJob = null
+        sttSendChannel?.close()
+        sttSendChannel = null
+        sttSendJob?.cancel()
+        sttSendJob = null
+        turnInputChannel?.close()
+        turnInputChannel = null
+        turnProcessorJob?.cancel()
+        turnProcessorJob = null
+        deepgramClient?.disconnect()
+        deepgramClient = null
+        activeTurnUtteranceComplete = null
+        latestPartialHint = ""
         audioEngine?.stopCapture()
         audioEngine?.releasePlayback()
         audioEngine?.abandonAudioFocus()
@@ -559,8 +1049,10 @@ class StreamingVoicePipeline(
             is SlotResult.Success -> reqRes.value
         }
 
+        val call = httpClient.newCall(req)
+        inflightCalls.add(call)
         try {
-            httpClient.newCall(req).execute().use { r ->
+            call.execute().use { r ->
                 val raw = r.body?.string().orEmpty()
                 if (!r.isSuccessful) {
                     return@withContext SlotResult.Failure(
@@ -580,6 +1072,8 @@ class StreamingVoicePipeline(
             throw ce
         } catch (t: Throwable) {
             SlotResult.Failure(VoiceErrorParser.fromThrowable(t, adapter.displayName, VoiceSlotType.STT.displayTitle, slot.modelId))
+        } finally {
+            inflightCalls.remove(call)
         }
     }
 
@@ -598,15 +1092,18 @@ class StreamingVoicePipeline(
             systemPrompt = systemPrompt,
             userText = userText,
             history = history,
-            maxTokens = 2048
+            maxTokens = 2048,
+            preferLowLatency = true
         )
         val req = when (reqRes) {
             is SlotResult.Failure -> return@withContext reqRes
             is SlotResult.Success -> reqRes.value
         }
 
+        val call = httpClient.newCall(req)
+        inflightCalls.add(call)
         try {
-            httpClient.newCall(req).execute().use { r ->
+            call.execute().use { r ->
                 if (!r.isSuccessful) {
                     val errBody = r.body?.string().orEmpty()
                     return@withContext SlotResult.Failure(
@@ -645,6 +1142,8 @@ class StreamingVoicePipeline(
             throw ce
         } catch (t: Throwable) {
             SlotResult.Failure(VoiceErrorParser.fromThrowable(t, adapter.displayName, VoiceSlotType.AI_BRAIN.displayTitle, slot.modelId))
+        } finally {
+            inflightCalls.remove(call)
         }
     }
 
@@ -667,8 +1166,10 @@ class StreamingVoicePipeline(
             is SlotResult.Success -> reqRes.value
         }
 
+        val call = httpClient.newCall(req)
+        inflightCalls.add(call)
         try {
-            httpClient.newCall(req).execute().use { r ->
+            call.execute().use { r ->
                 if (!r.isSuccessful) {
                     val errBody = r.body?.string().orEmpty()
                     return@withContext SlotResult.Failure(
@@ -690,6 +1191,8 @@ class StreamingVoicePipeline(
             throw ce
         } catch (t: Throwable) {
             SlotResult.Failure(VoiceErrorParser.fromThrowable(t, adapter.displayName, VoiceSlotType.TTS.displayTitle, slot.modelId))
+        } finally {
+            inflightCalls.remove(call)
         }
     }
 
@@ -697,7 +1200,7 @@ class StreamingVoicePipeline(
         const val MAX_TURN_PCM_BYTES = 30 * 16000 * 2 // 30 seconds @ 16kHz mono PCM16
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(35, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
             .callTimeout(45, TimeUnit.SECONDS)
