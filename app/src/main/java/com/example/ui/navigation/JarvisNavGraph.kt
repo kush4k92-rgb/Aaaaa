@@ -350,6 +350,8 @@ fun JarvisNavGraph(
                 onCancelDiscovery = { settingsVm.cancelModelDiscovery() },
                 onDiscoverModels = { url, proto, key -> settingsVm.discoverModels(url, proto, key) },
                 onTestConnection = { url, proto, model, key -> settingsVm.testProviderConnection(url, proto, model, key) },
+                onTestAndVerify = { url, proto, model, key -> settingsVm.testAndVerifyProvider(url, proto, model, key) },
+                onSelectCapabilitySlot = { slot, model -> settingsVm.selectCapabilitySlot(slot, model) },
                 isVerifyingModels = isVerifyingModels,
                 verifyProgress = verifyProgress,
                 onReVerifyAllModels = { settingsVm.reVerifyAllModels() },

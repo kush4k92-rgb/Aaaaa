@@ -346,4 +346,52 @@ class JarvisUpgradeRegressionTest {
     fun `automation orchestrator allows up to 50 steps by default`() {
         assertEquals(50, AppAutomationOrchestrator.DEFAULT_MAX_STEPS)
     }
+
+    @Test
+    fun `resolveProtocolForBaseUrl always forces gemini REST for googleapis url`() {
+        val client = AiProviderClient()
+        assertEquals(
+            "gemini",
+            client.resolveProtocolForBaseUrl("https://generativelanguage.googleapis.com/v1beta", "openai_compat")
+        )
+        assertEquals(
+            "gemini",
+            client.resolveProtocolForBaseUrl("https://generativelanguage.googleapis.com", "openai_compat")
+        )
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta",
+            client.normalizeBaseUrlForProtocol("https://generativelanguage.googleapis.com", "gemini")
+        )
+        assertEquals(
+            "anthropic",
+            client.resolveProtocolForBaseUrl("https://api.anthropic.com/v1", "openai_compat")
+        )
+        assertEquals(
+            "openai_compat",
+            client.resolveProtocolForBaseUrl("https://api.openai.com/v1", "gemini")
+        )
+    }
+
+    @Test
+    fun `strict slot filters exclude text-only models from voice image and video`() {
+        val client = AiProviderClient()
+        val raw = listOf(
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-pro",
+            "models/gemini-2.5-flash-native-audio-latest",
+            "models/gemini-2.5-flash-image",
+            "models/veo-2.0-generate-001"
+        )
+        val classified = client.classifyModels(raw, protocol = "gemini")
+        assertTrue(classified.chatCandidates.contains("gemini-2.5-flash"))
+        assertFalse(classified.voiceCandidates.contains("gemini-2.5-flash"))
+        assertFalse(classified.voiceCandidates.contains("gemini-2.5-pro"))
+        assertFalse(classified.imageCandidates.contains("gemini-2.5-flash"))
+        assertFalse(classified.imageCandidates.contains("gemini-2.5-pro"))
+        assertFalse(classified.videoCandidates.contains("gemini-2.5-flash"))
+        assertFalse(classified.videoCandidates.contains("gemini-2.5-pro"))
+        assertTrue(classified.voiceCandidates.contains("gemini-2.5-flash-native-audio-latest"))
+        assertTrue(classified.imageCandidates.contains("gemini-2.5-flash-image"))
+        assertTrue(classified.videoCandidates.contains("veo-2.0-generate-001"))
+    }
 }

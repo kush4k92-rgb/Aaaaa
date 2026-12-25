@@ -142,20 +142,51 @@ class AiProviderClient(
             isLoopbackBaseUrl(provider.baseUrl)
     }
 
+    internal fun resolveProtocolForBaseUrl(baseUrl: String, requestedProtocol: String): String {
+        val lower = baseUrl.trim().lowercase()
+        return when {
+            lower.contains("generativelanguage.googleapis.com") -> "gemini"
+            lower.contains("api.anthropic.com") -> "anthropic"
+            lower.contains("api.openai.com") ||
+                lower.contains("api.x.ai") ||
+                lower.contains("api.deepseek.com") ||
+                lower.contains("openrouter.ai") ||
+                lower.contains("api.groq.com") -> "openai_compat"
+            else -> requestedProtocol.ifBlank { "openai_compat" }
+        }
+    }
+
+    internal fun normalizeBaseUrlForProtocol(raw: String, protocol: String): String {
+        var clean = normalizeBaseUrl(raw)
+        if (protocol == "gemini" &&
+            clean.lowercase().contains("generativelanguage.googleapis.com") &&
+            !clean.lowercase().endsWith("/v1beta") &&
+            !clean.lowercase().endsWith("/v1")
+        ) {
+            clean = "$clean/v1beta"
+        }
+        return clean
+    }
+
     suspend fun discoverModels(
         baseUrl: String,
         protocol: String,
         apiKey: String?,
         localOnly: Boolean = false
     ): ModelDiscoveryResult = withContext(Dispatchers.IO) {
-        if (localOnly && !isLoopbackBaseUrl(baseUrl)) {
+        val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
+        val cleanBase = normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val cleanKey = apiKey.orEmpty().trim()
+        if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
             return@withContext ModelDiscoveryResult(false, emptyList(), "Blocked by Local Only mode.")
+        }
+        if (cleanKey.isBlank() && !isLoopbackBaseUrl(cleanBase)) {
+            return@withContext ModelDiscoveryResult(false, emptyList(), "Enter an API key to fetch models.")
         }
         val myEpoch = discoveryEpoch.incrementAndGet()
         activeDiscoveryJob = currentCoroutineContext()[Job]
 
         runCatching {
-            val cleanBase = normalizeBaseUrl(baseUrl)
             val collected = linkedSetOf<String>()
             var pageToken: String? = null
             var pages = 0
@@ -166,10 +197,10 @@ class AiProviderClient(
                     return@withContext ModelDiscoveryResult(false, emptyList(), "Cancelled stale model discovery.", cancelledAsStale = true)
                 }
 
-                val request = when (protocol) {
+                val request = when (effectiveProtocol) {
                     "gemini" -> {
                         val qp = buildString {
-                            append("key=").append(apiKey.orEmpty())
+                            append("key=").append(cleanKey)
                             append("&pageSize=100")
                             if (!pageToken.isNullOrBlank()) append("&pageToken=").append(pageToken)
                         }
@@ -179,7 +210,7 @@ class AiProviderClient(
                         val suffix = if (!pageToken.isNullOrBlank()) "?after_id=$pageToken" else ""
                         Request.Builder()
                             .url("$cleanBase/models$suffix")
-                            .addHeader("x-api-key", apiKey.orEmpty())
+                            .addHeader("x-api-key", cleanKey)
                             .addHeader("anthropic-version", "2023-06-01")
                             .get()
                             .build()
@@ -187,7 +218,7 @@ class AiProviderClient(
                     else -> {
                         Request.Builder()
                             .url("$cleanBase/models")
-                            .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
+                            .apply { if (cleanKey.isNotBlank()) addHeader("Authorization", "Bearer $cleanKey") }
                             .get()
                             .build()
                     }
@@ -202,7 +233,7 @@ class AiProviderClient(
                         return@withContext ModelDiscoveryResult(false, emptyList(), formatHttpError(resp.code, body))
                     }
                     val root = JSONObject(body)
-                    when (protocol) {
+                    when (effectiveProtocol) {
                         "gemini" -> {
                             val arr = root.optJSONArray("models") ?: JSONArray()
                             for (i in 0 until arr.length()) {
@@ -390,15 +421,26 @@ class AiProviderClient(
         localOnly: Boolean = false,
         onProgress: ((String) -> Unit)? = null
     ): AutoVerifyReport = withContext(Dispatchers.IO) {
-        val cleanBase = normalizeBaseUrl(baseUrl)
+        val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
+        val cleanBase = normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val cleanKey = apiKey.orEmpty().trim()
         if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
             val blocked = VerifiedSlotResult("", false, false, "Blocked by Local Only mode")
             return@withContext AutoVerifyReport(false, "Blocked by Local Only mode.", emptyList(), blocked, blocked, blocked, blocked)
         }
-        onProgress?.invoke("Discovering & verifying free models...")
-        val disc = discoverModels(cleanBase, protocol, apiKey, localOnly)
+        if (cleanKey.isBlank() && !isLoopbackBaseUrl(cleanBase)) {
+            val missing = VerifiedSlotResult("", false, false, "API key required")
+            return@withContext AutoVerifyReport(false, "API key required to fetch and verify models.", emptyList(), missing, missing, missing, missing)
+        }
+        onProgress?.invoke("Discovering live models...")
+        val disc = discoverModels(cleanBase, effectiveProtocol, cleanKey, localOnly)
+        if (!disc.ok && disc.models.isEmpty() && cleanKey.isNotBlank()) {
+            val err = disc.message.ifBlank { "Model discovery failed." }
+            val failSlot = VerifiedSlotResult("", false, false, err)
+            return@withContext AutoVerifyReport(false, err, emptyList(), failSlot, failSlot, failSlot, failSlot)
+        }
         val discovered = if (disc.ok) disc.models else listOfNotNull(fallbackChatModel.takeIf { it.isNotBlank() })
-        val classified = classifyModels(discovered, protocol, cleanBase)
+        val classified = classifyModels(discovered, effectiveProtocol, cleanBase)
 
         val probeClient = client.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -407,11 +449,11 @@ class AiProviderClient(
             .build()
 
         // 1. Verify Chat slot (top 6 free-first strictly text/chat candidates; never audio-only/image/video)
-        onProgress?.invoke("Verifying Chat model...")
+        onProgress?.invoke("Verifying Chat / Vision model...")
         val safeFallbackChat = fallbackChatModel.takeIf { it.isNotBlank() && isChatCandidate(it) }
-        val defaultGeminiChat = if (protocol == "gemini") listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash") else emptyList()
-        val chatCandidates = (classified.chatCandidates + listOfNotNull(safeFallbackChat) + defaultGeminiChat)
-            .map { normalizeModelId(it, protocol) }
+        val defaultGeminiChat = if (effectiveProtocol == "gemini") listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash") else emptyList()
+        val chatCandidates = (listOfNotNull(safeFallbackChat) + classified.chatCandidates + defaultGeminiChat)
+            .map { normalizeModelId(it, effectiveProtocol) }
             .filter { isChatCandidate(it) }
             .distinct()
             .take(6)
@@ -422,16 +464,18 @@ class AiProviderClient(
             detail = "No working chat model verified"
         )
         for (cand in chatCandidates) {
-            if (probeChatModel(probeClient, cleanBase, protocol, cand, apiKey)) {
+            if (probeChatModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
                 val free = isFreeCandidate(cand, cleanBase)
                 chatResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
                 break
             }
         }
 
-        // 2. Verify Voice/TTS slot (top 3 candidates)
-        onProgress?.invoke("Verifying Voice / Audio model...")
-        val voiceCandidates = classified.voiceCandidates.take(3)
+        // 2. Verify Voice/Live slot (top 4 voice-only candidates)
+        onProgress?.invoke("Verifying Voice / Live model...")
+        val voiceCandidates = classified.voiceCandidates
+            .filter { isVoiceCandidate(it) }
+            .take(4)
         var voiceResult = VerifiedSlotResult(
             modelId = voiceCandidates.firstOrNull().orEmpty(),
             verified = false,
@@ -439,39 +483,57 @@ class AiProviderClient(
             detail = if (voiceCandidates.isEmpty()) "No voice model listed" else "Unverified"
         )
         for (cand in voiceCandidates) {
-            if (probeVoiceModel(probeClient, cleanBase, protocol, cand, apiKey)) {
+            if (probeVoiceModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
                 val free = isFreeCandidate(cand, cleanBase)
                 voiceResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
                 break
             }
         }
 
-        // 3. Image & Video slots (mark discovered candidates cleanly without slow/costly media renders)
-        onProgress?.invoke("Selecting Image & Video slots...")
-        val imageTop = classified.imageCandidates.firstOrNull().orEmpty()
-        val imageResult = if (imageTop.isNotBlank()) {
-            val free = isFreeCandidate(imageTop, cleanBase)
-            VerifiedSlotResult(imageTop, verified = disc.ok, isFree = free, detail = if (free) "Listed Free" else "Listed")
-        } else {
-            VerifiedSlotResult("", false, false, "No image model listed")
+        // 3. Verify Image slot (real lightweight HTTP model-access probe; excludes text-only models)
+        onProgress?.invoke("Verifying Image model...")
+        val imageCandidates = classified.imageCandidates.filter { isImageCandidate(it) }.take(3)
+        var imageResult = VerifiedSlotResult(
+            modelId = imageCandidates.firstOrNull().orEmpty(),
+            verified = false,
+            isFree = imageCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
+            detail = if (imageCandidates.isEmpty()) "No image model listed" else "Unverified"
+        )
+        for (cand in imageCandidates) {
+            if (probeModelAccessMetadata(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
+                val free = isFreeCandidate(cand, cleanBase)
+                imageResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
+                break
+            }
         }
 
-        val videoTop = classified.videoCandidates.firstOrNull().orEmpty()
-        val videoResult = if (videoTop.isNotBlank()) {
-            val free = isFreeCandidate(videoTop, cleanBase)
-            VerifiedSlotResult(videoTop, verified = disc.ok, isFree = free, detail = if (free) "Listed Free" else "Listed")
-        } else {
-            VerifiedSlotResult("", false, false, "No video model listed")
+        // 4. Verify Video slot (real lightweight HTTP model-access probe; excludes text-only models)
+        onProgress?.invoke("Verifying Video model...")
+        val videoCandidates = classified.videoCandidates.filter { isVideoCandidate(it) }.take(3)
+        var videoResult = VerifiedSlotResult(
+            modelId = videoCandidates.firstOrNull().orEmpty(),
+            verified = false,
+            isFree = videoCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
+            detail = if (videoCandidates.isEmpty()) "No video model listed" else "Unverified"
+        )
+        for (cand in videoCandidates) {
+            if (probeModelAccessMetadata(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
+                val free = isFreeCandidate(cand, cleanBase)
+                videoResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
+                break
+            }
         }
 
         val summary = buildString {
             append("Chat: ${chatResult.modelId.ifBlank { "none" }} (${chatResult.detail})")
             append(" • Voice: ${voiceResult.modelId.ifBlank { "none" }} (${voiceResult.detail})")
-            if (disc.ok) append(" • ${disc.models.size} models discovered")
+            if (imageResult.verified) append(" • Image: Verified")
+            if (videoResult.verified) append(" • Video: Verified")
+            if (disc.ok) append(" • ${disc.models.size} models")
         }
         onProgress?.invoke(summary)
         AutoVerifyReport(
-            ok = chatResult.verified || voiceResult.verified || disc.ok,
+            ok = chatResult.verified || voiceResult.verified || imageResult.verified || videoResult.verified,
             message = summary,
             discoveredModels = discovered,
             chat = chatResult,
@@ -480,6 +542,35 @@ class AiProviderClient(
             video = videoResult
         )
     }
+
+    private fun probeModelAccessMetadata(
+        http: OkHttpClient,
+        base: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?
+    ): Boolean = runCatching {
+        val cleanModel = normalizeModelId(modelId, protocol)
+        val cleanKey = apiKey.orEmpty().trim()
+        val req = when (protocol) {
+            "gemini" -> Request.Builder()
+                .url("$base/models/$cleanModel?key=$cleanKey")
+                .get()
+                .build()
+            "anthropic" -> Request.Builder()
+                .url("$base/models/$cleanModel")
+                .addHeader("x-api-key", cleanKey)
+                .addHeader("anthropic-version", "2023-06-01")
+                .get()
+                .build()
+            else -> Request.Builder()
+                .url("$base/models/$cleanModel")
+                .apply { if (cleanKey.isNotBlank()) addHeader("Authorization", "Bearer $cleanKey") }
+                .get()
+                .build()
+        }
+        http.newCall(req).execute().use { it.isSuccessful }
+    }.getOrDefault(false)
 
     private fun probeChatModel(
         http: OkHttpClient,
@@ -612,7 +703,8 @@ class AiProviderClient(
         apiKey: String?,
         localOnly: Boolean = false
     ): ApiCallResult {
-        val cleanBase = normalizeBaseUrl(baseUrl)
+        val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
+        val cleanBase = normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
         if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
             return ApiCallResult(
                 ok = false,
@@ -626,9 +718,9 @@ class AiProviderClient(
         )
         return generateReply(
             baseUrl = cleanBase,
-            protocol = protocol,
+            protocol = effectiveProtocol,
             modelId = modelId,
-            apiKey = apiKey,
+            apiKey = apiKey?.trim(),
             systemPrompt = "You are a connectivity test. Reply with OK.",
             history = dummyMsg,
             routerMode = RouterMode.FAST,
@@ -756,8 +848,10 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
         var finishReason = ""
 
         runCatching {
-            val cleanBase = normalizeBaseUrl(baseUrl)
-            val cleanModel = normalizeModelId(modelId, protocol)
+            val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
+            val cleanBase = normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+            val cleanModel = normalizeModelId(modelId, effectiveProtocol)
+            val cleanKey = apiKey?.trim()
             val effectiveSystem = buildString {
                 if (systemPrompt.isNotBlank()) {
                     append(systemPrompt.trim())
@@ -773,17 +867,17 @@ Live device state: accessibilityEnabled=$accessibilityEnabled.
                 RouterMode.VIP -> 0.55
                 RouterMode.AUTO -> 0.45
             }
-            val useStream = onPartialChunk != null && protocol == "openai_compat"
+            val useStream = onPartialChunk != null && effectiveProtocol == "openai_compat"
 
-            val request = when (protocol) {
+            val request = when (effectiveProtocol) {
                 "gemini" -> buildGeminiRequest(
-                    cleanBase, cleanModel, apiKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
+                    cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
                 )
                 "anthropic" -> buildAnthropicRequest(
-                    cleanBase, cleanModel, apiKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
+                    cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
                 )
                 else -> buildOpenAiRequest(
-                    cleanBase, cleanModel, apiKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
+                    cleanBase, cleanModel, cleanKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
                 )
             }
 

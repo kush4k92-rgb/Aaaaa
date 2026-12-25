@@ -148,40 +148,48 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         makeDefault: Boolean
     ) {
         viewModelScope.launch(crashGuard) {
-            val id = existingId ?: UUID.randomUUID().toString()
-            val alias = "provider_key_$id"
+            val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
+            val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+            val normalizedModel = aiClient.normalizeModelId(modelId, effectiveProtocol)
+            val allExisting = dao.getAllProvidersOnce()
+            val matchedExisting = existingId?.let { id -> allExisting.firstOrNull { it.id == id } }
+                ?: allExisting.firstOrNull { it.tabType == tabType && it.vendor.equals(vendor, ignoreCase = true) }
+            val id = matchedExisting?.id ?: UUID.randomUUID().toString()
+            val alias = matchedExisting?.keyAlias?.ifBlank { "provider_key_$id" } ?: "provider_key_$id"
             val hadKey = vault.hasSecret(alias)
             var hasKey = hadKey
-            if (apiKeyPlaintext.isNotBlank()) {
-                hasKey = vault.storeSecret(alias, apiKeyPlaintext.trim())
+            val cleanTypedKey = apiKeyPlaintext.trim()
+            if (cleanTypedKey.isNotBlank()) {
+                hasKey = vault.storeSecret(alias, cleanTypedKey)
             }
-            if (makeDefault || dao.getAllProvidersOnce().isEmpty()) {
+            if (makeDefault || allExisting.isEmpty()) {
                 dao.clearDefaultProvider()
             }
+            val effectiveFree = isFreeModel || aiClient.isFreeCandidate(normalizedModel, normalizedUrl)
             dao.upsertProvider(
                 ProviderProfileEntity(
                     id = id,
                     name = name.trim().ifEmpty { vendor },
                     tabType = tabType,
                     vendor = vendor,
-                    baseUrl = baseUrl.trim(),
-                    protocol = protocol,
-                    modelId = modelId.trim(),
-                    isFreeModel = isFreeModel,
-                    isDefault = makeDefault || dao.getAllProvidersOnce().isEmpty(),
+                    baseUrl = normalizedUrl,
+                    protocol = effectiveProtocol,
+                    modelId = normalizedModel,
+                    isFreeModel = effectiveFree,
+                    isDefault = makeDefault || allExisting.isEmpty(),
                     keyAlias = alias,
                     hasApiKey = hasKey,
                     updatedAt = System.currentTimeMillis()
                 )
             )
-            _settingsToast.value = "Saved \"$name\". Discovering & verifying free models..."
-            val effectiveKey = apiKeyPlaintext.trim().ifBlank { vault.readSecret(alias).orEmpty() }
+            _settingsToast.value = "Saved \"$vendor\". Verifying models..."
+            val effectiveKey = cleanTypedKey.ifBlank { vault.readSecret(alias).orEmpty() }
             runAutoVerify(
                 providerId = id,
-                baseUrl = baseUrl.trim(),
-                protocol = protocol,
+                baseUrl = normalizedUrl,
+                protocol = effectiveProtocol,
                 apiKey = effectiveKey,
-                fallbackChatModel = modelId.trim()
+                fallbackChatModel = normalizedModel
             )
         }
     }
@@ -194,14 +202,46 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 _settingsToast.value = "Add an AI Provider API key first."
                 return@launch
             }
+            val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(active.baseUrl, active.protocol)
+            val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(active.baseUrl, effectiveProtocol)
             val key = if (active.keyAlias.isNotBlank()) vault.readSecret(active.keyAlias).orEmpty() else ""
             runAutoVerify(
                 providerId = active.id,
-                baseUrl = active.baseUrl,
-                protocol = active.protocol,
+                baseUrl = normalizedUrl,
+                protocol = effectiveProtocol,
                 apiKey = key,
-                fallbackChatModel = active.modelId
+                fallbackChatModel = settings.value.chatModelId.ifBlank { active.modelId }
             )
+        }
+    }
+
+    suspend fun testAndVerifyProvider(
+        baseUrl: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?
+    ): com.example.core.AutoVerifyReport {
+        val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
+        val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey)
+        val normalizedModel = aiClient.normalizeModelId(modelId, effectiveProtocol)
+
+        _isVerifyingModels.value = true
+        _verifyProgress.value = "Discovering & verifying models..."
+        return try {
+            val report = aiClient.autoDiscoverAndVerifyModels(
+                baseUrl = normalizedUrl,
+                protocol = effectiveProtocol,
+                apiKey = effectiveKey,
+                fallbackChatModel = normalizedModel,
+                localOnly = settings.value.localOnly,
+                onProgress = { msg -> _verifyProgress.value = msg }
+            )
+            persistVerifyReport(null, normalizedUrl, effectiveProtocol, effectiveKey, normalizedModel, report)
+            _settingsToast.value = report.message
+            report
+        } finally {
+            _isVerifyingModels.value = false
         }
     }
 
@@ -213,17 +253,36 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         fallbackChatModel: String
     ) {
         if (_isVerifyingModels.value) return
+        val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
+        val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val cleanFallback = aiClient.normalizeModelId(fallbackChatModel, effectiveProtocol)
         _isVerifyingModels.value = true
         _verifyProgress.value = "Discovering & verifying free models..."
         try {
             val report = aiClient.autoDiscoverAndVerifyModels(
-                baseUrl = baseUrl,
-                protocol = protocol,
+                baseUrl = normalizedUrl,
+                protocol = effectiveProtocol,
                 apiKey = apiKey,
-                fallbackChatModel = fallbackChatModel,
+                fallbackChatModel = cleanFallback,
                 localOnly = settings.value.localOnly,
                 onProgress = { msg -> _verifyProgress.value = msg }
             )
+            persistVerifyReport(providerId, normalizedUrl, effectiveProtocol, apiKey, cleanFallback, report)
+            _settingsToast.value = report.message
+        } finally {
+            _isVerifyingModels.value = false
+        }
+    }
+
+    private suspend fun persistVerifyReport(
+        providerId: String?,
+        normalizedUrl: String,
+        effectiveProtocol: String,
+        apiKey: String?,
+        fallbackChatModel: String,
+        report: com.example.core.AutoVerifyReport
+    ) {
+        if (report.discoveredModels.isNotEmpty() || report.chat.verified || report.voice.verified || report.image.verified || report.video.verified) {
             settingsStore.update { cur ->
                 cur.copy(
                     chatModelId = report.chat.modelId.ifBlank { cur.chatModelId.ifBlank { fallbackChatModel } },
@@ -238,31 +297,59 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     voiceModelFree = report.voice.isFree,
                     imageModelFree = report.image.isFree,
                     videoModelFree = report.video.isFree,
-                    discoveredModelsCsv = report.discoveredModels.take(80).joinToString(","),
+                    discoveredModelsCsv = if (report.discoveredModels.isNotEmpty()) {
+                        report.discoveredModels.take(120).joinToString(",")
+                    } else cur.discoveredModelsCsv,
                     lastModelVerifyAt = System.currentTimeMillis()
                 )
             }
-            val updatedProviders = dao.getAllProvidersOnce()
-            val existing = updatedProviders.firstOrNull { it.id == providerId }
-            if (existing != null && report.chat.verified && report.chat.modelId.isNotBlank()) {
-                dao.upsertProvider(
-                    existing.copy(
-                        modelId = report.chat.modelId,
-                        isFreeModel = report.chat.isFree,
-                        updatedAt = System.currentTimeMillis()
-                    )
+        }
+        val updatedProviders = dao.getAllProvidersOnce()
+        val existing = (providerId?.let { id -> updatedProviders.firstOrNull { it.id == id } })
+            ?: updatedProviders.firstOrNull { it.baseUrl.trim().trimEnd('/') == normalizedUrl.trimEnd('/') }
+            ?: updatedProviders.firstOrNull { it.isDefault }
+            ?: updatedProviders.firstOrNull()
+        if (existing != null && report.chat.verified && report.chat.modelId.isNotBlank()) {
+            dao.upsertProvider(
+                existing.copy(
+                    protocol = effectiveProtocol,
+                    baseUrl = normalizedUrl,
+                    modelId = report.chat.modelId,
+                    isFreeModel = report.chat.isFree,
+                    updatedAt = System.currentTimeMillis()
                 )
-            }
-            val boundVoiceModel = report.voice.modelId.ifBlank { settings.value.voiceLiveModelId }
-            speechController.updateActiveVoiceConfig(
-                provider = existing ?: updatedProviders.firstOrNull { it.isDefault } ?: updatedProviders.firstOrNull(),
-                apiKey = apiKey,
-                voiceModelId = boundVoiceModel,
-                verified = report.voice.verified
             )
-            _settingsToast.value = report.message
-        } finally {
-            _isVerifyingModels.value = false
+        }
+        val boundVoiceModel = report.voice.modelId.ifBlank { settings.value.voiceLiveModelId }
+        speechController.updateActiveVoiceConfig(
+            provider = existing,
+            apiKey = apiKey,
+            voiceModelId = boundVoiceModel,
+            verified = report.voice.verified
+        )
+    }
+
+    fun selectCapabilitySlot(slot: String, modelId: String) {
+        viewModelScope.launch(crashGuard) {
+            val clean = modelId.trim()
+            if (clean.isEmpty()) return@launch
+            settingsStore.update { cur ->
+                when (slot) {
+                    "chat" -> cur.copy(chatModelId = clean, chatModelFree = aiClient.isFreeCandidate(clean))
+                    "voice" -> cur.copy(voiceLiveModelId = clean, voiceModelFree = aiClient.isFreeCandidate(clean))
+                    "image" -> cur.copy(imageModelId = clean, imageModelFree = aiClient.isFreeCandidate(clean))
+                    "video" -> cur.copy(videoModelId = clean, videoModelFree = aiClient.isFreeCandidate(clean))
+                    else -> cur
+                }
+            }
+            if (slot == "chat") {
+                val active = dao.getAllProvidersOnce().let { list ->
+                    list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+                }
+                if (active != null) {
+                    dao.upsertProvider(active.copy(modelId = clean, updatedAt = System.currentTimeMillis()))
+                }
+            }
         }
     }
 
@@ -295,14 +382,28 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     suspend fun discoverModels(baseUrl: String, protocol: String, apiKey: String?): ModelDiscoveryResult {
-        val effectiveKey = resolveEffectiveApiKey(baseUrl, apiKey)
-        return aiClient.discoverModels(baseUrl, protocol, effectiveKey, localOnly = settings.value.localOnly)
+        val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
+        val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey)
+        val res = aiClient.discoverModels(normalizedUrl, effectiveProtocol, effectiveKey, localOnly = settings.value.localOnly)
+        if (res.ok && res.models.isNotEmpty() && !res.cancelledAsStale) {
+            val classified = aiClient.classifyModels(res.models, effectiveProtocol, normalizedUrl)
+            settingsStore.update { cur ->
+                cur.copy(
+                    discoveredModelsCsv = res.models.take(120).joinToString(","),
+                    chatModelId = cur.chatModelId.ifBlank { classified.chatCandidates.firstOrNull().orEmpty() },
+                    voiceLiveModelId = if (cur.voiceModelVerified) cur.voiceLiveModelId else classified.voiceCandidates.firstOrNull().orEmpty().ifBlank { cur.voiceLiveModelId },
+                    imageModelId = if (cur.imageModelVerified) cur.imageModelId else classified.imageCandidates.firstOrNull().orEmpty().ifBlank { cur.imageModelId },
+                    videoModelId = if (cur.videoModelVerified) cur.videoModelId else classified.videoCandidates.firstOrNull().orEmpty().ifBlank { cur.videoModelId }
+                )
+            }
+        }
+        return res
     }
 
     suspend fun testProviderConnection(baseUrl: String, protocol: String, modelId: String, apiKey: String?): Pair<Boolean, String> {
-        val effectiveKey = resolveEffectiveApiKey(baseUrl, apiKey)
-        val r = aiClient.testConnection(baseUrl, protocol, modelId, effectiveKey, localOnly = settings.value.localOnly)
-        return if (r.ok) true to "Connected: \"${r.text.take(40)}\"" else false to r.error
+        val report = testAndVerifyProvider(baseUrl, protocol, modelId, apiKey)
+        return report.ok to report.message
     }
 
     fun previewVoice(voice: VoiceOption) {
