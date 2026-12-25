@@ -124,10 +124,10 @@ internal data class ProbeOutcome(
  */
 class AiProviderClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PROVIDER_TEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .writeTimeout(PROVIDER_TEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .callTimeout(PROVIDER_TEST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 ) {
     private data class CachedVerifyEntry(
@@ -556,9 +556,10 @@ class AiProviderClient(
         val classified = classifyModels(discovered, effectiveProtocol, cleanBase)
 
         val probeClient = client.newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .build()
 
         onProgress?.invoke("Verifying slots in parallel...")
@@ -683,10 +684,10 @@ class AiProviderClient(
             return@withContext VerifiedSlotResult("", false, false, "Select a model first")
         }
         val probeClient = client.newBuilder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(PROVIDER_TEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(PROVIDER_TEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .callTimeout(PROVIDER_TEST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
         val outcome = when (slot.lowercase()) {
             "image" -> probeImageModel(probeClient, cleanBase, effectiveProtocol, cleanModel, cleanKey)
@@ -1037,7 +1038,7 @@ class AiProviderClient(
         val transient = AtomicBoolean(false)
         val statusCode = java.util.concurrent.atomic.AtomicInteger(0)
         val wsClient = http.newBuilder()
-            .connectTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
         val req = Request.Builder().url(url).build()
@@ -1081,7 +1082,7 @@ class AiProviderClient(
             }
         })
         return try {
-            val completed = latch.await(3, TimeUnit.SECONDS)
+            val completed = latch.await(12, TimeUnit.SECONDS)
             if (!completed && !verified.get()) {
                 transient.set(true)
             }
@@ -1168,10 +1169,11 @@ class AiProviderClient(
         if (cleanModel.isBlank()) {
             return@withContext ApiCallResult(false, "", "", "", "Select a model ID first")
         }
-        val fastClient = client.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+        val testClient = client.newBuilder()
+            .connectTimeout(PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(PROVIDER_TEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(PROVIDER_TEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .callTimeout(PROVIDER_TEST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
         val dummyMsg = listOf(
             ChatMessageEntity(id = "ping", threadId = "ping", role = "user", content = "Reply with OK.")
@@ -1188,7 +1190,7 @@ class AiProviderClient(
                     cleanBase, cleanModel, cleanKey.ifBlank { null }, "Connectivity test. Reply OK.", dummyMsg, 0.1, 8, false, null, "image/jpeg"
                 )
             }
-            fastClient.newCall(request).execute().use { resp ->
+            testClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val errBody = resp.body?.string().orEmpty()
                     ApiCallResult(
@@ -1208,7 +1210,7 @@ class AiProviderClient(
             }
         }.getOrElse { e ->
             val msg = when (e) {
-                is SocketTimeoutException -> "Connection timed out (5s)"
+                is SocketTimeoutException -> "Connection timed out (${PROVIDER_TEST_CALL_TIMEOUT_SECONDS}s)"
                 else -> e.localizedMessage?.take(100) ?: "Connection failed"
             }
             ApiCallResult(false, "", "", cleanModel, msg)
@@ -1718,6 +1720,10 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
     }
 
     companion object {
+        const val PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS = 20L
+        const val PROVIDER_TEST_READ_TIMEOUT_SECONDS = 30L
+        const val PROVIDER_TEST_WRITE_TIMEOUT_SECONDS = 25L
+        const val PROVIDER_TEST_CALL_TIMEOUT_SECONDS = 35L
         const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
         const val ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS = 4096
         const val VERIFY_CACHE_TTL_MS = 5 * 60_000L

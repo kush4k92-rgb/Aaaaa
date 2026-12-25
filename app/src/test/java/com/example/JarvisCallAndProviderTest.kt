@@ -164,42 +164,44 @@ class JarvisCallAndProviderTest {
     }
 
     @Test
-    fun `execution mode delays and voice watchdog match spec`() {
+    fun `execution mode delays and timeout free voice defaults match spec`() {
         assertEquals(1500L, com.example.data.prefs.ExecutionMode.SLOW.stepDelayMs)
         assertEquals(350L, com.example.data.prefs.ExecutionMode.FAST.stepDelayMs)
         assertEquals(550L, com.example.data.prefs.ExecutionMode.BACKGROUND.stepDelayMs)
-        assertEquals(15_000L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
-        assertEquals(2300L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
-        assertEquals(30_000L, com.example.core.GeminiLiveVoiceClient.MAX_UTTERANCE_MS)
-        assertEquals(30_000L, SpeechSessionController.LISTENING_MAX_UTTERANCE_MS)
-        assertEquals(15_000L, SpeechSessionController.RATE_LIMIT_COOLDOWN_MS)
+        assertEquals(0L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
+        assertEquals(0L, SpeechSessionController.LISTENING_NO_SPEECH_TIMEOUT_MS)
+        assertEquals(0L, SpeechSessionController.SPEAKING_WATCHDOG_MS)
+        assertEquals(1700L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
+        assertEquals(1700, com.example.core.GeminiLiveVoiceClient.SERVER_VAD_SILENCE_MS)
+        assertEquals(60_000L, SpeechSessionController.LISTENING_MAX_UTTERANCE_MS)
+        assertEquals(0L, SpeechSessionController.RATE_LIMIT_COOLDOWN_MS)
     }
 
     @Test
-    fun `vad silence commit waits at least 2200ms trailing silence so mid sentence pauses are preserved`() {
+    fun `vad silence commit preserves natural mid sentence pauses before 1700ms`() {
         val midSentencePause = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
             speechActive = true,
             speechStartedAtMs = 1_000L,
             lastSpeechAtMs = 1_800L,
-            nowMs = 3_300L // 1500ms pause mid-sentence
+            nowMs = 3_000L // 1200ms pause mid-sentence
         )
-        assertTrue("Should NOT cut off user after 1500ms pause", !midSentencePause)
+        assertTrue("Should NOT cut off user after 1200ms pause", !midSentencePause)
 
         val stillThinking = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
             speechActive = true,
             speechStartedAtMs = 1_000L,
             lastSpeechAtMs = 1_800L,
-            nowMs = 3_950L // 2150ms silence (< 2300ms)
+            nowMs = 3_400L // 1600ms silence (< 1700ms)
         )
-        assertTrue("Should NOT commit before 2300ms silence", !stillThinking)
+        assertTrue("Should NOT commit before 1700ms silence", !stillThinking)
 
         val commit = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
             speechActive = true,
             speechStartedAtMs = 1_000L,
             lastSpeechAtMs = 1_800L,
-            nowMs = 4_150L // 2350ms silence (>= 2300ms)
+            nowMs = 3_550L // 1750ms silence (>= 1700ms)
         )
-        assertTrue("Expected end-of-turn commit after 2350ms silence", commit)
+        assertTrue("Expected end-of-turn commit after 1750ms silence", commit)
 
         val blip = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
             speechActive = true,
@@ -304,11 +306,11 @@ class JarvisCallAndProviderTest {
             providerLabel = "Gemini TTS"
         )
         assertEquals(
-            "API busy — resuming in 15s...",
+            "API busy — retrying...",
             formatted429
         )
         assertTrue(!formatted429.contains("{"))
-        assertEquals("API busy — resuming in 15s...", SpeechSessionController.shortStatusLabel(formatted429))
+        assertEquals("API busy — retrying...", SpeechSessionController.shortStatusLabel(formatted429))
 
         val formatted500 = SpeechSessionController.formatTtsError(
             code = 500,
@@ -322,9 +324,8 @@ class JarvisCallAndProviderTest {
         val controller = SpeechSessionController(context)
         assertTrue(!controller.isInRateLimitCooldown(1_000L))
         controller.triggerRateLimitCooldown(1_000L)
-        assertTrue(controller.isInRateLimitCooldown(10_000L))
-        assertEquals(6L, controller.remainingCooldownSeconds(10_000L))
-        assertTrue(!controller.isInRateLimitCooldown(17_000L))
+        assertTrue("Artificial 15s cooldown must stay disabled", !controller.isInRateLimitCooldown(2_000L))
+        assertEquals(0L, controller.remainingCooldownSeconds(2_000L))
         controller.release()
     }
 
@@ -522,8 +523,7 @@ class JarvisCallAndProviderTest {
         assertEquals(com.example.core.GeminiLiveVoiceClient.DEFAULT_GEMINI_LIVE_MODEL, order[0])
         assertEquals(com.example.core.GeminiLiveVoiceClient.PREVIEW_GEMINI_LIVE_MODEL, order[1])
         assertEquals(com.example.core.GeminiLiveVoiceClient.FALLBACK_GEMINI_LIVE_MODEL, order[2])
-        assertEquals(3, com.example.core.GeminiLiveVoiceClient.MAX_RETRIES)
-        assertEquals(listOf(1000L, 3000L, 6000L), com.example.core.GeminiLiveVoiceClient.RECONNECT_BACKOFF_MS)
+        assertEquals(listOf(1000L, 1500L, 2000L), com.example.core.GeminiLiveVoiceClient.RECONNECT_BACKOFF_MS)
         val liveClient = com.example.core.GeminiLiveVoiceClient(
             onStateChanged = { _, _, _ -> },
             onTranscript = {}
@@ -777,19 +777,17 @@ class JarvisCallAndProviderTest {
         assertEquals(listOf("gemini-2.5-flash", "gemini-2.0-flash"), triedModels)
         assertTrue(controller.isUserVoiceSessionActive.value)
 
-        // 4. HTTP 429 cooldown keeps lock true, displays calm amber pill, and resumes automatically
+        // 4. HTTP 429 retry keeps lock true, displays calm amber pill, and resumes without 15s lockout
         var resumed = false
         controller.handleRateLimitCooldownAndResume(
             provider = gemini,
             apiKey = "AIza-test",
-            cooldownMs = 150L,
+            cooldownMs = 0L,
             onResume = { resumed = true }
         )
         assertTrue(controller.isUserVoiceSessionActive.value)
         assertTrue(controller.transientStatusMessage.value?.contains("API busy", ignoreCase = true) == true)
-        Thread.sleep(350L)
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
-        assertTrue("Expected automatic resume after cooldown", resumed)
+        assertTrue("Expected immediate resume without 15s lockout", resumed)
         assertTrue(controller.isUserVoiceSessionActive.value)
 
         // 5. Explicit user stop clears lock cleanly
@@ -814,5 +812,125 @@ class JarvisCallAndProviderTest {
         assertTrue(block.contains("Message 20"))
         assertTrue(block.contains("User:") && block.contains("JARVIS:"))
         controller.release()
+    }
+
+    @Test
+    fun `locked liveVoiceModelId is never overwritten or cleared by verification merge`() {
+        val lockedState = com.example.data.prefs.JarvisSettings(
+            chatModelId = "gemini-2.5-flash",
+            voiceLiveModelId = "gemini-2.5-flash-native-audio-latest",
+            liveVoiceModelId = "gemini-2.5-flash-native-audio-latest",
+            liveVoiceModelLocked = true,
+            chatModelVerified = true,
+            voiceModelVerified = true,
+            voiceModelFree = true
+        )
+        val failingSlot = com.example.core.VerifiedSlotResult(
+            modelId = "",
+            verified = false,
+            isFree = false,
+            detail = "Probe failed"
+        )
+        val report = com.example.core.AutoVerifyReport(
+            ok = false,
+            message = "Failed",
+            discoveredModels = emptyList(),
+            chat = failingSlot,
+            voice = com.example.core.VerifiedSlotResult("gemini-2.0-flash-live-001", true, true, "Different model"),
+            image = failingSlot,
+            video = failingSlot
+        )
+        val merged = com.example.ui.vm.SettingsViewModel.mergeVerifyReportWithStickyState(
+            current = lockedState,
+            report = report,
+            sameKeyAndEndpoint = false
+        )
+        assertEquals("gemini-2.5-flash-native-audio-latest", merged.liveVoiceModelId)
+        assertEquals("gemini-2.5-flash-native-audio-latest", merged.voiceLiveModelId)
+        assertTrue(merged.liveVoiceModelLocked)
+        assertTrue(merged.voiceModelVerified)
+    }
+
+    @Test
+    fun `provider test timeouts meet mobile network floor`() {
+        assertTrue(com.example.core.AiProviderClient.PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS >= 20L)
+        assertTrue(com.example.core.AiProviderClient.PROVIDER_TEST_READ_TIMEOUT_SECONDS >= 30L)
+        assertTrue(com.example.core.AiProviderClient.PROVIDER_TEST_WRITE_TIMEOUT_SECONDS >= 25L)
+        assertTrue(com.example.core.AiProviderClient.PROVIDER_TEST_CALL_TIMEOUT_SECONDS >= 35L)
+    }
+
+    @Test
+    fun `gemini live setup payload includes audio modality server vad transcriptions and all 7 tools`() {
+        val payload = com.example.core.GeminiLiveVoiceClient.buildGeminiLiveSetupPayload(
+            modelId = "gemini-2.5-flash-native-audio-latest",
+            voiceName = "Kore"
+        )
+        val setup = payload.getJSONObject("setup")
+        assertEquals("models/gemini-2.5-flash-native-audio-latest", setup.getString("model"))
+
+        val genCfg = setup.getJSONObject("generationConfig")
+        val modalities = genCfg.getJSONArray("responseModalities")
+        assertEquals(1, modalities.length())
+        assertEquals("AUDIO", modalities.getString(0))
+
+        val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+        assertEquals(false, vad.getBoolean("disabled"))
+        assertEquals("END_SENSITIVITY_LOW", vad.getString("endOfSpeechSensitivity"))
+        assertEquals(1700, vad.getInt("silenceDurationMs"))
+        assertEquals(300, vad.getInt("prefixPaddingMs"))
+
+        assertTrue(setup.has("inputAudioTranscription"))
+        assertTrue(setup.has("outputAudioTranscription"))
+
+        val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        val names = (0 until decls.length()).map { decls.getJSONObject(it).getString("name") }.toSet()
+        val expected = setOf(
+            "open_app",
+            "universal_app_automation",
+            "phone_control",
+            "make_ai_call",
+            "web_search",
+            "generate_image",
+            "notes_and_tasks"
+        )
+        assertEquals(expected, names)
+
+        val toolResp = com.example.core.GeminiLiveVoiceClient.buildToolResponsePayload(
+            callId = "call_42",
+            toolName = "open_app",
+            resultText = "Opened YouTube"
+        )
+        val fr = toolResp.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
+        assertEquals("call_42", fr.getString("id"))
+        assertEquals("open_app", fr.getString("name"))
+        assertEquals("Opened YouTube", fr.getJSONObject("response").getString("result"))
+    }
+
+    @Test
+    fun `voice transcripts mirror both user and assistant turns into shared chat thread and memory`() = kotlinx.coroutines.runBlocking {
+        val app = ApplicationProvider.getApplicationContext<JarvisApp>()
+        val vm = com.example.ui.vm.ChatSessionViewModel(app)
+        val beforeCount = app.dao.getAllMessagesOnce().size
+
+        val userMsgId = vm.mirrorVoiceMessageToChat("user", "YouTube khol do", toolName = "Live Voice")
+        val assistantMsgId = vm.mirrorVoiceMessageToChat("assistant", "YouTube open kar diya.", toolName = "Live Voice")
+
+        assertTrue(!userMsgId.isNullOrBlank())
+        assertTrue(!assistantMsgId.isNullOrBlank())
+
+        val allAfter = app.dao.getAllMessagesOnce()
+        assertEquals(beforeCount + 2, allAfter.size)
+        val u = allAfter.first { it.id == userMsgId }
+        val a = allAfter.first { it.id == assistantMsgId }
+        assertEquals("user", u.role)
+        assertEquals("VOICE", u.sourceMode)
+        assertEquals("YouTube khol do", u.content)
+        assertEquals("assistant", a.role)
+        assertEquals("VOICE", a.sourceMode)
+        assertEquals("YouTube open kar diya.", a.content)
+
+        val mem = app.speechController.getConversationMemorySnapshot()
+        assertTrue(mem.any { it.first == "user" && it.second == "YouTube khol do" })
+        assertTrue(mem.any { it.first == "assistant" && it.second == "YouTube open kar diya." })
     }
 }

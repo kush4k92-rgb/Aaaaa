@@ -15,7 +15,9 @@ import com.example.core.VolumeDirection
 import com.example.core.tools.PlanStep
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatThreadEntity
+import com.example.data.db.MemoryItemEntity
 import com.example.data.db.ProviderProfileEntity
+import com.example.data.db.StudioArtifactEntity
 import com.example.data.db.TaskEntity
 import com.example.data.prefs.ExecutionMode
 import com.example.data.prefs.JarvisSettings
@@ -266,7 +268,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                                 speechController.clearVoiceFallbackBanner()
                             }
                             val liveStarted = if (!s.localOnly && voiceKey.isNotBlank()) {
-                                val liveProvider = voiceProv.copy(modelId = s.voiceLiveModelId.ifBlank { voiceProv.modelId })
+                                val lockedVoiceModel = s.liveVoiceModelId
+                                    .ifBlank { s.voiceLiveModelId }
+                                    .ifBlank { voiceProv.modelId }
+                                val liveProvider = voiceProv.copy(modelId = lockedVoiceModel)
                                 speechController.startLiveVoiceSession(
                                     provider = liveProvider,
                                     apiKey = voiceKey,
@@ -274,19 +279,19 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                                     discoveredModelsCsv = s.discoveredModelsCsv,
                                     fallbackChatModelId = s.chatModelId.ifBlank { voiceProv.modelId },
                                     onUserTranscript = { spoken ->
-                                        handleLiveVoiceUtterance(spoken, liveProvider, voiceKey, s.selectedVoiceId)
+                                        viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                            mirrorVoiceMessageToChat("user", spoken, toolName = "Live Voice")
+                                        }
                                     },
                                     onAssistantReply = { replyText ->
                                         viewModelScope.launch(Dispatchers.IO + crashGuard) {
-                                            val tid = ensureActiveThread()
-                                            emitAssistantMessage(
-                                                threadId = tid,
-                                                content = replyText,
-                                                sourceMode = "VOICE",
-                                                toolName = "Fast Audio Mode",
-                                                status = "Completed",
-                                                speakReply = false
-                                            )
+                                            mirrorVoiceMessageToChat("assistant", replyText, toolName = "Live Voice")
+                                        }
+                                    },
+                                    onToolCall = { _, toolName, args, respond ->
+                                        viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                            val resultText = executeLiveVoiceToolCall(toolName, args)
+                                            respond(resultText)
                                         }
                                     }
                                 )
@@ -310,34 +315,202 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    private fun handleLiveVoiceUtterance(
-        transcript: String,
-        voiceProvider: ProviderProfileEntity,
-        apiKey: String,
-        voiceId: String
-    ) {
-        val clean = transcript.trim()
-        if (clean.isEmpty()) return
-        speechController.appendConversationTurn("user", clean)
-        val parsed = MultilingualNlu.parse(clean)
-        val isAction = when (parsed) {
-            is NluIntent.AppAutomation,
-            is NluIntent.SendMessage,
-            is NluIntent.OpenApp,
-            is NluIntent.CallContact,
-            is NluIntent.AiCallRequest,
-            is NluIntent.ToggleTorch,
-            is NluIntent.AdjustVolume,
-            is NluIntent.OpenSystemSetting,
-            is NluIntent.CreateTask,
-            is NluIntent.WebSearch,
-            is NluIntent.SelectReferent -> true
-            else -> false
+    internal suspend fun mirrorVoiceMessageToChat(
+        role: String,
+        content: String,
+        toolName: String = "Live Voice"
+    ): String? {
+        val clean = content.trim()
+        if (clean.isEmpty()) return null
+        val activeId = ensureActiveThread()
+        val now = System.currentTimeMillis()
+        val msgId = UUID.randomUUID().toString()
+        val existingThread = dao.getAllThreadsOnce().firstOrNull { it.id == activeId }
+        val updatedTitle = if (role == "user") {
+            existingThread?.title?.takeIf { it.isNotBlank() && it != "New Conversation" }
+                ?: clean.take(36)
+        } else {
+            existingThread?.title ?: "Conversation"
         }
-        if (!isAction) return
+        dao.insertMessage(
+            ChatMessageEntity(
+                id = msgId,
+                threadId = activeId,
+                role = role,
+                content = clean,
+                sourceMode = "VOICE",
+                toolName = if (role == "assistant") toolName else null,
+                executionStatus = if (role == "assistant") "Completed" else null,
+                timestamp = now
+            )
+        )
+        dao.upsertThread(
+            ChatThreadEntity(
+                id = activeId,
+                title = updatedTitle,
+                lastMessagePreview = clean.take(72),
+                createdAt = existingThread?.createdAt ?: now,
+                updatedAt = now
+            )
+        )
+        speechController.appendConversationTurn(role, clean)
+        return msgId
+    }
 
-        // Keep Live WebSocket audio streaming instead of firing a separate REST TTS call (avoids HTTP 429 quota spikes).
-        submitUserInput(clean, sourceMode = "VOICE")
+    internal suspend fun executeLiveVoiceToolCall(
+        name: String,
+        args: Map<String, String>
+    ): String {
+        val tid = ensureActiveThread()
+        val s = settings.value
+        return when (name.trim().lowercase()) {
+            "open_app" -> {
+                val appName = args["app_name"].orEmpty().trim()
+                val actionQuery = args["action_query"].orEmpty().trim()
+                if (appName.isBlank()) return "Missing app name."
+                val map = mutableMapOf("query" to appName)
+                if (actionQuery.isNotBlank()) map["action"] = actionQuery
+                val res = toolRegistry.execute(PlanStep("lv_open", "app.launch", map))
+                mirrorVoiceMessageToChat("assistant", res.summary, toolName = "app.launch")
+                res.summary
+            }
+            "universal_app_automation" -> {
+                val appName = args["app_name"].orEmpty().trim()
+                val goal = args["goal"].orEmpty().trim()
+                if (appName.isBlank() || goal.isBlank()) return "Missing app name or goal."
+                runUniversalAutomation(tid, appName, goal, sourceMode = "VOICE")
+            }
+            "phone_control" -> {
+                val action = args["action"].orEmpty().trim().lowercase()
+                val value = args["value"].orEmpty().trim()
+                val target = args["target"].orEmpty().trim()
+                val message = args["message"].orEmpty().trim()
+                val outcomeText = when (action) {
+                    "torch_on" -> deviceController.setTorch(true).message
+                    "torch_off" -> deviceController.setTorch(false).message
+                    "volume_up" -> deviceController.adjustVolume(VolumeDirection.UP).message
+                    "volume_down" -> deviceController.adjustVolume(VolumeDirection.DOWN).message
+                    "volume_mute" -> deviceController.adjustVolume(VolumeDirection.MUTE).message
+                    "volume_set" -> deviceController.setMediaVolumePercent(value.toIntOrNull() ?: 50).message
+                    "brightness_set" -> deviceController.setScreenBrightnessPercent(value.toIntOrNull() ?: 60).message
+                    "auto_rotate_on" -> deviceController.setAutoRotate(true).message
+                    "auto_rotate_off" -> deviceController.setAutoRotate(false).message
+                    "dnd_on" -> deviceController.setDndMode(true).message
+                    "dnd_off" -> deviceController.setDndMode(false).message
+                    "open_settings" -> deviceController.openSystemSettings(value.ifBlank { target }).message
+                    "read_sms" -> deviceController.readRecentSms().message
+                    "send_sms" -> deviceController.sendSms(target, message).message
+                    "call_contact" -> deviceController.callContact(target.ifBlank { value }).message
+                    "go_home" -> deviceController.goToAndroidHome().message
+                    else -> "Unsupported phone control action: $action"
+                }
+                mirrorVoiceMessageToChat("assistant", outcomeText, toolName = "phone_control")
+                outcomeText
+            }
+            "make_ai_call" -> {
+                val contact = args["contact_name"].orEmpty().trim()
+                val instruction = args["instruction"].orEmpty().trim()
+                if (contact.isBlank()) return "Missing contact name."
+                val (_, msg) = callAssistantManager.stageCallRequest(
+                    contactName = contact,
+                    instruction = instruction.ifBlank { "Check in politely." },
+                    rawCommand = "Call $contact and $instruction"
+                )
+                mirrorVoiceMessageToChat("assistant", msg, toolName = "AI Call Assistant")
+                msg
+            }
+            "web_search" -> {
+                val query = args["query"].orEmpty().trim()
+                if (query.isBlank()) return "Missing search query."
+                val msg = deviceController.openWebSearch(query).message
+                mirrorVoiceMessageToChat("assistant", msg, toolName = "Web Search")
+                msg
+            }
+            "generate_image" -> {
+                val prompt = args["prompt"].orEmpty().trim()
+                val ratio = args["aspect_ratio"].orEmpty().trim().ifBlank { "1:1" }
+                if (prompt.isBlank()) return "Missing image prompt."
+                val allProviders = dao.getAllProvidersOnce()
+                val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
+                    ?: return "No AI provider configured. Add an API key in Settings → AI Providers."
+                val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+                val imgProv = chosen.copy(modelId = s.imageModelId.ifBlank { chosen.modelId })
+                val res = app.mediaClient.generateImage(
+                    provider = imgProv,
+                    apiKey = apiKey,
+                    prompt = prompt,
+                    aspectRatio = ratio,
+                    freeModelsOnly = s.freeModelsOnly,
+                    localOnly = s.localOnly
+                )
+                if (res.ok && res.imageBytes != null) {
+                    val outDir = java.io.File(app.filesDir, "studio_images").apply { mkdirs() }
+                    val ext = if (res.mimeType.contains("jpeg", true)) "jpg" else "png"
+                    val outFile = java.io.File(outDir, "voice_img_${System.currentTimeMillis()}.$ext")
+                    outFile.writeBytes(res.imageBytes)
+                    dao.insertStudioArtifact(
+                        StudioArtifactEntity(
+                            id = UUID.randomUUID().toString(),
+                            studioType = "IMAGE",
+                            mode = "Generate",
+                            title = prompt.take(36),
+                            prompt = prompt,
+                            outputText = res.caption.ifBlank { "Generated via ${res.modelUsed}" },
+                            mediaUri = outFile.toURI().toString()
+                        )
+                    )
+                    val summary = "Image generated and saved to Image Studio for \"$prompt\"."
+                    mirrorVoiceMessageToChat("assistant", summary, toolName = "generate_image")
+                    summary
+                } else {
+                    val err = "Image generation failed: ${res.error.ifBlank { "unknown error" }}"
+                    mirrorVoiceMessageToChat("assistant", err, toolName = "generate_image")
+                    err
+                }
+            }
+            "notes_and_tasks" -> {
+                val action = args["action"].orEmpty().trim().lowercase()
+                val title = args["title"].orEmpty().trim()
+                val notes = args["notes"].orEmpty().trim()
+                val summary = when (action) {
+                    "add_task" -> {
+                        if (title.isBlank()) "Missing task title."
+                        else {
+                            dao.upsertTask(
+                                TaskEntity(
+                                    id = UUID.randomUUID().toString(),
+                                    title = title,
+                                    notes = notes
+                                )
+                            )
+                            "Task added: \"$title\"."
+                        }
+                    }
+                    "save_memory" -> {
+                        if (title.isBlank() && notes.isBlank()) "Missing memory content."
+                        else {
+                            dao.upsertMemory(
+                                MemoryItemEntity(
+                                    id = UUID.randomUUID().toString(),
+                                    label = title.ifBlank { "Voice Note" },
+                                    value = notes.ifBlank { title }
+                                )
+                            )
+                            "Saved to memory: \"${title.ifBlank { notes.take(40) }}\"."
+                        }
+                    }
+                    "list_tasks" -> {
+                        val active = dao.getAllTasksOnce().filter { !it.isCompleted }.take(10)
+                        if (active.isEmpty()) "You have no pending tasks."
+                        else "Pending tasks: " + active.joinToString("; ") { it.title }
+                    }
+                    else -> "Unsupported notes_and_tasks action: $action"
+                }
+                mirrorVoiceMessageToChat("assistant", summary, toolName = "notes_and_tasks")
+                summary
+            }
+            else -> "Unknown tool: $name"
+        }
     }
 
     fun interruptAll() {
@@ -375,7 +548,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 list.firstOrNull { it.isDefault } ?: list.firstOrNull()
             }
             val apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-            val voiceProv = chosen?.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
+            val voiceProv = chosen?.let {
+                val lockedVoiceModel = s.liveVoiceModelId.ifBlank { s.voiceLiveModelId }.ifBlank { it.modelId }
+                it.copy(modelId = lockedVoiceModel)
+            }
             val outcome = callAssistantManager.confirmAndStartCall(
                 provider = voiceProv,
                 apiKey = apiKey,
@@ -861,7 +1037,7 @@ $transcriptBlock
         appQuery: String,
         goal: String,
         sourceMode: String
-    ) {
+    ): String {
         val currentSettings = settings.value
         val chosen = dao.getAllProvidersOnce().let { list ->
             list.firstOrNull { it.isDefault } ?: list.firstOrNull()
@@ -870,8 +1046,8 @@ $transcriptBlock
             val launch = deviceController.findAndLaunchApp(appQuery)
             val msg = if (launch.status == "Error") launch.message
             else "Opened $appQuery. Configure an AI provider (and turn off Local Only) for multi-step AI automation of \"$goal\"."
-            emitAssistantMessage(threadId, msg, sourceMode, "automation.universal", launch.status)
-            return
+            emitAssistantMessage(threadId, msg, sourceMode, "automation.universal", launch.status, speakReply = !speechController.isLiveVoiceActive)
+            return msg
         }
 
         val effectiveProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
@@ -934,7 +1110,8 @@ Rules:
             if (stepRes.ok) aiClient.parseFirstJsonObject(stepRes.text) else null
         }
 
-        emitAssistantMessage(threadId, res.summary, sourceMode, "automation.universal", res.status)
+        emitAssistantMessage(threadId, res.summary, sourceMode, "automation.universal", res.status, speakReply = !speechController.isLiveVoiceActive)
+        return res.summary
     }
 
     /**

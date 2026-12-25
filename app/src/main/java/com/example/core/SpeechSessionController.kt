@@ -264,13 +264,13 @@ class SpeechSessionController(private val context: Context) {
     }
 
     internal fun isInRateLimitCooldown(nowMs: Long = System.currentTimeMillis()): Boolean =
-        nowMs < rateLimitedUntilMs
+        RATE_LIMIT_COOLDOWN_MS > 0L && nowMs < rateLimitedUntilMs
 
     internal fun remainingCooldownSeconds(nowMs: Long = System.currentTimeMillis()): Long =
         ((rateLimitedUntilMs - nowMs).coerceAtLeast(0L) + 999L) / 1000L
 
     internal fun triggerRateLimitCooldown(nowMs: Long = System.currentTimeMillis()) {
-        rateLimitedUntilMs = nowMs + RATE_LIMIT_COOLDOWN_MS
+        rateLimitedUntilMs = if (RATE_LIMIT_COOLDOWN_MS > 0L) nowMs + RATE_LIMIT_COOLDOWN_MS else 0L
     }
 
     internal fun setUserVoiceSessionActiveForTest(active: Boolean) {
@@ -333,6 +333,7 @@ class SpeechSessionController(private val context: Context) {
 
     fun attachServiceScope(scope: CoroutineScope?) {
         serviceScope = scope
+        liveVoiceClient?.attachScope(scope)
     }
 
     /**
@@ -436,17 +437,21 @@ class SpeechSessionController(private val context: Context) {
 
     private fun scheduleWatchdog(expectedState: SessionVisualState) {
         cancelWatchdog()
-        val timeout = when (expectedState) {
-            SessionVisualState.LISTENING -> listeningWatchdogTimeoutMs.coerceAtLeast(100L)
+        // Never interrupt or cut off an active real-time Live WebSocket session with a rigid timer.
+        if (liveVoiceClient?.isActive == true) return
+        val rawTimeout = when (expectedState) {
+            SessionVisualState.LISTENING -> listeningWatchdogTimeoutMs
             SessionVisualState.TRANSCRIBING,
-            SessionVisualState.THINKING -> watchdogTimeoutMs.coerceAtLeast(100L)
-            SessionVisualState.SPEAKING -> speakingWatchdogTimeoutMs.coerceAtLeast(100L)
+            SessionVisualState.THINKING -> watchdogTimeoutMs
+            SessionVisualState.SPEAKING -> speakingWatchdogTimeoutMs
             else -> return
         }
+        if (rawTimeout <= 0L) return
+        val timeout = rawTimeout.coerceAtLeast(100L)
         watchdogJob = effectiveScope.launch {
             delay(timeout)
             mainHandler.post {
-                if (_state.value == expectedState) {
+                if (_state.value == expectedState && liveVoiceClient?.isActive != true) {
                     recoverFromStalledState(expectedState)
                 }
             }
@@ -547,72 +552,35 @@ class SpeechSessionController(private val context: Context) {
     }
 
     /**
-     * Graceful HTTP 429 cooldown that keeps isUserVoiceSessionActive = true, displays a calm amber
-     * pill ("API busy — resuming in 15s..."), and automatically resumes LISTENING afterward.
+     * Gentle HTTP 429 recovery with NO artificial 15s lock-out timer.
+     * Keeps isUserVoiceSessionActive = true, shows a calm amber status note, and resumes immediately.
      */
     internal fun handleRateLimitCooldownAndResume(
         provider: ProviderProfileEntity? = null,
         apiKey: String? = null,
         voiceId: String = "",
-        cooldownMs: Long = RATE_LIMIT_COOLDOWN_MS,
+        cooldownMs: Long = 0L,
         onResume: (() -> Unit)? = null
     ) {
-        rateLimitedUntilMs = System.currentTimeMillis() + cooldownMs
-        val totalSec = ((cooldownMs + 999L) / 1000L).coerceAtLeast(1L)
+        rateLimitedUntilMs = if (cooldownMs > 0L) System.currentTimeMillis() + cooldownMs else 0L
+        _lastError.value = if (_isUserVoiceSessionActive.value) null else RATE_LIMIT_429_MESSAGE
+        _voiceFallbackBanner.value = if (_isUserVoiceSessionActive.value) null else RATE_LIMIT_429_MESSAGE
+        showTransientStatus(RATE_LIMIT_429_MESSAGE, durationMs = TRANSIENT_STATUS_DURATION_MS)
+        notifyStatusIfRunning(RATE_LIMIT_429_MESSAGE)
+        rateLimitResumeJob?.cancel()
+        rateLimitResumeJob = null
+
         if (!_isUserVoiceSessionActive.value) {
-            val msg = "API busy — resuming in ${totalSec}s..."
-            _lastError.value = RATE_LIMIT_429_MESSAGE
-            _voiceFallbackBanner.value = RATE_LIMIT_429_MESSAGE
-            showTransientStatus(msg, durationMs = cooldownMs.coerceAtLeast(1500L))
             _state.value = SessionVisualState.IDLE
-            notifyStatusIfRunning(msg)
             return
         }
-        cancelWatchdog()
-        fastAudioTurnJob?.cancel()
-        fastAudioTurnJob = null
-        fastAudioTurnActive = false
-        stopPcmCaptureInternal()
-        _audioLevel.value = 0f
-        _lastError.value = null
-        _voiceFallbackBanner.value = null
-        rateLimitResumeJob?.cancel()
-        val initialMsg = "API busy — resuming in ${totalSec}s..."
-        _ttsProgress.value = initialMsg
-        showTransientStatus(initialMsg, durationMs = cooldownMs + 500L)
-        _state.value = SessionVisualState.PAUSED
-        notifyStatusIfRunning(initialMsg)
-
-        rateLimitResumeJob = effectiveScope.launch {
-            var remainingMs = cooldownMs
-            while (remainingMs > 0L && _isUserVoiceSessionActive.value) {
-                val secLeft = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
-                val label = "API busy — resuming in ${secLeft}s..."
-                mainHandler.post {
-                    if (_isUserVoiceSessionActive.value) {
-                        _ttsProgress.value = label
-                        _transientStatusMessage.value = label
-                        notifyStatusIfRunning(label)
-                    }
-                }
-                val step = minOf(1000L, remainingMs)
-                delay(step)
-                remainingMs -= step
-            }
-            if (!_isUserVoiceSessionActive.value) return@launch
-            mainHandler.post {
-                _transientStatusMessage.value = null
-                _ttsProgress.value = null
-                if (onResume != null) {
-                    onResume.invoke()
-                } else if (provider != null && !apiKey.isNullOrBlank()) {
-                    startFastAudioTurnFallback(provider, apiKey, voiceId, "Resuming after cooldown")
-                } else {
-                    _state.value = SessionVisualState.LISTENING
-                    scheduleWatchdog(SessionVisualState.LISTENING)
-                    notifyStatusIfRunning("Listening...")
-                }
-            }
+        if (onResume != null) {
+            onResume.invoke()
+        } else if (liveVoiceClient?.isActive != true && provider != null && !apiKey.isNullOrBlank()) {
+            startFastAudioTurnFallback(provider, apiKey, voiceId, "Resuming after API busy")
+        } else {
+            _state.value = SessionVisualState.LISTENING
+            notifyStatusIfRunning("Listening...")
         }
     }
 
@@ -719,11 +687,12 @@ class SpeechSessionController(private val context: Context) {
         provider: ProviderProfileEntity?,
         apiKey: String?,
         voiceId: String,
-        systemInstruction: String = "You are JARVIS 2.0, a calm, deeply experienced multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech.",
+        systemInstruction: String = GeminiLiveVoiceClient.DEFAULT_SYSTEM_INSTRUCTION,
         discoveredModelsCsv: String = "",
         fallbackChatModelId: String = "",
         onUserTranscript: ((String) -> Unit)? = null,
-        onAssistantReply: ((String) -> Unit)? = null
+        onAssistantReply: ((String) -> Unit)? = null,
+        onToolCall: LiveToolCallHandler? = null
     ): Boolean {
         val (effectiveProv, effectiveKey) = resolveEffectiveVoiceTarget(provider, apiKey)
         if (effectiveProv == null || effectiveKey.isNullOrBlank()) return false
@@ -754,11 +723,11 @@ class SpeechSessionController(private val context: Context) {
         lastFastAudioFallbackKey = effectiveKey
         lastFastAudioVoiceId = voiceId
         activeFastAudioResultListener = onAssistantReply
-
         activeUserTranscriptListener = onUserTranscript
         wsFallbackUsedForSession.set(false)
         rateLimitResumeJob?.cancel()
         rateLimitResumeJob = null
+        cancelWatchdog()
         playbackCancelled = false
         _isUserVoiceSessionActive.value = true
         fastAudioTurnJob?.cancel()
@@ -776,46 +745,19 @@ class SpeechSessionController(private val context: Context) {
         val client = liveVoiceClient ?: GeminiLiveVoiceClient(
             onStateChanged = { status, isSpeaking, isError ->
                 mainHandler.post {
-                    if (!isError && status.equals(NO_SPEECH_MESSAGE, ignoreCase = true)) {
-                        if (_isUserVoiceSessionActive.value || liveConversationEnabled) {
-                            // Stay silently in LISTENING until user speaks or explicitly taps STOP.
-                            _lastError.value = null
-                            _ttsProgress.value = "Listening..."
-                            _state.value = SessionVisualState.LISTENING
-                            scheduleWatchdog(SessionVisualState.LISTENING)
-                            notifyStatusIfRunning("Listening...")
-                        } else {
-                            _lastError.value = NO_SPEECH_MESSAGE
-                            showTransientStatus(NO_SPEECH_MESSAGE)
-                            liveVoiceClient?.stop()
-                            cancelWatchdog()
-                            _ttsProgress.value = null
-                            _audioLevel.value = 0f
-                            _state.value = SessionVisualState.IDLE
-                            notifyStatusIfRunning("Ready")
-                        }
-                        return@post
-                    }
                     if (isError && status.contains("429")) {
-                        val alt = lastFastAudioFallbackKey?.let { findAlternateVoiceKey(it) }
-                        if (alt != null && _isUserVoiceSessionActive.value) {
-                            lastFastAudioFallbackProvider = alt.first
-                            lastFastAudioFallbackKey = alt.second
-                            showTransientStatus("Switching API key...")
-                            startFastAudioTurnFallback(alt.first, alt.second, lastFastAudioVoiceId, "Switched API key")
-                        } else {
-                            handleRateLimitCooldownAndResume(
-                                provider = lastFastAudioFallbackProvider,
-                                apiKey = lastFastAudioFallbackKey,
-                                voiceId = lastFastAudioVoiceId
-                            )
-                        }
+                        handleRateLimitCooldownAndResume(
+                            provider = lastFastAudioFallbackProvider,
+                            apiKey = lastFastAudioFallbackKey,
+                            voiceId = lastFastAudioVoiceId
+                        )
                         return@post
                     }
                     _ttsProgress.value = status
                     val mapped = when {
                         isError -> SessionVisualState.ERROR
                         isSpeaking -> SessionVisualState.SPEAKING
+                        status.startsWith("Working", ignoreCase = true) -> SessionVisualState.EXECUTING
                         status.startsWith("Thinking", ignoreCase = true) -> SessionVisualState.THINKING
                         status.startsWith("Live Audio ended", ignoreCase = true) -> {
                             if (_isUserVoiceSessionActive.value) SessionVisualState.LISTENING else SessionVisualState.IDLE
@@ -823,22 +765,13 @@ class SpeechSessionController(private val context: Context) {
                         else -> SessionVisualState.LISTENING
                     }
                     _state.value = mapped
-                    when (mapped) {
-                        SessionVisualState.THINKING,
-                        SessionVisualState.LISTENING,
-                        SessionVisualState.SPEAKING -> scheduleWatchdog(mapped)
-                        else -> cancelWatchdog()
-                    }
+                    cancelWatchdog()
                     if (isError) {
-                        if (_isUserVoiceSessionActive.value && lastFastAudioFallbackProvider != null && !lastFastAudioFallbackKey.isNullOrBlank()) {
-                            handleLiveWebSocketFallback(status)
-                        } else {
-                            val short = shortStatusLabel(status)
-                            _lastError.value = status
-                            _voiceFallbackBanner.value = status
-                            showTransientStatus(short)
-                            notifyStatusIfRunning("Error: $short")
-                        }
+                        val short = shortStatusLabel(status)
+                        _lastError.value = status
+                        _voiceFallbackBanner.value = status
+                        showTransientStatus(short)
+                        notifyStatusIfRunning("Error: $short")
                     } else {
                         _lastError.value = null
                         _voiceFallbackBanner.value = null
@@ -855,15 +788,26 @@ class SpeechSessionController(private val context: Context) {
                     activeUserTranscriptListener?.invoke(userText)
                 }
             },
+            onAssistantTranscript = { assistantText ->
+                mainHandler.post {
+                    activeFastAudioResultListener?.invoke(assistantText)
+                }
+            },
             onAudioLevel = { level ->
                 _audioLevel.value = level
             },
+            onToolCall = onToolCall,
             onLiveUnavailable = { reason ->
                 mainHandler.post {
-                    handleLiveWebSocketFallback(reason)
+                    if (_isUserVoiceSessionActive.value) {
+                        latchFatalVoiceError("Live Voice unavailable: $reason", showActionBanner = true)
+                    }
                 }
             }
-        ).also { liveVoiceClient = it }
+        ).also {
+            it.attachScope(serviceScope)
+            liveVoiceClient = it
+        }
 
         val cleanVoice = voiceId.removePrefix("api_").ifBlank {
             if (liveProv.protocol == "gemini") "Kore" else "nova"
@@ -2213,18 +2157,18 @@ class SpeechSessionController(private val context: Context) {
 
     companion object {
         const val SAMPLE_RATE_IN = 16000
-        const val WATCHDOG_TIMEOUT_MS = 15_000L
-        const val LISTENING_NO_SPEECH_TIMEOUT_MS = 10_000L
-        const val LISTENING_MAX_UTTERANCE_MS = 30_000L
-        const val SPEAKING_WATCHDOG_MS = 35_000L
+        const val WATCHDOG_TIMEOUT_MS = 0L
+        const val LISTENING_NO_SPEECH_TIMEOUT_MS = 0L
+        const val LISTENING_MAX_UTTERANCE_MS = 60_000L
+        const val SPEAKING_WATCHDOG_MS = 0L
         const val ECHO_COOLDOWN_MS = 200L
         const val MAX_MEMORY_TURNS = 16
-        const val FAST_AUDIO_MAX_DURATION_MS = 30_000L
-        const val RATE_LIMIT_COOLDOWN_MS = 15_000L
+        const val FAST_AUDIO_MAX_DURATION_MS = 60_000L
+        const val RATE_LIMIT_COOLDOWN_MS = 0L
         const val TRANSIENT_STATUS_DURATION_MS = 3_000L
         const val NO_SPEECH_MESSAGE = "Didn't hear anything"
         const val TEXT_ONLY_NO_VOICE_BRIDGE_MESSAGE = "Active provider is text-only. Add a Gemini or OpenAI key for AI Voice."
-        const val RATE_LIMIT_429_MESSAGE = "API busy — resuming in 15s..."
+        const val RATE_LIMIT_429_MESSAGE = "API busy — retrying..."
         const val DEFAULT_GEMINI_REST_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 
         fun isVoiceCapableProvider(provider: ProviderProfileEntity, apiKey: String?): Boolean {

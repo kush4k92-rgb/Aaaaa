@@ -199,8 +199,8 @@ class JarvisSessionService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:ActiveSessionLock").apply {
                 setReferenceCounted(false)
-                // Safety cap: max 20 minutes per continuous session
-                acquire(20 * 60 * 1000L)
+                // Released explicitly when user taps STOP or service is destroyed.
+                acquire()
             }
         }
     }

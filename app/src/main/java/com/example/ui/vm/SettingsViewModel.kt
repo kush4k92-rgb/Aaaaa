@@ -202,15 +202,27 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 updatedAt = System.currentTimeMillis()
             )
             dao.upsertProvider(savedEntity)
-            val directVoiceModel = resolveDirectVoiceModel(effectiveProtocol, settings.value.voiceLiveModelId)
+            val existingLocked = settings.value.liveVoiceModelId.ifBlank { settings.value.voiceLiveModelId }
+            val directVoiceModel = if (settings.value.liveVoiceModelLocked && com.example.core.SpeechSessionController.isLiveVoiceModel(existingLocked)) {
+                com.example.core.AiProviderClient.normalizeModelIdStatic(existingLocked, effectiveProtocol)
+            } else {
+                resolveDirectVoiceModel(effectiveProtocol, existingLocked)
+            }
             val effectiveKey = cleanTypedKey.ifBlank { previousKey }
             settingsStore.update { cur ->
+                val lockedId = if (cur.liveVoiceModelLocked && com.example.core.SpeechSessionController.isLiveVoiceModel(cur.liveVoiceModelId)) {
+                    cur.liveVoiceModelId
+                } else {
+                    directVoiceModel.ifBlank { cur.liveVoiceModelId }
+                }
                 cur.copy(
                     chatModelId = normalizedModel.ifBlank { cur.chatModelId },
                     chatModelFree = if (normalizedModel.isNotBlank()) effectiveFree else cur.chatModelFree,
                     chatModelVerified = true,
-                    voiceLiveModelId = if (directVoiceModel.isNotBlank()) directVoiceModel else cur.voiceLiveModelId,
-                    voiceModelVerified = effectiveKey.isNotBlank() && directVoiceModel.isNotBlank(),
+                    voiceLiveModelId = lockedId,
+                    liveVoiceModelId = lockedId,
+                    liveVoiceModelLocked = lockedId.isNotBlank() && effectiveKey.isNotBlank(),
+                    voiceModelVerified = effectiveKey.isNotBlank() && lockedId.isNotBlank(),
                     lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
                 )
             }
@@ -941,13 +953,19 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             }
 
             val (chatId, chatVer, chatFree) = resolveSlot(report.chat, current.chatModelId, current.chatModelVerified, current.chatModelFree)
-            val (voiceId, voiceVer, voiceFree) = resolveSlot(report.voice, current.voiceLiveModelId, current.voiceModelVerified, current.voiceModelFree)
+            val (voiceId, voiceVer, voiceFree) = if (current.liveVoiceModelLocked && current.liveVoiceModelId.isNotBlank()) {
+                // Locked native audio model MUST NEVER be overwritten or cleared by verification probes.
+                Triple(current.liveVoiceModelId, true, current.voiceModelFree)
+            } else {
+                resolveSlot(report.voice, current.voiceLiveModelId, current.voiceModelVerified, current.voiceModelFree)
+            }
             val (imgId, imgVer, imgFree) = resolveSlot(report.image, current.imageModelId, current.imageModelVerified, current.imageModelFree)
             val (vidId, vidVer, vidFree) = resolveSlot(report.video, current.videoModelId, current.videoModelVerified, current.videoModelFree)
 
             return current.copy(
                 chatModelId = chatId,
                 voiceLiveModelId = voiceId,
+                liveVoiceModelId = if (current.liveVoiceModelLocked && current.liveVoiceModelId.isNotBlank()) current.liveVoiceModelId else voiceId,
                 imageModelId = imgId,
                 videoModelId = vidId,
                 chatModelVerified = chatVer,

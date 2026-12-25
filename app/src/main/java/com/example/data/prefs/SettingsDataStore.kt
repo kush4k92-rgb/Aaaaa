@@ -86,7 +86,9 @@ data class JarvisSettings(
     val freeModelsOnly: Boolean = false,
     val localOnly: Boolean = false,
     val chatModelId: String = "",
-    val voiceLiveModelId: String = "gemini-2.5-flash-preview-tts",
+    val voiceLiveModelId: String = "gemini-2.5-flash-native-audio-latest",
+    val liveVoiceModelId: String = "gemini-2.5-flash-native-audio-latest",
+    val liveVoiceModelLocked: Boolean = false,
     val imageModelId: String = "imagen-3.0-generate-002",
     val videoModelId: String = "veo-2.0-generate-001",
     val chatModelVerified: Boolean = false,
@@ -152,6 +154,8 @@ class SettingsDataStore(private val context: Context) {
         val LOCAL_ONLY = booleanPreferencesKey("local_only")
         val CHAT_MODEL_ID = stringPreferencesKey("chat_model_id")
         val VOICE_LIVE_MODEL_ID = stringPreferencesKey("voice_live_model_id")
+        val LIVE_VOICE_MODEL_ID = stringPreferencesKey("live_voice_model_id_locked")
+        val LIVE_VOICE_MODEL_LOCKED = booleanPreferencesKey("live_voice_model_locked")
         val IMAGE_MODEL_ID = stringPreferencesKey("image_model_id")
         val VIDEO_MODEL_ID = stringPreferencesKey("video_model_id")
         val CHAT_MODEL_VERIFIED = booleanPreferencesKey("chat_model_verified")
@@ -205,7 +209,9 @@ class SettingsDataStore(private val context: Context) {
         freeModelsOnly = p[Keys.FREE_MODELS_ONLY] ?: false,
         localOnly = p[Keys.LOCAL_ONLY] ?: false,
         chatModelId = p[Keys.CHAT_MODEL_ID] ?: "",
-        voiceLiveModelId = p[Keys.VOICE_LIVE_MODEL_ID] ?: "gemini-2.5-flash-preview-tts",
+        voiceLiveModelId = p[Keys.VOICE_LIVE_MODEL_ID] ?: "gemini-2.5-flash-native-audio-latest",
+        liveVoiceModelId = p[Keys.LIVE_VOICE_MODEL_ID] ?: p[Keys.VOICE_LIVE_MODEL_ID] ?: "gemini-2.5-flash-native-audio-latest",
+        liveVoiceModelLocked = p[Keys.LIVE_VOICE_MODEL_LOCKED] ?: false,
         imageModelId = p[Keys.IMAGE_MODEL_ID] ?: "imagen-3.0-generate-002",
         videoModelId = p[Keys.VIDEO_MODEL_ID] ?: "veo-2.0-generate-001",
         chatModelVerified = p[Keys.CHAT_MODEL_VERIFIED] ?: false,
@@ -260,6 +266,8 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.LOCAL_ONLY] = updated.localOnly
             p[Keys.CHAT_MODEL_ID] = updated.chatModelId
             p[Keys.VOICE_LIVE_MODEL_ID] = updated.voiceLiveModelId
+            p[Keys.LIVE_VOICE_MODEL_ID] = updated.liveVoiceModelId
+            p[Keys.LIVE_VOICE_MODEL_LOCKED] = updated.liveVoiceModelLocked
             p[Keys.IMAGE_MODEL_ID] = updated.imageModelId
             p[Keys.VIDEO_MODEL_ID] = updated.videoModelId
             p[Keys.CHAT_MODEL_VERIFIED] = updated.chatModelVerified
