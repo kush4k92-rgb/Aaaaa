@@ -711,8 +711,8 @@ class GeminiLiveVoiceClient(
         const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
         const val FALLBACK_GEMINI_LIVE_MODEL = "gemini-2.0-flash-live-001"
         const val SPEECH_RMS_THRESHOLD = 0.08f
-        const val SILENCE_COMMIT_MS = 1000L
-        const val MAX_UTTERANCE_MS = 12_000L
+        const val SILENCE_COMMIT_MS = 2300L
+        const val MAX_UTTERANCE_MS = 30_000L
         const val NO_SPEECH_TIMEOUT_MS = 10_000L
         const val MIN_SPEECH_MS = 250L
         const val THINKING_WATCHDOG_MS = 15_000L

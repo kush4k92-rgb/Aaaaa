@@ -169,32 +169,43 @@ class JarvisCallAndProviderTest {
         assertEquals(350L, com.example.data.prefs.ExecutionMode.FAST.stepDelayMs)
         assertEquals(550L, com.example.data.prefs.ExecutionMode.BACKGROUND.stepDelayMs)
         assertEquals(15_000L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
-        assertEquals(1000L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
+        assertEquals(2300L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
+        assertEquals(30_000L, com.example.core.GeminiLiveVoiceClient.MAX_UTTERANCE_MS)
+        assertEquals(30_000L, SpeechSessionController.LISTENING_MAX_UTTERANCE_MS)
+        assertEquals(15_000L, SpeechSessionController.RATE_LIMIT_COOLDOWN_MS)
     }
 
     @Test
-    fun `vad silence commit fires after 1050ms trailing silence and ignores brief noise`() {
+    fun `vad silence commit waits at least 2200ms trailing silence so mid sentence pauses are preserved`() {
+        val midSentencePause = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
+            speechActive = true,
+            speechStartedAtMs = 1_000L,
+            lastSpeechAtMs = 1_800L,
+            nowMs = 3_300L // 1500ms pause mid-sentence
+        )
+        assertTrue("Should NOT cut off user after 1500ms pause", !midSentencePause)
+
+        val stillThinking = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
+            speechActive = true,
+            speechStartedAtMs = 1_000L,
+            lastSpeechAtMs = 1_800L,
+            nowMs = 3_950L // 2150ms silence (< 2300ms)
+        )
+        assertTrue("Should NOT commit before 2300ms silence", !stillThinking)
+
         val commit = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
             speechActive = true,
             speechStartedAtMs = 1_000L,
-            lastSpeechAtMs = 1_600L,
-            nowMs = 2_700L
+            lastSpeechAtMs = 1_800L,
+            nowMs = 4_150L // 2350ms silence (>= 2300ms)
         )
-        assertTrue("Expected end-of-turn commit after 1100ms silence", commit)
-
-        val tooSoon = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
-            speechActive = true,
-            speechStartedAtMs = 1_000L,
-            lastSpeechAtMs = 1_600L,
-            nowMs = 2_100L
-        )
-        assertTrue("Should not commit after only 500ms silence", !tooSoon)
+        assertTrue("Expected end-of-turn commit after 2350ms silence", commit)
 
         val blip = com.example.core.GeminiLiveVoiceClient.shouldCommitEndOfTurn(
             speechActive = true,
             speechStartedAtMs = 1_000L,
             lastSpeechAtMs = 1_100L,
-            nowMs = 2_500L
+            nowMs = 4_500L
         )
         assertTrue("Should ignore brief 100ms mic blip", !blip)
     }
@@ -293,11 +304,11 @@ class JarvisCallAndProviderTest {
             providerLabel = "Gemini TTS"
         )
         assertEquals(
-            "API Free Quota Reached (429). Wait 60s or switch API key / model.",
+            "API busy — resuming in 15s...",
             formatted429
         )
         assertTrue(!formatted429.contains("{"))
-        assertEquals("API Quota Reached (429)", SpeechSessionController.shortStatusLabel(formatted429))
+        assertEquals("API busy — resuming in 15s...", SpeechSessionController.shortStatusLabel(formatted429))
 
         val formatted500 = SpeechSessionController.formatTtsError(
             code = 500,
@@ -311,9 +322,9 @@ class JarvisCallAndProviderTest {
         val controller = SpeechSessionController(context)
         assertTrue(!controller.isInRateLimitCooldown(1_000L))
         controller.triggerRateLimitCooldown(1_000L)
-        assertTrue(controller.isInRateLimitCooldown(20_000L))
-        assertEquals(11L, controller.remainingCooldownSeconds(20_000L))
-        assertTrue(!controller.isInRateLimitCooldown(32_000L))
+        assertTrue(controller.isInRateLimitCooldown(10_000L))
+        assertEquals(6L, controller.remainingCooldownSeconds(10_000L))
+        assertTrue(!controller.isInRateLimitCooldown(17_000L))
         controller.release()
     }
 
@@ -699,5 +710,95 @@ class JarvisCallAndProviderTest {
             "Active provider is text-only. Add a Gemini or OpenAI key for AI Voice.",
             (unavailable as com.example.core.VoiceBridgeResolution.Unavailable).reason
         )
+    }
+
+    @Test
+    fun `always on voice lock stays true across silence timeout HTTP 503 fallback and HTTP 429 cooldown until stopped`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        val gemini = ProviderProfileEntity(
+            id = "g1",
+            name = "Gemini",
+            tabType = "DIRECT",
+            vendor = "Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            protocol = "gemini",
+            modelId = "gemini-2.5-flash",
+            isFreeModel = true,
+            isDefault = true,
+            keyAlias = "alias_g",
+            hasApiKey = true
+        )
+
+        // 1. User taps reactor -> lock active
+        controller.setUserVoiceSessionActiveForTest(true)
+        assertTrue(controller.isUserVoiceSessionActive.value)
+
+        // 2. Silence timeout while active -> stays silently in LISTENING and keeps lock true
+        controller.recoverFromStalledState(SessionVisualState.LISTENING)
+        assertTrue(controller.isUserVoiceSessionActive.value)
+        assertEquals(SessionVisualState.LISTENING, controller.state.value)
+        assertNull(controller.lastError.value)
+
+        // 3. HTTP 503 auto-fallback retries across Gemini model chain and succeeds
+        val triedModels = mutableListOf<String>()
+        val dummyWav = java.io.File.createTempFile("jarvis_test", ".wav").apply {
+            writeBytes(ByteArray(100))
+        }
+        val (ok503, text503) = try {
+            controller.generateAudioReplyViaGeminiWithFallback(
+                provider = gemini,
+                apiKey = "AIza-test",
+                wavFile = dummyWav
+            ) { modelId ->
+                triedModels.add(modelId)
+                if (triedModels.size == 1) 503 to """{"error":{"message":"high demand"}}"""
+                else 200 to "Fallback model reply!"
+            }
+        } finally {
+            dummyWav.delete()
+        }
+        assertTrue(ok503)
+        assertEquals("Fallback model reply!", text503)
+        assertEquals(listOf("gemini-2.5-flash", "gemini-2.0-flash"), triedModels)
+        assertTrue(controller.isUserVoiceSessionActive.value)
+
+        // 4. HTTP 429 cooldown keeps lock true, displays calm amber pill, and resumes automatically
+        var resumed = false
+        controller.handleRateLimitCooldownAndResume(
+            provider = gemini,
+            apiKey = "AIza-test",
+            cooldownMs = 150L,
+            onResume = { resumed = true }
+        )
+        assertTrue(controller.isUserVoiceSessionActive.value)
+        assertTrue(controller.transientStatusMessage.value?.contains("API busy", ignoreCase = true) == true)
+        Thread.sleep(350L)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("Expected automatic resume after cooldown", resumed)
+        assertTrue(controller.isUserVoiceSessionActive.value)
+
+        // 5. Explicit user stop clears lock cleanly
+        controller.endSession(stopService = false)
+        assertTrue(!controller.isUserVoiceSessionActive.value)
+        assertEquals(SessionVisualState.ENDED, controller.state.value)
+
+        controller.release()
+    }
+
+    @Test
+    fun `conversation memory retains last 16 turns for live and fast audio context`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        val turns = (1..20).map { i -> (if (i % 2 == 1) "user" else "assistant") to "Message $i" }
+        controller.updateConversationMemory(turns)
+        val snapshot = controller.getConversationMemorySnapshot()
+        assertEquals(16, snapshot.size)
+        assertEquals("Message 5", snapshot.first().second)
+        assertEquals("Message 20", snapshot.last().second)
+        val block = controller.buildConversationMemoryPromptBlock()
+        assertTrue(block.contains("Message 20"))
+        assertTrue(block.contains("User:") && block.contains("JARVIS:"))
+        controller.release()
     }
 }

@@ -10,6 +10,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1333,33 +1334,61 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             }
             val useStream = onPartialChunk != null && effectiveProtocol == "openai_compat"
 
-            val request = when (effectiveProtocol) {
-                "gemini" -> buildGeminiRequest(
-                    cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
-                )
-                "anthropic" -> buildAnthropicRequest(
-                    cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
-                )
-                else -> buildOpenAiRequest(
-                    cleanBase, cleanModel, cleanKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
+            val candidateModels = if (effectiveProtocol == "gemini") {
+                buildGeminiFallbackModelChain(cleanModel)
+            } else {
+                listOf(cleanModel)
+            }
+
+            var finalResp: okhttp3.Response? = null
+            var usedModel = cleanModel
+            var lastErrBody = ""
+            var lastCode = 0
+
+            for ((idx, candidateModel) in candidateModels.withIndex()) {
+                val request = when (effectiveProtocol) {
+                    "gemini" -> buildGeminiRequest(
+                        cleanBase, candidateModel, cleanKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
+                    )
+                    "anthropic" -> buildAnthropicRequest(
+                        cleanBase, candidateModel, cleanKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
+                    )
+                    else -> buildOpenAiRequest(
+                        cleanBase, candidateModel, cleanKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
+                    )
+                }
+                val attemptResp = client.newCall(request).execute()
+                if (attemptResp.isSuccessful) {
+                    finalResp = attemptResp
+                    usedModel = candidateModel
+                    break
+                }
+                lastCode = attemptResp.code
+                lastErrBody = attemptResp.body?.string().orEmpty()
+                attemptResp.close()
+                if (lastCode == 503 && idx < candidateModels.lastIndex) {
+                    delay(250L)
+                    continue
+                }
+                break
+            }
+
+            val resp = finalResp
+            if (resp == null) {
+                return@withContext ApiCallResult(
+                    ok = false,
+                    text = "",
+                    partialText = accumulated.toString(),
+                    modelUsed = usedModel,
+                    error = formatHttpError(lastCode, lastErrBody)
                 )
             }
 
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty()
-                    return@withContext ApiCallResult(
-                        ok = false,
-                        text = "",
-                        partialText = accumulated.toString(),
-                        modelUsed = modelId,
-                        error = formatHttpError(resp.code, errBody)
-                    )
-                }
+            resp.use { activeResp ->
 
                 if (useStream) {
-                    val stream = resp.body?.byteStream()
-                        ?: return@withContext ApiCallResult(false, "", "", modelId, "Empty stream body.")
+                    val stream = activeResp.body?.byteStream()
+                        ?: return@withContext ApiCallResult(false, "", "", usedModel, "Empty stream body.")
                     BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
@@ -1413,21 +1442,21 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
                         )
                     }
                 } else {
-                    val raw = resp.body?.string().orEmpty()
-                    val (parsed, fr) = when (protocol) {
+                    val raw = activeResp.body?.string().orEmpty()
+                    val (parsed, fr) = when (effectiveProtocol) {
                         "gemini" -> parseGemini(raw)
                         "anthropic" -> parseAnthropic(raw)
                         else -> parseOpenAi(raw)
                     }
                     if (parsed.isBlank()) {
-                        ApiCallResult(false, "", "", modelId, "Provider returned an empty response.")
+                        ApiCallResult(false, "", "", usedModel, "Provider returned an empty response.")
                     } else {
                         val cleaned = parsed.trim()
                         ApiCallResult(
                             ok = true,
                             text = cleaned,
                             partialText = cleaned,
-                            modelUsed = modelId,
+                            modelUsed = usedModel,
                             finishReason = fr,
                             wasTruncated = isTruncatedFinishReason(fr)
                         )
@@ -1494,7 +1523,7 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         imageBase64: String?,
         imageMimeType: String
     ): Request {
-        val trimmedHistory = history.takeLast(14)
+        val trimmedHistory = history.takeLast(16)
         val contents = JSONArray()
         trimmedHistory.forEachIndexed { idx, m ->
             val role = if (m.role == "assistant") "model" else "user"
@@ -1542,7 +1571,7 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         imageBase64: String?,
         imageMimeType: String
     ): Request {
-        val trimmedHistory = history.takeLast(14)
+        val trimmedHistory = history.takeLast(16)
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         trimmedHistory.forEachIndexed { idx, m ->
@@ -1589,7 +1618,7 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         imageBase64: String?,
         imageMimeType: String
     ): Request {
-        val trimmedHistory = history.takeLast(14)
+        val trimmedHistory = history.takeLast(16)
         val messages = JSONArray()
         trimmedHistory.forEachIndexed { idx, m ->
             val role = if (m.role == "assistant") "assistant" else "user"
@@ -1681,6 +1710,26 @@ Formatting rules (adapt cleanly to the user's question):
                 }
             }
             return clean
+        }
+
+        val GEMINI_FALLBACK_MODELS = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash-lite"
+        )
+
+        fun buildGeminiFallbackModelChain(primaryModel: String): List<String> {
+            val clean = normalizeModelIdStatic(primaryModel, "gemini")
+            val chain = mutableListOf<String>()
+            if (clean.isNotBlank() && !clean.contains("native-audio", true) && !clean.contains("live", true) && !clean.contains("tts", true)) {
+                chain.add(clean)
+            }
+            for (cand in GEMINI_FALLBACK_MODELS) {
+                if (chain.none { it.equals(cand, ignoreCase = true) }) {
+                    chain.add(cand)
+                }
+            }
+            return chain
         }
     }
 }

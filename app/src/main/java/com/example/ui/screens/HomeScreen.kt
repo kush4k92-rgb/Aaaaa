@@ -85,11 +85,20 @@ fun HomeScreen(
         }
     }
 
+    val isCalmWarningMessage = !transientStatusMessage.isNullOrBlank() && (
+        transientStatusMessage.contains("api busy", ignoreCase = true) ||
+            transientStatusMessage.contains("resuming", ignoreCase = true) ||
+            transientStatusMessage.contains("no speech", ignoreCase = true) ||
+            transientStatusMessage.contains("didn't hear", ignoreCase = true)
+        )
+
     val showingTransientReason = !transientStatusMessage.isNullOrBlank() &&
-        (sessionState == SessionVisualState.IDLE || sessionState == SessionVisualState.ERROR)
+        (sessionState == SessionVisualState.IDLE ||
+            sessionState == SessionVisualState.ERROR ||
+            isCalmWarningMessage)
 
     val statusDotColor = when {
-        showingTransientReason && transientStatusMessage.contains("no speech", ignoreCase = true) -> colors.warning
+        isCalmWarningMessage -> colors.warning
         showingTransientReason -> colors.error
         sessionState == SessionVisualState.ERROR -> colors.error
         sessionState == SessionVisualState.SPEAKING -> colors.success

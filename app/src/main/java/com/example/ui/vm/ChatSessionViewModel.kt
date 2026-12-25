@@ -200,9 +200,14 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             onRequestMic()
             return
         }
+        // 1-tap always-on toggle: ONLY stop when user explicitly taps the Reactor while active.
+        if (speechController.isUserVoiceSessionActive.value) {
+            speechController.endSession(stopService = true)
+            return
+        }
         when (speechController.state.value) {
             SessionVisualState.LISTENING -> {
-                speechController.stopLiveVoiceSession()
+                speechController.stopLiveVoiceSession(userInitiated = true)
                 speechController.stopListening()
             }
             SessionVisualState.SPEAKING,
@@ -212,6 +217,12 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 val s = settings.value
                 val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
                 viewModelScope.launch(crashGuard) {
+                    val tid = ensureActiveThread()
+                    val recentTurns = dao.getAllMessagesOnce()
+                        .filter { it.threadId == tid }
+                        .takeLast(com.example.core.SpeechSessionController.MAX_MEMORY_TURNS)
+                        .map { it.role to it.content }
+                    speechController.updateConversationMemory(recentTurns)
                     val allProviders = dao.getAllProvidersOnce()
                     val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
                     val apiKey = if (chosen != null && chosen.keyAlias.isNotBlank()) {
@@ -307,6 +318,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     ) {
         val clean = transcript.trim()
         if (clean.isEmpty()) return
+        speechController.appendConversationTurn("user", clean)
         val parsed = MultilingualNlu.parse(clean)
         val isAction = when (parsed) {
             is NluIntent.AppAutomation,
@@ -1082,6 +1094,7 @@ Rules:
                 timestamp = now
             )
         )
+        speechController.appendConversationTurn("assistant", content)
         dao.upsertThread(
             ChatThreadEntity(
                 id = threadId,

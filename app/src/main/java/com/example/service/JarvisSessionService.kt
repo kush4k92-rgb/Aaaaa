@@ -123,24 +123,29 @@ class JarvisSessionService : Service() {
         app.speechController.attachServiceScope(activeScope)
         statusSyncJob?.cancel()
         statusSyncJob = activeScope.launch {
-            combine(app.speechController.state, app.speechController.lastError) { st, err ->
-                st to err
-            }.collect { (st, err) ->
-                val text = when (st) {
-                    SessionVisualState.LISTENING -> "Listening..."
-                    SessionVisualState.TRANSCRIBING,
-                    SessionVisualState.UNDERSTANDING,
-                    SessionVisualState.THINKING -> "Thinking..."
-                    SessionVisualState.SPEAKING -> "Speaking..."
-                    SessionVisualState.EXECUTING -> "Working..."
-                    SessionVisualState.PAUSED -> "Paused"
-                    SessionVisualState.INTERRUPTED -> "Interrupted"
-                    SessionVisualState.ENDED -> "Stopped"
-                    SessionVisualState.ERROR -> {
+            combine(
+                app.speechController.state,
+                app.speechController.lastError,
+                app.speechController.transientStatusMessage
+            ) { st, err, transient ->
+                Triple(st, err, transient)
+            }.collect { (st, err, transient) ->
+                val text = when {
+                    !transient.isNullOrBlank() && transient.contains("API busy", ignoreCase = true) -> transient
+                    st == SessionVisualState.LISTENING -> "Listening..."
+                    st == SessionVisualState.TRANSCRIBING ||
+                        st == SessionVisualState.UNDERSTANDING ||
+                        st == SessionVisualState.THINKING -> "Thinking..."
+                    st == SessionVisualState.SPEAKING -> "Speaking..."
+                    st == SessionVisualState.EXECUTING -> "Working..."
+                    st == SessionVisualState.PAUSED -> "Paused"
+                    st == SessionVisualState.INTERRUPTED -> "Interrupted"
+                    st == SessionVisualState.ENDED -> "Stopped"
+                    st == SessionVisualState.ERROR -> {
                         val short = SpeechSessionController.shortStatusLabel(err.orEmpty().ifBlank { "Voice error" })
                         "Error: $short"
                     }
-                    SessionVisualState.IDLE -> "Ready"
+                    else -> "Ready"
                 }
                 runCatching {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
