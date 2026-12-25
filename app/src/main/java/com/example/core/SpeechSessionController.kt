@@ -379,10 +379,18 @@ class SpeechSessionController(private val context: Context) {
         val (effectiveProv, effectiveKey) = resolveEffectiveVoiceTarget(provider, apiKey)
         if (effectiveProv == null || effectiveKey.isNullOrBlank()) return false
 
-        val modelLower = effectiveProv.modelId.lowercase(Locale.ROOT)
-        val isLive = (effectiveProv.protocol == "gemini" && (modelLower.contains("native-audio") || modelLower.contains("live"))) ||
-            (effectiveProv.protocol == "openai_compat" && modelLower.contains("realtime"))
-        if (!isLive) return false
+        val resolvedModel = when (effectiveProv.protocol) {
+            "gemini" -> {
+                val m = AiProviderClient.normalizeModelIdStatic(effectiveProv.modelId, "gemini")
+                if (isLiveVoiceModel(m)) m else GeminiLiveVoiceClient.DEFAULT_GEMINI_LIVE_MODEL
+            }
+            "openai_compat" -> {
+                val m = effectiveProv.modelId.trim()
+                if (isLiveVoiceModel(m)) m else return false
+            }
+            else -> return false
+        }
+        val liveProv = effectiveProv.copy(modelId = resolvedModel)
 
         activeUserTranscriptListener = onUserTranscript
         stopPcmCaptureInternal()
@@ -439,12 +447,12 @@ class SpeechSessionController(private val context: Context) {
         ).also { liveVoiceClient = it }
 
         val cleanVoice = voiceId.removePrefix("api_").ifBlank {
-            if (effectiveProv.protocol == "gemini") "Kore" else "nova"
+            if (liveProv.protocol == "gemini") "Kore" else "nova"
         }
-        if (effectiveProv.protocol == "gemini") {
-            client.startGeminiLive(effectiveProv.modelId, effectiveKey, cleanVoice, systemInstruction)
+        if (liveProv.protocol == "gemini") {
+            client.startGeminiLive(liveProv.modelId, effectiveKey, cleanVoice, systemInstruction)
         } else {
-            client.startOpenAiRealtime(effectiveProv.modelId, effectiveKey, cleanVoice)
+            client.startOpenAiRealtime(liveProv.modelId, effectiveKey, cleanVoice)
         }
         return true
     }
@@ -1181,12 +1189,7 @@ class SpeechSessionController(private val context: Context) {
     ): Pair<Boolean, String> {
         return runCatching {
             val base = baseUrl.trim().trimEnd('/')
-            val normalizedInput = AiProviderClient.normalizeModelIdStatic(modelId, "gemini")
-            val ttsModel = if (normalizedInput.lowercase(Locale.ROOT).contains("tts") || normalizedInput.lowercase(Locale.ROOT).contains("native-audio")) {
-                normalizedInput
-            } else {
-                "gemini-2.5-flash-preview-tts"
-            }
+            val ttsModel = resolveGeminiRestTtsModel(modelId)
             val url = "$base/models/$ttsModel:generateContent?key=$apiKey"
             val payload = JSONObject()
                 .put(
@@ -1402,6 +1405,26 @@ class SpeechSessionController(private val context: Context) {
         const val RATE_LIMIT_COOLDOWN_MS = 30_000L
         const val TRANSIENT_STATUS_DURATION_MS = 3_000L
         const val RATE_LIMIT_429_MESSAGE = "API Free Quota Reached (429). Wait 60s or switch API key / model."
+        const val DEFAULT_GEMINI_REST_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+
+        fun isLiveVoiceModel(modelId: String): Boolean {
+            val l = modelId.lowercase(Locale.ROOT)
+            return l.contains("native-audio") || l.contains("live") || l.contains("realtime")
+        }
+
+        /**
+         * Resolves a safe Gemini REST generateContent TTS model.
+         * NEVER sends bidirectional WebSocket models (*-native-audio* / *-live*) to REST TTS (prevents HTTP 400).
+         */
+        fun resolveGeminiRestTtsModel(modelId: String): String {
+            val clean = AiProviderClient.normalizeModelIdStatic(modelId, "gemini")
+            val l = clean.lowercase(Locale.ROOT)
+            return if (l.contains("tts") && !isLiveVoiceModel(l)) {
+                clean
+            } else {
+                DEFAULT_GEMINI_REST_TTS_MODEL
+            }
+        }
 
         /**
          * Formats HTTP errors from TTS/STT/Voice APIs cleanly so users never see raw JSON dumps.

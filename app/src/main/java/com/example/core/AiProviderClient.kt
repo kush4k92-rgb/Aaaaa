@@ -626,6 +626,54 @@ class AiProviderClient(
         report
     }
 
+    /**
+     * Verifies ONLY a single Image or Video generation model slot on demand.
+     * Chat, Vision, and Voice use direct API calls with no blocking verification probes.
+     */
+    suspend fun verifySingleMediaModel(
+        baseUrl: String,
+        protocol: String,
+        slot: String, // "image" or "video"
+        modelId: String,
+        apiKey: String?,
+        localOnly: Boolean = false
+    ): VerifiedSlotResult = withContext(Dispatchers.IO) {
+        val effectiveProtocol = resolveProtocolForBaseUrl(baseUrl, protocol)
+        val cleanBase = normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
+        val cleanKey = apiKey.orEmpty().trim()
+        val cleanModel = normalizeModelId(modelId, effectiveProtocol)
+        if (localOnly && !isLoopbackBaseUrl(cleanBase)) {
+            return@withContext VerifiedSlotResult(cleanModel, false, false, "Blocked by Local Only mode")
+        }
+        if (cleanKey.isBlank() && !isLoopbackBaseUrl(cleanBase)) {
+            return@withContext VerifiedSlotResult(cleanModel, false, false, "API key required")
+        }
+        if (cleanModel.isBlank()) {
+            return@withContext VerifiedSlotResult("", false, false, "Select a model first")
+        }
+        val probeClient = client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .build()
+        val outcome = when (slot.lowercase()) {
+            "image" -> probeImageModel(probeClient, cleanBase, effectiveProtocol, cleanModel, cleanKey)
+            "video" -> probeVideoModel(probeClient, cleanBase, effectiveProtocol, cleanModel, cleanKey)
+            else -> ProbeOutcome(false)
+        }
+        if (outcome.ok) {
+            val free = isFreeCandidate(cleanModel, cleanBase)
+            VerifiedSlotResult(cleanModel, true, free, if (free) "Verified Free" else "Verified")
+        } else {
+            val detail = when {
+                outcome.isRateLimited -> "Rate limited (429)"
+                outcome.isTransient -> "Timed out / network error"
+                else -> "Unsupported on this API key"
+            }
+            VerifiedSlotResult(cleanModel, false, false, detail, outcome.isRateLimited, outcome.isTransient)
+        }
+    }
+
     private suspend fun verifySlotFirstSuccess(
         candidates: List<String>,
         baseUrl: String,
@@ -1350,6 +1398,9 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             .put("stream", stream)
         if (maxTokens != null) {
             bodyJson.put("max_tokens", maxTokens)
+        } else if (base.contains("openrouter.ai", ignoreCase = true)) {
+            // Prevent OpenRouter HTTP 402 from reserving the model's full 65536 token window on free credits.
+            bodyJson.put("max_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
         }
         return Request.Builder()
             .url("$base/chat/completions")
@@ -1438,8 +1489,8 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
     }
 
     companion object {
-        const val DEFAULT_MAX_OUTPUT_TOKENS = 16384
-        const val ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS = 16384
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
+        const val ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS = 4096
         const val VERIFY_CACHE_TTL_MS = 5 * 60_000L
 
         const val ADAPTIVE_FORMAT_INSTRUCTION = """

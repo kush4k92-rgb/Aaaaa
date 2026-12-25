@@ -57,6 +57,8 @@ class GeminiLiveVoiceClient(
     private val running = AtomicBoolean(false)
     private val userStopped = AtomicBoolean(false)
     private val awaitingResponse = AtomicBoolean(false)
+    private val setupCompleteReceived = AtomicBoolean(false)
+    private val fallbackAttempted = AtomicBoolean(false)
     private val retryCount = AtomicInteger(0)
     private val userTranscriptBuffer = StringBuilder()
 
@@ -73,10 +75,15 @@ class GeminiLiveVoiceClient(
         stop()
         userStopped.set(false)
         awaitingResponse.set(false)
+        setupCompleteReceived.set(false)
+        fallbackAttempted.set(false)
         retryCount.set(0)
         synchronized(userTranscriptBuffer) { userTranscriptBuffer.clear() }
-        lastConnectAction = { connectGeminiLive(modelId, apiKey, voiceName, systemInstruction) }
-        connectGeminiLive(modelId, apiKey, voiceName, systemInstruction)
+        val primaryModel = AiProviderClient.normalizeModelIdStatic(modelId, "gemini").ifBlank {
+            DEFAULT_GEMINI_LIVE_MODEL
+        }
+        lastConnectAction = { connectGeminiLive(primaryModel, apiKey, voiceName, systemInstruction) }
+        connectGeminiLive(primaryModel, apiKey, voiceName, systemInstruction)
     }
 
     private fun scheduleThinkingWatchdog() {
@@ -126,7 +133,62 @@ class GeminiLiveVoiceClient(
         val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
         val req = Request.Builder().url(url).build()
         running.set(true)
+        setupCompleteReceived.set(false)
         onStateChanged(if (retryCount.get() > 0) "Reconnecting Live Audio..." else "Connecting Live Audio...", false, false)
+
+        fun beginGeminiStreaming(ws: WebSocket) {
+            if (!running.get() || userStopped.get()) return
+            if (captureJob?.isActive == true) return
+            initPlaybackTrack()
+            startMicStreaming(
+                onPcmChunk = { pcmChunk ->
+                    if (!setupCompleteReceived.get()) return@startMicStreaming
+                    val b64 = Base64.encodeToString(pcmChunk, Base64.NO_WRAP)
+                    val msg = JSONObject().put(
+                        "realtimeInput",
+                        JSONObject().put(
+                            "mediaChunks",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("mimeType", "audio/pcm;rate=16000")
+                                    .put("data", b64)
+                            )
+                        )
+                    )
+                    runCatching { ws.send(msg.toString()) }
+                },
+                onEndOfSpeech = {
+                    awaitingResponse.set(true)
+                    onStateChanged("Thinking...", false, false)
+                    scheduleThinkingWatchdog()
+                    runCatching {
+                        ws.send(
+                            JSONObject().put(
+                                "realtimeInput",
+                                JSONObject().put("audioStreamEnd", true)
+                            ).toString()
+                        )
+                    }
+                }
+            )
+            onStateChanged("Live Audio Connected", false, false)
+        }
+
+        fun tryFallbackModel(reason: String): Boolean {
+            if (setupCompleteReceived.get() || fallbackAttempted.get() || userStopped.get()) return false
+            if (cleanModel.equals(FALLBACK_GEMINI_LIVE_MODEL, ignoreCase = true)) return false
+            fallbackAttempted.set(true)
+            releaseAudio()
+            onStateChanged("Switching to fallback Live Voice ($FALLBACK_GEMINI_LIVE_MODEL)...", false, false)
+            scope.launch {
+                delay(250L)
+                if (!userStopped.get() && running.get()) {
+                    lastConnectAction = { connectGeminiLive(FALLBACK_GEMINI_LIVE_MODEL, apiKey, voiceName, systemInstruction) }
+                    connectGeminiLive(FALLBACK_GEMINI_LIVE_MODEL, apiKey, voiceName, systemInstruction)
+                }
+            }
+            return true
+        }
 
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -158,41 +220,27 @@ class GeminiLiveVoiceClient(
                 )
                 webSocket.send(setup.toString())
                 initPlaybackTrack()
-                startMicStreaming(
-                    onPcmChunk = { pcmChunk ->
-                        val b64 = Base64.encodeToString(pcmChunk, Base64.NO_WRAP)
-                        val msg = JSONObject().put(
-                            "realtimeInput",
-                            JSONObject().put(
-                                "mediaChunks",
-                                JSONArray().put(
-                                    JSONObject()
-                                        .put("mimeType", "audio/pcm;rate=16000")
-                                        .put("data", b64)
-                                )
-                            )
-                        )
-                        webSocket.send(msg.toString())
-                    },
-                    onEndOfSpeech = {
-                        awaitingResponse.set(true)
-                        onStateChanged("Thinking...", false, false)
-                        scheduleThinkingWatchdog()
-                        runCatching {
-                            webSocket.send(
-                                JSONObject().put(
-                                    "clientContent",
-                                    JSONObject().put("turnComplete", true)
-                                ).toString()
-                            )
-                        }
-                    }
-                )
-                onStateChanged("Live Audio Connected", false, false)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val root = runCatching { JSONObject(text) }.getOrNull() ?: return
+                if (root.has("error")) {
+                    val errMsg = root.optJSONObject("error")?.optString("message").orEmpty()
+                        .ifBlank { root.optString("error").orEmpty() }
+                        .ifBlank { "Live Audio server error" }
+                    cancelThinkingWatchdog()
+                    if (!tryFallbackModel(errMsg)) {
+                        running.set(false)
+                        releaseAudio()
+                        onStateChanged(errMsg, false, true)
+                    }
+                    return
+                }
+                if (root.has("setupComplete")) {
+                    setupCompleteReceived.set(true)
+                    beginGeminiStreaming(webSocket)
+                    return
+                }
                 val serverContent = root.optJSONObject("serverContent") ?: return
                 if (serverContent.optBoolean("interrupted", false)) {
                     cancelThinkingWatchdog()
@@ -232,9 +280,11 @@ class GeminiLiveVoiceClient(
                 val code = response?.code
                 if (running.get() && !userStopped.get()) {
                     if (isFatalHttpCode(code)) {
-                        running.set(false)
-                        releaseAudio()
-                        onStateChanged("Live Audio HTTP $code — check API key or verified voice model.", false, true)
+                        if (!tryFallbackModel("HTTP $code")) {
+                            running.set(false)
+                            releaseAudio()
+                            onStateChanged("Live Audio HTTP $code — check API key or model.", false, true)
+                        }
                     } else if (!scheduleTransientReconnect("Live Audio")) {
                         running.set(false)
                         releaseAudio()
@@ -246,8 +296,9 @@ class GeminiLiveVoiceClient(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 cancelThinkingWatchdog()
                 val abnormal = code != 1000 && code != 1001
-                if (abnormal && !userStopped.get() && running.get() && scheduleTransientReconnect("Live Audio")) {
-                    return
+                if (abnormal && !userStopped.get() && running.get()) {
+                    if (tryFallbackModel(reason)) return
+                    if (scheduleTransientReconnect("Live Audio")) return
                 }
                 running.set(false)
                 releaseAudio()
@@ -488,17 +539,25 @@ class GeminiLiveVoiceClient(
     }
 
     private fun initPlaybackTrack() {
+        if (audioTrack != null) {
+            runCatching {
+                if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    audioTrack?.play()
+                }
+            }
+            return
+        }
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(9600)
+        ).coerceAtLeast(12000)
         audioTrack = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -517,8 +576,19 @@ class GeminiLiveVoiceClient(
     }
 
     private fun writePcm24k(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
         runCatching {
-            audioTrack?.write(bytes, 0, bytes.size)
+            if (audioTrack == null) initPlaybackTrack()
+            val track = audioTrack ?: return
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                track.play()
+            }
+            var offset = 0
+            while (offset < bytes.size && running.get()) {
+                val written = track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) break
+                offset += written
+            }
         }
     }
 
@@ -564,6 +634,8 @@ class GeminiLiveVoiceClient(
 
     companion object {
         private const val MAX_RETRIES = 2
+        const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
+        const val FALLBACK_GEMINI_LIVE_MODEL = "gemini-2.0-flash-live-001"
         const val SPEECH_RMS_THRESHOLD = 0.08f
         const val SILENCE_COMMIT_MS = 1050L
         const val MIN_SPEECH_MS = 250L

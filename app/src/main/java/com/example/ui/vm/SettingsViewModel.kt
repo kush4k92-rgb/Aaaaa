@@ -77,6 +77,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val _isVerifyingModels = MutableStateFlow(false)
     val isVerifyingModels: StateFlow<Boolean> = _isVerifyingModels.asStateFlow()
 
+    private val _verifyingMediaSlot = MutableStateFlow<String?>(null)
+    val verifyingMediaSlot: StateFlow<String?> = _verifyingMediaSlot.asStateFlow()
+
     private val _verifyProgress = MutableStateFlow<String?>(null)
     val verifyProgress: StateFlow<String?> = _verifyProgress.asStateFlow()
 
@@ -103,11 +106,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             }.collect { (s, list) ->
                 val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
                 val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+                val directVoiceModel = active?.let {
+                    resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
+                } ?: s.voiceLiveModelId
+                val directReady = active != null && (!key.isNullOrBlank() || active.baseUrl.contains("localhost") || active.baseUrl.contains("127.0.0.1"))
                 speechController.updateActiveVoiceConfig(
                     provider = active,
                     apiKey = key,
-                    voiceModelId = s.voiceLiveModelId,
-                    verified = s.voiceModelVerified
+                    voiceModelId = directVoiceModel,
+                    verified = directReady || s.voiceModelVerified
                 )
             }
         }
@@ -189,39 +196,83 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 updatedAt = System.currentTimeMillis()
             )
             dao.upsertProvider(savedEntity)
-            if (normalizedModel.isNotBlank() && (isBrandNewKey || settings.value.chatModelId.isBlank() || !settings.value.chatModelVerified)) {
-                settingsStore.update { cur ->
-                    cur.copy(chatModelId = normalizedModel, chatModelFree = effectiveFree)
-                }
-            }
+            val directVoiceModel = resolveDirectVoiceModel(effectiveProtocol, settings.value.voiceLiveModelId)
             val effectiveKey = cleanTypedKey.ifBlank { previousKey }
+            settingsStore.update { cur ->
+                cur.copy(
+                    chatModelId = normalizedModel.ifBlank { cur.chatModelId },
+                    chatModelFree = if (normalizedModel.isNotBlank()) effectiveFree else cur.chatModelFree,
+                    chatModelVerified = true,
+                    voiceLiveModelId = if (directVoiceModel.isNotBlank()) directVoiceModel else cur.voiceLiveModelId,
+                    voiceModelVerified = effectiveKey.isNotBlank() && directVoiceModel.isNotBlank(),
+                    lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
+                )
+            }
             speechController.updateActiveVoiceConfig(
                 provider = savedEntity,
                 apiKey = effectiveKey.ifBlank { null },
-                voiceModelId = settings.value.voiceLiveModelId,
-                verified = settings.value.voiceModelVerified
+                voiceModelId = directVoiceModel,
+                verified = effectiveKey.isNotBlank() && directVoiceModel.isNotBlank()
             )
-            if (isBrandNewKey) {
-                _settingsToast.value = if (matchedExisting != null) {
-                    "Updated \"${savedEntity.vendor}\" key. Verifying models..."
-                } else {
-                    "Saved \"${savedEntity.vendor}\". Verifying models..."
-                }
-                runAutoVerify(
-                    providerId = id,
-                    baseUrl = normalizedUrl,
-                    protocol = effectiveProtocol,
-                    apiKey = effectiveKey,
-                    fallbackChatModel = normalizedModel,
-                    sameKeyAndEndpoint = false,
-                    forceRefresh = true
-                )
+            // Direct API mode: Chat, Vision & Voice work immediately with NO blocking verification probes.
+            _settingsToast.value = if (matchedExisting != null) {
+                "Updated \"${savedEntity.vendor}\" — ready for Direct API."
             } else {
-                _settingsToast.value = if (matchedExisting != null) {
-                    "Updated \"${savedEntity.vendor}\" — keeping verified models."
-                } else {
-                    "Saved \"${savedEntity.vendor}\"."
+                "Saved \"${savedEntity.vendor}\" — ready for Direct API."
+            }
+        }
+    }
+
+    /**
+     * Verifies ONLY the Image or Video Generation model slot on demand.
+     */
+    fun verifyMediaSlot(slot: String) {
+        val cleanSlot = slot.lowercase()
+        if (cleanSlot != "image" && cleanSlot != "video") return
+        viewModelScope.launch(crashGuard) {
+            if (_verifyingMediaSlot.value != null) return@launch
+            val active = dao.getAllProvidersOnce().let { list ->
+                list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+            } ?: run {
+                _settingsToast.value = "Add an AI Provider API key first."
+                return@launch
+            }
+            val s = settings.value
+            val targetModel = if (cleanSlot == "image") s.imageModelId else s.videoModelId
+            if (targetModel.isBlank()) {
+                _settingsToast.value = "Select a ${cleanSlot.replaceFirstChar { it.uppercase() }} model first."
+                return@launch
+            }
+            val key = if (active.keyAlias.isNotBlank()) vault.readSecret(active.keyAlias).orEmpty() else ""
+            _verifyingMediaSlot.value = cleanSlot
+            _verifyProgress.value = "Testing ${cleanSlot.replaceFirstChar { it.uppercase() }} model..."
+            try {
+                val res = aiClient.verifySingleMediaModel(
+                    baseUrl = active.baseUrl,
+                    protocol = active.protocol,
+                    slot = cleanSlot,
+                    modelId = targetModel,
+                    apiKey = key,
+                    localOnly = s.localOnly
+                )
+                settingsStore.update { cur ->
+                    val preserveOnTransient = !res.verified && (res.rateLimited || res.transientError) &&
+                        if (cleanSlot == "image") cur.imageModelVerified else cur.videoModelVerified
+                    when (cleanSlot) {
+                        "image" -> cur.copy(
+                            imageModelVerified = if (preserveOnTransient) true else res.verified,
+                            imageModelFree = if (preserveOnTransient) cur.imageModelFree else (res.verified && res.isFree)
+                        )
+                        else -> cur.copy(
+                            videoModelVerified = if (preserveOnTransient) true else res.verified,
+                            videoModelFree = if (preserveOnTransient) cur.videoModelFree else (res.verified && res.isFree)
+                        )
+                    }
                 }
+                _settingsToast.value = "${cleanSlot.replaceFirstChar { it.uppercase() }} (${res.modelId}): ${res.detail}"
+            } finally {
+                _verifyingMediaSlot.value = null
+                _verifyProgress.value = null
             }
         }
     }
@@ -753,6 +804,26 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }.getOrNull() ?: uri.lastPathSegment ?: "Document"
 
     companion object {
+        /**
+         * Direct API voice model resolution without requiring any pre-verification pass.
+         */
+        fun resolveDirectVoiceModel(protocol: String, currentVoiceModel: String): String {
+            val clean = currentVoiceModel.trim()
+            return when (protocol.lowercase()) {
+                "gemini" -> if (com.example.core.SpeechSessionController.isLiveVoiceModel(clean)) {
+                    com.example.core.AiProviderClient.normalizeModelIdStatic(clean, "gemini")
+                } else {
+                    com.example.core.GeminiLiveVoiceClient.DEFAULT_GEMINI_LIVE_MODEL
+                }
+                "openai_compat" -> if (com.example.core.SpeechSessionController.isLiveVoiceModel(clean)) {
+                    clean
+                } else {
+                    "gpt-4o-realtime-preview"
+                }
+                else -> clean
+            }
+        }
+
         /**
          * Sticky merge rule: never disconnect or clear an already-verified model when a check
          * fails due to HTTP 429, timeout, offline network, or when re-checking the same key/endpoint.

@@ -217,7 +217,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                     val apiKey = if (chosen != null && chosen.keyAlias.isNotBlank()) {
                         vault.readSecret(chosen.keyAlias).orEmpty()
                     } else ""
-                    if (s.voiceModelVerified && s.voiceLiveModelId.isNotBlank()) {
+                    if (chosen != null && apiKey.isNotBlank()) {
                         speechController.clearVoiceFallbackBanner()
                     }
                     val liveStarted = if (chosen != null && !s.localOnly && apiKey.isNotBlank()) {

@@ -87,6 +87,7 @@ fun JarvisNavGraph(
     val availableVoices by settingsVm.availableVoices.collectAsStateWithLifecycle()
     val audioApiReady by settingsVm.audioApiReady.collectAsStateWithLifecycle()
     val isVerifyingModels by settingsVm.isVerifyingModels.collectAsStateWithLifecycle()
+    val verifyingMediaSlot by settingsVm.verifyingMediaSlot.collectAsStateWithLifecycle()
     val verifyProgress by settingsVm.verifyProgress.collectAsStateWithLifecycle()
     val backupSummary by settingsVm.backupSummary.collectAsStateWithLifecycle()
     val stagedImport by settingsVm.stagedImport.collectAsStateWithLifecycle()
@@ -169,7 +170,6 @@ fun JarvisNavGraph(
                 onDisableLocalOnly = { chatVm.disableLocalOnly() },
                 onAutoVerifyVoiceModel = {
                     chatVm.dismissVoiceFallbackBanner()
-                    settingsVm.reVerifyAllModels()
                     navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS)
                 },
                 onDismissVoiceFallback = { chatVm.dismissVoiceFallbackBanner() },
@@ -205,7 +205,6 @@ fun JarvisNavGraph(
                 isRecordingAudio = isRecordingAudio,
                 onDisableLocalOnly = { workspaceVm.disableLocalOnly() },
                 onAutoVerifyVoiceModel = {
-                    settingsVm.reVerifyAllModels()
                     navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS)
                 },
                 onOpenProviders = { navigateSingleTop(JarvisRoutes.SETTINGS_PROVIDERS) },
@@ -383,8 +382,10 @@ fun JarvisNavGraph(
                 onTestAndVerify = { url, proto, model, key -> settingsVm.testAndVerifyProvider(url, proto, model, key) },
                 onSelectCapabilitySlot = { slot, model -> settingsVm.selectCapabilitySlot(slot, model) },
                 isVerifyingModels = isVerifyingModels,
+                verifyingMediaSlot = verifyingMediaSlot,
                 verifyProgress = verifyProgress,
                 onReVerifyAllModels = { settingsVm.reVerifyAllModels() },
+                onVerifyMediaSlot = { slot -> settingsVm.verifyMediaSlot(slot) },
                 onBack = { navController.popBackStack() }
             )
         }

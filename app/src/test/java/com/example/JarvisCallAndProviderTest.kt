@@ -334,4 +334,101 @@ class JarvisCallAndProviderTest {
         assertEquals("gemini-3.1-flash-lite", classified.chatCandidates[1])
         assertEquals("gemini-2.5-flash-native-audio-latest", classified.voiceCandidates.first())
     }
+
+    @Test
+    fun `default max_tokens is capped at 4096 and OpenRouter never omits it`() {
+        assertTrue(com.example.core.AiProviderClient.DEFAULT_MAX_OUTPUT_TOKENS <= 4096)
+        assertTrue(com.example.core.AiProviderClient.ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS <= 4096)
+
+        val client = com.example.core.AiProviderClient()
+        val req = client.buildOpenAiRequest(
+            base = "https://openrouter.ai/api/v1",
+            model = "meta-llama/llama-3.3-70b-instruct:free",
+            apiKey = "sk-or-test",
+            systemPrompt = "You are JARVIS.",
+            history = listOf(
+                com.example.data.db.ChatMessageEntity(
+                    id = "m1",
+                    threadId = "t1",
+                    role = "user",
+                    content = "Hello"
+                )
+            ),
+            temperature = 0.4,
+            maxTokens = null,
+            stream = false,
+            imageBase64 = null,
+            imageMimeType = "image/jpeg"
+        )
+        val buf = okio.Buffer()
+        req.body!!.writeTo(buf)
+        val json = org.json.JSONObject(buf.readUtf8())
+        assertEquals(4096, json.getInt("max_tokens"))
+    }
+
+    @Test
+    fun `REST TTS never sends Live WebSocket models and Direct API binds Live model immediately`() {
+        assertEquals(
+            "gemini-2.5-flash-preview-tts",
+            SpeechSessionController.resolveGeminiRestTtsModel("gemini-2.5-flash-native-audio-latest")
+        )
+        assertEquals(
+            "gemini-2.5-flash-preview-tts",
+            SpeechSessionController.resolveGeminiRestTtsModel("models/gemini-2.0-flash-live-001")
+        )
+        assertEquals(
+            "gemini-2.5-flash-preview-tts",
+            SpeechSessionController.resolveGeminiRestTtsModel("gemini-2.5-flash-preview-tts")
+        )
+
+        assertEquals(
+            "gemini-2.5-flash-native-audio-latest",
+            com.example.ui.vm.SettingsViewModel.resolveDirectVoiceModel("gemini", "gemini-2.5-flash")
+        )
+        assertEquals(
+            "gpt-4o-realtime-preview",
+            com.example.ui.vm.SettingsViewModel.resolveDirectVoiceModel("openai_compat", "gpt-4o-mini")
+        )
+        assertEquals(
+            "gemini-2.0-flash-live-001",
+            com.example.ui.vm.SettingsViewModel.resolveDirectVoiceModel("gemini", "gemini-2.0-flash-live-001")
+        )
+    }
+
+    @Test
+    fun `Direct API save inserts provider and edit updates in-place without verification probes`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(
+            context,
+            com.example.data.db.JarvisDatabase::class.java
+        ).allowMainThreadQueries().build()
+        try {
+            val dao = db.jarvisDao()
+            val saved = ProviderProfileEntity(
+                id = "prov_1",
+                name = "Gemini",
+                tabType = "DIRECT",
+                vendor = "Gemini",
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+                protocol = "gemini",
+                modelId = "gemini-2.5-flash",
+                isFreeModel = true,
+                isDefault = true,
+                keyAlias = "key_prov_1",
+                hasApiKey = true
+            )
+            dao.upsertProvider(saved)
+            assertEquals(1, dao.getAllProvidersOnce().size)
+            assertEquals("gemini-2.5-flash", dao.getAllProvidersOnce().first().modelId)
+
+            // Edit in-place preserves same ID and count = 1
+            dao.upsertProvider(saved.copy(modelId = "gemini-2.0-flash"))
+            val afterEdit = dao.getAllProvidersOnce()
+            assertEquals(1, afterEdit.size)
+            assertEquals("prov_1", afterEdit.first().id)
+            assertEquals("gemini-2.0-flash", afterEdit.first().modelId)
+        } finally {
+            db.close()
+        }
+    }
 }
