@@ -25,12 +25,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -132,12 +134,14 @@ class SpeechSessionController(private val context: Context) {
     private var pcmRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var recordJob: Job? = null
+    private var watchdogJob: Job? = null
     private var pcmBufferStream: ByteArrayOutputStream? = null
     private var manualRecordingActive = false
     private var vadListeningActive = false
     private var activeUseFgs = false
     private var focusRequest: AudioFocusRequest? = null
     private var liveVoiceClient: GeminiLiveVoiceClient? = null
+    internal var watchdogTimeoutMs: Long = WATCHDOG_TIMEOUT_MS
 
     @Volatile
     private var playbackCancelled = false
@@ -224,11 +228,41 @@ class SpeechSessionController(private val context: Context) {
         return l.contains("native-audio") || l.contains("live") || l.contains("realtime") || l.contains("tts") || l.contains("audio")
     }
 
+    internal fun cancelWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+    }
+
+    private fun scheduleWatchdog(expectedState: SessionVisualState) {
+        cancelWatchdog()
+        if (expectedState != SessionVisualState.TRANSCRIBING && expectedState != SessionVisualState.THINKING) return
+        val timeout = watchdogTimeoutMs.coerceAtLeast(100L)
+        watchdogJob = scope.launch {
+            delay(timeout)
+            mainHandler.post {
+                if (_state.value == expectedState) {
+                    recoverFromStalledState(expectedState)
+                }
+            }
+        }
+    }
+
+    internal fun recoverFromStalledState(stalledState: SessionVisualState) {
+        cancelWatchdog()
+        stopPcmCaptureInternal()
+        _ttsProgress.value = null
+        _audioLevel.value = 0f
+        _lastError.value = "${stalledState.statusPill} timed out — tap reactor to retry."
+        _state.value = SessionVisualState.IDLE
+        notifyStatusIfRunning("Ready")
+    }
+
     /**
      * Fatal error latch: transitions ONCE to ERROR, stops listening/recording/playback,
      * and never silently substitutes Android system TTS or loops endlessly.
      */
     internal fun latchFatalVoiceError(message: String, showActionBanner: Boolean = false) {
+        cancelWatchdog()
         stopPcmCaptureInternal()
         stopAudioPlayback()
         _audioLevel.value = 0f
@@ -246,6 +280,7 @@ class SpeechSessionController(private val context: Context) {
         if (newState == SessionVisualState.IDLE || newState == SessionVisualState.PAUSED || newState == SessionVisualState.ENDED) {
             _audioLevel.value = 0f
         }
+        scheduleWatchdog(newState)
     }
 
     fun toggleMute() {
@@ -269,6 +304,7 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun pauseSession() {
+        cancelWatchdog()
         stopPcmCaptureInternal()
         stopAudioPlayback()
         _state.value = SessionVisualState.PAUSED
@@ -277,6 +313,7 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun endSession(stopService: Boolean = true) {
+        cancelWatchdog()
         playbackCancelled = true
         liveVoiceClient?.stop()
         stopPcmCaptureInternal()
@@ -431,17 +468,24 @@ class SpeechSessionController(private val context: Context) {
                 _audioLevel.value = 0f
                 _state.value = SessionVisualState.TRANSCRIBING
                 _ttsProgress.value = "Transcribing via ${provider.name}..."
+                scheduleWatchdog(SessionVisualState.TRANSCRIBING)
                 notifyStatusIfRunning("Transcribing...")
             }
-            val (ok, transcript) = transcribeAudioWithProvider(provider, apiKey, wavFile, languageTag)
+            val timedResult = withTimeoutOrNull(watchdogTimeoutMs) {
+                transcribeAudioWithProvider(provider, apiKey, wavFile, languageTag)
+            }
             mainHandler.post {
+                cancelWatchdog()
                 _ttsProgress.value = null
-                if (ok && transcript.isNotBlank()) {
-                    _partialTranscript.value = transcript
+                if (timedResult == null) {
+                    runCatching { wavFile.delete() }
+                    recoverFromStalledState(SessionVisualState.TRANSCRIBING)
+                } else if (timedResult.first && timedResult.second.isNotBlank()) {
+                    _partialTranscript.value = timedResult.second
                     _state.value = SessionVisualState.UNDERSTANDING
-                    onResult(transcript)
+                    onResult(timedResult.second)
                 } else {
-                    latchFatalVoiceError(transcript, showActionBanner = true)
+                    latchFatalVoiceError(timedResult.second, showActionBanner = true)
                 }
             }
         }
@@ -527,6 +571,7 @@ class SpeechSessionController(private val context: Context) {
         stopPcmCaptureInternal()
         if (_state.value == SessionVisualState.LISTENING) {
             _state.value = SessionVisualState.TRANSCRIBING
+            scheduleWatchdog(SessionVisualState.TRANSCRIBING)
         }
         if (pcmBytes.size < 3200) return null // < 0.1s
         return writeWavFile(pcmBytes, SAMPLE_RATE_IN)
@@ -704,6 +749,7 @@ class SpeechSessionController(private val context: Context) {
         }
         runCatching { audioFile.delete() }
         mainHandler.post {
+            cancelWatchdog()
             if (result.first) {
                 _partialTranscript.value = result.second
                 _state.value = SessionVisualState.IDLE
@@ -1196,6 +1242,7 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun stopSpeaking() {
+        cancelWatchdog()
         playbackCancelled = true
         mainHandler.post {
             liveVoiceClient?.bargeInInterrupt()
@@ -1209,6 +1256,7 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun interrupt() {
+        cancelWatchdog()
         playbackCancelled = true
         mainHandler.post {
             liveVoiceClient?.bargeInInterrupt()
@@ -1221,6 +1269,7 @@ class SpeechSessionController(private val context: Context) {
     }
 
     fun release() {
+        cancelWatchdog()
         playbackCancelled = true
         mainHandler.post {
             liveVoiceClient?.stop()
@@ -1269,5 +1318,6 @@ class SpeechSessionController(private val context: Context) {
 
     companion object {
         const val SAMPLE_RATE_IN = 16000
+        const val WATCHDOG_TIMEOUT_MS = 12_000L
     }
 }

@@ -12,6 +12,7 @@ sealed class NluIntent {
     data class AppAutomation(val appQuery: String, val goal: String, val rawCommand: String) : NluIntent()
     data class SendMessage(val appQuery: String, val contactName: String, val messageText: String) : NluIntent()
     data class CallContact(val contactName: String) : NluIntent()
+    data class AiCallRequest(val contactName: String, val instruction: String, val rawCommand: String) : NluIntent()
     data class ToggleTorch(val enable: Boolean) : NluIntent()
     data class AdjustVolume(val direction: VolumeDirection) : NluIntent()
     data class OpenSystemSetting(val target: String) : NluIntent()
@@ -173,6 +174,13 @@ object MultilingualNlu {
         Regex("^([^\\s,]+)\\s+(?:ko|को)\\s+(.+?)\\s+(?:par|pe|per|mein|me|पर|में|पे)\\s+(.+?)\\s+(?:message|massege|massge|mesage|maseg|msg|text|sms|bhejo|bhejiye|karo|send|मैसेज|मेसेज|संदेश|भेजो|भेजिये|करो)(?:\\s+(?:karo|bhejo|bhejiye|kar\\s+do|bhej\\s+do|करो|भेजो|भेजिये|कर\\s+दो|भेज\\s+दो))?$", RegexOption.IGNORE_CASE),
         // 4: "whatsapp open karke Vinay ko hello bhejo" (no explicit "message" word)
         Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|khol\\s*kar|kholke|ओपन\\s+करके|खोल\\s*कर|खोलकर|par|pe|per|mein|me|on|in|पर|में|पे)\\s+([^\\s,]+)\\s+(?:ko|to|को)\\s+(.+?)\\s+(?:bhejo|bhejiye|bhej\\s+do|send\\s+karo|भेजो|भेजिये|भेज\\s+दो)$", RegexOption.IGNORE_CASE)
+    )
+
+    private val aiCallRequestRegex = listOf(
+        // "Vinay ko call karo aur pucho wo kab aayega" / "Papa ko call karke batao main 10 minute mein aa raha hun"
+        Regex("^([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{0,28})\\s+(?:ko|को)\\s+(?:call|phone|कॉल|फोन)\\s+(?:karo|karke|kar\\s+ke|lagao|laga\\s+ke|lagake|करो|करके|लगाओ|लगाकर)\\s*(?:aur|and|then|to|कि|और)?\\s*(.+)$", RegexOption.IGNORE_CASE),
+        // "call Vinay and ask when he is coming" / "phone Papa to tell him I will be late"
+        Regex("^(?:call|dial|phone|कॉल|फोन)\\s+([A-Za-z\\u0900-\\u097F][A-Za-z0-9\\u0900-\\u097F ]{0,28})\\s+(?:and|aur|to|karke|then|और|करके)\\s+(.+)$", RegexOption.IGNORE_CASE)
     )
 
     private val callContactRegex = listOf(
@@ -454,6 +462,20 @@ object MultilingualNlu {
             }
         }
 
+        // 11c-0. Compound AI Call Assistant Intent (e.g. "Vinay ko call karo aur pucho wo kab aayega")
+        for (regex in aiCallRequestRegex) {
+            val m = regex.find(text)
+            if (m != null) {
+                val contact = stripFillerParticles(m.groupValues[1])
+                val instruction = m.groupValues[2].trim().trimEnd('.', '?', '!', '।')
+                    .replace(Regex("^(?:aur|and|then|कि|और)\\s+", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                if (contact.isNotEmpty() && !contact.equals("me", ignoreCase = true) && instruction.length >= 3) {
+                    return NluIntent.AiCallRequest(contact, instruction, text)
+                }
+            }
+        }
+
         // 11c. Call Contact Intent
         for (regex in callContactRegex) {
             val m = regex.find(text)
@@ -525,7 +547,7 @@ object MultilingualNlu {
                             inAppNavActionRegex.containsMatchIn(actionPart) ||
                             (normalizedTarget == "youtube" && !explicitYoutubeMediaRegex.containsMatchIn(rawTarget))
                         )
-                    return if (shouldAutomate && actionPart != null) {
+                    return if (shouldAutomate) {
                         NluIntent.AppAutomation(normalizedTarget, cleanAutomationGoal(actionPart), text)
                     } else {
                         NluIntent.OpenApp(normalizedTarget, actionPart)

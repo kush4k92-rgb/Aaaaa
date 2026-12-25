@@ -61,6 +61,10 @@ fun JarvisNavGraph(
     val isSpeakerOn by chatVm.isSpeakerOn.collectAsStateWithLifecycle()
     val pendingLaunch by chatVm.pendingLaunch.collectAsStateWithLifecycle()
     val pendingSend by chatVm.pendingSend.collectAsStateWithLifecycle()
+    val pendingCall by chatVm.pendingCall.collectAsStateWithLifecycle()
+    val aiCallState by chatVm.aiCallState.collectAsStateWithLifecycle()
+    val activeCallLabel by chatVm.activeCallLabel.collectAsStateWithLifecycle()
+    val isCallAiMuted by chatVm.isCallAiMuted.collectAsStateWithLifecycle()
     val pendingAttachment by chatVm.pendingAttachment.collectAsStateWithLifecycle()
 
     val projects by workspaceVm.projects.collectAsStateWithLifecycle()
@@ -136,6 +140,10 @@ fun JarvisNavGraph(
                 isSpeakerOn = isSpeakerOn,
                 pendingLaunch = pendingLaunch,
                 pendingSend = pendingSend,
+                pendingCall = pendingCall,
+                aiCallState = aiCallState,
+                activeCallLabel = activeCallLabel,
+                isCallAiMuted = isCallAiMuted,
                 pendingAttachment = pendingAttachment,
                 onSend = { chatVm.submitUserInput(it, sourceMode = "TEXT") },
                 onToggleVoice = onTriggerVoice,
@@ -150,6 +158,11 @@ fun JarvisNavGraph(
                 onDismissPendingLaunch = { chatVm.dismissPendingLaunch() },
                 onConfirmPendingSend = { chatVm.confirmPendingSend() },
                 onDismissPendingSend = { chatVm.dismissPendingSend() },
+                onConfirmPendingCall = { chatVm.confirmPendingCall() },
+                onDismissPendingCall = { chatVm.dismissPendingCall() },
+                onToggleCallAiMute = { chatVm.toggleCallAiMute() },
+                onTakeOverCall = { chatVm.takeOverActiveCall() },
+                onEndActiveCall = { chatVm.endActiveCall() },
                 onContinueTruncated = { chatVm.continueLastAssistantMessage() },
                 onDisableLocalOnly = { chatVm.disableLocalOnly() },
                 onAutoVerifyVoiceModel = {

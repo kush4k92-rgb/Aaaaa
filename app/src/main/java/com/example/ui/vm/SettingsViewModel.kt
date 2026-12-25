@@ -154,38 +154,56 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
             val normalizedModel = aiClient.normalizeModelId(modelId, effectiveProtocol)
             val allExisting = dao.getAllProvidersOnce()
-            val matchedExisting = existingId?.let { id -> allExisting.firstOrNull { it.id == id } }
-                ?: allExisting.firstOrNull { it.tabType == tabType && it.vendor.equals(vendor, ignoreCase = true) }
+            val matchedExisting = if (!existingId.isNullOrBlank()) {
+                allExisting.firstOrNull { it.id == existingId }
+            } else {
+                allExisting.firstOrNull { it.tabType == tabType && it.vendor.equals(vendor, ignoreCase = true) }
+            }
             val id = matchedExisting?.id ?: UUID.randomUUID().toString()
             val alias = matchedExisting?.keyAlias?.ifBlank { "provider_key_$id" } ?: "provider_key_$id"
-            val hadKey = vault.hasSecret(alias)
+            val hadKey = (matchedExisting?.hasApiKey == true) || vault.hasSecret(alias)
             var hasKey = hadKey
             val cleanTypedKey = apiKeyPlaintext.trim()
             if (cleanTypedKey.isNotBlank()) {
                 hasKey = vault.storeSecret(alias, cleanTypedKey)
             }
-            if (makeDefault || allExisting.isEmpty()) {
+            val makeProfileDefault = makeDefault || allExisting.isEmpty()
+            if (makeProfileDefault) {
                 dao.clearDefaultProvider()
             }
             val effectiveFree = isFreeModel || aiClient.isFreeCandidate(normalizedModel, normalizedUrl)
-            dao.upsertProvider(
-                ProviderProfileEntity(
-                    id = id,
-                    name = name.trim().ifEmpty { vendor },
-                    tabType = tabType,
-                    vendor = vendor,
-                    baseUrl = normalizedUrl,
-                    protocol = effectiveProtocol,
-                    modelId = normalizedModel,
-                    isFreeModel = effectiveFree,
-                    isDefault = makeDefault || allExisting.isEmpty(),
-                    keyAlias = alias,
-                    hasApiKey = hasKey,
-                    updatedAt = System.currentTimeMillis()
-                )
+            val savedEntity = ProviderProfileEntity(
+                id = id,
+                name = name.trim().ifEmpty { matchedExisting?.name?.ifBlank { vendor } ?: vendor },
+                tabType = tabType,
+                vendor = vendor,
+                baseUrl = normalizedUrl,
+                protocol = effectiveProtocol,
+                modelId = normalizedModel,
+                isFreeModel = effectiveFree,
+                isDefault = makeProfileDefault,
+                keyAlias = alias,
+                hasApiKey = hasKey,
+                updatedAt = System.currentTimeMillis()
             )
-            _settingsToast.value = "Saved \"$vendor\". Verifying models..."
+            dao.upsertProvider(savedEntity)
+            if (normalizedModel.isNotBlank()) {
+                settingsStore.update { cur ->
+                    cur.copy(chatModelId = normalizedModel, chatModelFree = effectiveFree)
+                }
+            }
             val effectiveKey = cleanTypedKey.ifBlank { vault.readSecret(alias).orEmpty() }
+            speechController.updateActiveVoiceConfig(
+                provider = savedEntity,
+                apiKey = effectiveKey.ifBlank { null },
+                voiceModelId = settings.value.voiceLiveModelId,
+                verified = settings.value.voiceModelVerified
+            )
+            _settingsToast.value = if (matchedExisting != null) {
+                "Updated \"${savedEntity.vendor}\". Verifying models..."
+            } else {
+                "Saved \"${savedEntity.vendor}\". Verifying models..."
+            }
             runAutoVerify(
                 providerId = id,
                 baseUrl = normalizedUrl,
@@ -300,7 +318,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     imageModelFree = report.image.verified && report.image.isFree,
                     videoModelFree = report.video.verified && report.video.isFree,
                     discoveredModelsCsv = if (report.discoveredModels.isNotEmpty()) {
-                        report.discoveredModels.take(120).joinToString(",")
+                        report.discoveredModels.take(300).joinToString(",")
                     } else cur.discoveredModelsCsv,
                     lastModelVerifyAt = System.currentTimeMillis()
                 )
@@ -343,13 +361,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     else -> cur
                 }
             }
-            if (slot == "chat") {
-                val active = dao.getAllProvidersOnce().let { list ->
-                    list.firstOrNull { it.isDefault } ?: list.firstOrNull()
-                }
-                if (active != null) {
-                    dao.upsertProvider(active.copy(modelId = clean, updatedAt = System.currentTimeMillis()))
-                }
+            val active = dao.getAllProvidersOnce().let { list ->
+                list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+            }
+            if (slot == "chat" && active != null) {
+                dao.upsertProvider(active.copy(modelId = clean, updatedAt = System.currentTimeMillis()))
+            }
+            if (slot == "voice") {
+                val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+                speechController.updateActiveVoiceConfig(
+                    provider = active,
+                    apiKey = key,
+                    voiceModelId = clean,
+                    verified = true
+                )
             }
         }
     }
@@ -391,7 +416,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val classified = aiClient.classifyModels(res.models, effectiveProtocol, normalizedUrl)
             settingsStore.update { cur ->
                 cur.copy(
-                    discoveredModelsCsv = res.models.take(120).joinToString(","),
+                    discoveredModelsCsv = res.models.take(300).joinToString(","),
                     chatModelId = cur.chatModelId.ifBlank { classified.chatCandidates.firstOrNull().orEmpty() },
                     voiceLiveModelId = if (cur.voiceModelVerified) cur.voiceLiveModelId else classified.voiceCandidates.firstOrNull().orEmpty().ifBlank { cur.voiceLiveModelId },
                     imageModelId = if (cur.imageModelVerified) cur.imageModelId else classified.imageCandidates.firstOrNull().orEmpty().ifBlank { cur.imageModelId },
@@ -559,6 +584,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val hasCamPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val hasContactsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
         val hasPhonePerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        val hasPhoneStatePerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
         val hasSmsPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
         val hasA11y = com.example.service.JarvisAccessibilityService.isEnabledInSettings(context)
         val hasOverlay = android.provider.Settings.canDrawOverlays(context)
@@ -602,14 +628,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 actionKey = "contacts"
             ),
             CapabilityStatusItem(
-                title = "Phone & SMS",
+                title = "Phone, Call State & SMS",
                 detail = when {
-                    hasPhonePerm && hasSmsPerm -> "Granted — direct calls & SMS sending ready"
-                    hasPhonePerm -> "Phone granted • SMS not granted (falls back to Messages app)"
+                    hasPhonePerm && hasPhoneStatePerm && hasSmsPerm -> "Granted — direct calls, AI call assistant & SMS ready"
+                    hasPhonePerm && hasPhoneStatePerm -> "Calls & AI call assistant ready • SMS not granted"
+                    hasPhonePerm -> "Phone granted • Grant Call State for AI Call Assistant"
                     hasSmsPerm -> "SMS granted • Phone not granted (falls back to Dialer)"
                     else -> "Not Granted — calls/SMS safely open system Dialer/Messages"
                 },
-                state = if (hasPhonePerm && hasSmsPerm) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
+                state = if (hasPhonePerm && hasPhoneStatePerm && hasSmsPerm) CapabilityState.READY else CapabilityState.PERMISSION_NEEDED,
                 actionKey = "phone_sms"
             ),
             CapabilityStatusItem(

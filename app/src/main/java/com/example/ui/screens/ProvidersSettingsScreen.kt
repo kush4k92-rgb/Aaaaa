@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,24 +27,30 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,6 +67,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,6 +81,45 @@ import com.example.ui.components.JarvisCard
 import com.example.ui.theme.JarvisTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * Shared model grouping helper so ALL fetched API models appear in searchable slot pickers,
+ * organized into Recommended / Verified at the top and All Available Models below.
+ */
+object ProviderModelPickerHelper {
+    fun buildGroupedModels(
+        allFetchedModels: List<String>,
+        selectedModel: String,
+        verified: Boolean,
+        slotKey: String
+    ): Pair<List<String>, List<String>> {
+        val cleanSelected = stripModelsPrefix(selectedModel)
+        val combined = buildList {
+            if (cleanSelected.isNotBlank()) add(cleanSelected)
+            addAll(allFetchedModels.map { stripModelsPrefix(it) })
+        }.filter { it.isNotBlank() }.distinct()
+
+        val recommended = combined.filter { m ->
+            (verified && m == cleanSelected) || when (slotKey) {
+                "voice" -> isVoiceSlotModel(m)
+                "image" -> isImageSlotModel(m)
+                "video" -> isVideoSlotModel(m)
+                else -> isChatSlotModel(m)
+            }
+        }
+        val recommendedSet = recommended.toSet()
+        val others = combined.filterNot { it in recommendedSet }.sorted()
+        return recommended to others
+    }
+}
+
+private data class ActiveModelSheet(
+    val slotKey: String,
+    val title: String,
+    val selectedModel: String,
+    val verified: Boolean,
+    val onSelect: (String) -> Unit
+)
 
 @Composable
 fun ProvidersSettingsScreen(
@@ -98,6 +146,7 @@ fun ProvidersSettingsScreen(
 ) {
     val colors = JarvisTheme.colors
     val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
     val defaultProvider = remember(providers) { providers.firstOrNull { it.isDefault } ?: providers.firstOrNull() }
 
     var formTab by remember { mutableIntStateOf(if (defaultProvider?.tabType == "CUSTOM") 1 else 0) }
@@ -127,16 +176,17 @@ fun ProvidersSettingsScreen(
     }
     var apiKey by remember { mutableStateOf("") }
     var editingProfileId by remember { mutableStateOf<String?>(null) }
+    var editingProfileLabel by remember { mutableStateOf("") }
     var editingProfileHasKey by remember { mutableStateOf(false) }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var statusText by remember { mutableStateOf("") }
     var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var lastAutoFetchKey by remember { mutableStateOf("") }
+    var activeModelSheet by remember { mutableStateOf<ActiveModelSheet?>(null) }
 
-    // Keep Model ID in sync after Auto-Verify updates chatModelId
     LaunchedEffect(settings.chatModelId) {
-        if (settings.chatModelId.isNotBlank() && isChatSlotModel(settings.chatModelId)) {
+        if (editingProfileId == null && settings.chatModelId.isNotBlank() && isChatSlotModel(settings.chatModelId)) {
             modelId = settings.chatModelId
         }
     }
@@ -146,20 +196,7 @@ fun ProvidersSettingsScreen(
         val fresh = discoveredModels.map { stripModelsPrefix(it) }.filter { it.isNotBlank() }
         (fresh + persisted).distinct().sorted()
     }
-    val chatOptions = remember(allKnownModels) {
-        allKnownModels.filter { isChatSlotModel(it) }
-    }
-    val voiceOptions = remember(allKnownModels) {
-        allKnownModels.filter { isVoiceSlotModel(it) }
-    }
-    val imageOptions = remember(allKnownModels) {
-        allKnownModels.filter { isImageSlotModel(it) }
-    }
-    val videoOptions = remember(allKnownModels) {
-        allKnownModels.filter { isVideoSlotModel(it) }
-    }
 
-    // Automatically fetch live models cleanly when user enters/pastes an API key
     LaunchedEffect(apiKey, baseUrl, protocol) {
         val trimmed = apiKey.trim()
         if (trimmed.length >= 16 && !settings.localOnly && trimmed != lastAutoFetchKey) {
@@ -174,7 +211,7 @@ fun ProvidersSettingsScreen(
                     if (res.ok && res.models.isNotEmpty()) {
                         discoveredModels = res.models.map { stripModelsPrefix(it) }.distinct()
                         val firstChat = discoveredModels.firstOrNull { isChatSlotModel(it) } ?: discoveredModels.first()
-                        if (modelId.isBlank() || !isChatSlotModel(modelId)) {
+                        if (modelId.isBlank()) {
                             modelId = firstChat
                         }
                         statusText = "Fetched ${discoveredModels.size} live models."
@@ -193,7 +230,7 @@ fun ProvidersSettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
     ) {
         SubScreenHeader("AI Providers", "Encrypted via Android Keystore", onBack)
 
@@ -203,7 +240,6 @@ fun ProvidersSettingsScreen(
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Compact Local Only warning (only shown when ON)
             AnimatedVisibility(visible = settings.localOnly) {
                 Row(
                     modifier = Modifier
@@ -234,7 +270,7 @@ fun ProvidersSettingsScreen(
                 }
             }
 
-            // CARD 1: Router & Mode (ultra-compact dropdown + 2 switches)
+            // CARD 1: Router & Mode
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -277,27 +313,44 @@ fun ProvidersSettingsScreen(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (editingProfileId != null) "Edit Provider ($selectedVendor)" else "Add / Configure Provider",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (editingProfileId != null) {
+                    AnimatedVisibility(visible = editingProfileId != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.accent.copy(alpha = 0.12f))
+                                .border(1.dp, colors.accent.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("editing_provider_banner"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.Edit,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Editing: ${editingProfileLabel.ifBlank { selectedVendor }}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             Text(
                                 text = "Cancel",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.accent,
-                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.Bold,
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
+                                    .testTag("cancel_edit_provider_btn")
                                     .clickable {
                                         editingProfileId = null
+                                        editingProfileLabel = ""
                                         editingProfileHasKey = false
                                         apiKey = ""
                                         statusText = ""
@@ -307,7 +360,14 @@ fun ProvidersSettingsScreen(
                         }
                     }
 
-                    // Direct API / Custom API tabs with crisp cyan underline
+                    Text(
+                        text = if (editingProfileId != null) "Update Provider" else "Add / Configure Provider",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    // Direct API / Custom API tabs
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Row(modifier = Modifier.fillMaxWidth()) {
                             listOf(0 to "Direct API", 1 to "Custom API").forEach { (idx, label) ->
@@ -323,7 +383,7 @@ fun ProvidersSettingsScreen(
                                                 val preset = ProviderPresets.byVendor(selectedVendor)
                                                 baseUrl = preset.baseUrl
                                                 protocol = preset.protocol
-                                                if (modelId.isBlank() || !isChatSlotModel(modelId)) {
+                                                if (modelId.isBlank()) {
                                                     modelId = preset.defaultModel
                                                 }
                                             } else {
@@ -353,7 +413,6 @@ fun ProvidersSettingsScreen(
                     }
 
                     if (formTab == 0) {
-                        // Direct API: slim Provider dropdown only (no Base URL, Profile Name, or Free toggle)
                         CompactDropdownRow(
                             labelText = "Provider: $selectedVendor",
                             options = ProviderPresets.directVendors.map { it.vendor to it.vendor },
@@ -372,7 +431,6 @@ fun ProvidersSettingsScreen(
                             }
                         )
                     } else {
-                        // Custom API: slim Protocol dropdown + Base URL input
                         val protoLabel = when (protocol) {
                             "gemini" -> "Gemini REST"
                             "anthropic" -> "Anthropic"
@@ -404,19 +462,14 @@ fun ProvidersSettingsScreen(
                         )
                     }
 
-                    // Slim API Key input with lock icon
                     SlimInputField(
                         value = apiKey,
                         onValueChange = {
                             onCancelDiscovery()
                             apiKey = it
                         },
-                        placeholder = if ((editingProfileId != null && editingProfileHasKey) || (formTab == 0 && defaultProvider?.hasApiKey == true)) {
-                            if (apiKey.isBlank()) {
-                                "Saved key encrypted • type to replace"
-                            } else {
-                                "API Key (encrypted locally)"
-                            }
+                        placeholder = if ((editingProfileId != null && editingProfileHasKey) || (editingProfileId == null && formTab == 0 && defaultProvider?.hasApiKey == true)) {
+                            "Leave blank to keep encrypted key"
                         } else if (formTab == 0) {
                             "API Key (encrypted locally)"
                         } else {
@@ -428,27 +481,62 @@ fun ProvidersSettingsScreen(
                         testTag = "provider_api_key_input"
                     )
 
-                    // Slim Model ID dropdown + inline Refresh icon button
+                    // Slim Model ID searchable picker trigger + inline Refresh icon button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(modifier = Modifier.weight(1f)) {
-                            val displayModel = stripModelsPrefix(modelId).ifBlank { "Select model" }
-                            CompactDropdownRow(
-                                labelText = "Model ID: $displayModel",
-                                options = chatOptions.map { it to it }.ifEmpty {
-                                    listOf(displayModel to displayModel)
-                                },
-                                selectedKey = stripModelsPrefix(modelId),
-                                testTag = "provider_model_dropdown",
-                                onSelect = { picked ->
-                                    modelId = stripModelsPrefix(picked)
-                                    onSelectCapabilitySlot("chat", modelId)
+                        val displayModel = stripModelsPrefix(modelId).ifBlank { "Select model" }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.background.copy(alpha = 0.55f))
+                                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                                .testTag("provider_model_dropdown")
+                                .clickable {
+                                    activeModelSheet = ActiveModelSheet(
+                                        slotKey = "chat",
+                                        title = "Select Model ID (${allKnownModels.size} fetched)",
+                                        selectedModel = modelId,
+                                        verified = settings.chatModelVerified,
+                                        onSelect = { picked ->
+                                            val clean = stripModelsPrefix(picked)
+                                            modelId = clean
+                                            onSelectCapabilitySlot("chat", clean)
+                                        }
+                                    )
                                 }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = "Model ID",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = colors.textSecondary,
+                                maxLines = 1
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = displayModel,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    Icons.Rounded.ArrowDropDown,
+                                    contentDescription = "Choose Model ID",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
+
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -462,7 +550,7 @@ fun ProvidersSettingsScreen(
                                         if (!r.cancelledAsStale) {
                                             if (r.ok && r.models.isNotEmpty()) {
                                                 discoveredModels = r.models.map { stripModelsPrefix(it) }.distinct()
-                                                if (modelId.isBlank() || !isChatSlotModel(modelId)) {
+                                                if (modelId.isBlank()) {
                                                     modelId = discoveredModels.firstOrNull { isChatSlotModel(it) }
                                                         ?: discoveredModels.first()
                                                 }
@@ -480,7 +568,7 @@ fun ProvidersSettingsScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(44.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(colors.raised)
                                     .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
@@ -504,7 +592,6 @@ fun ProvidersSettingsScreen(
                         }
                     }
 
-                    // Compact status / error feedback
                     if (statusText.isNotBlank()) {
                         Text(
                             text = statusText,
@@ -516,7 +603,6 @@ fun ProvidersSettingsScreen(
                         )
                     }
 
-                    // Single 2-button row: Test & Verify + Save Provider
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -593,9 +679,11 @@ fun ProvidersSettingsScreen(
                                 val cleanModel = stripModelsPrefix(modelId)
                                 val effectiveVendor = if (formTab == 0) selectedVendor else "Custom"
                                 val wasEditing = editingProfileId != null
+                                val targetId = editingProfileId
+                                val targetName = if (wasEditing && editingProfileLabel.isNotBlank()) editingProfileLabel else effectiveVendor
                                 onSaveProvider(
-                                    editingProfileId,
-                                    effectiveVendor,
+                                    targetId,
+                                    targetName,
                                     if (formTab == 0) "DIRECT" else "CUSTOM",
                                     effectiveVendor,
                                     baseUrl,
@@ -605,9 +693,10 @@ fun ProvidersSettingsScreen(
                                     apiKey,
                                     true
                                 )
-                                statusText = if (wasEditing) "Updating $effectiveVendor & verifying slots..." else "Saving $effectiveVendor & verifying slots..."
+                                statusText = if (wasEditing) "Updating $targetName & verifying slots..." else "Saving $effectiveVendor & verifying slots..."
                                 statusIsError = false
                                 editingProfileId = null
+                                editingProfileLabel = ""
                                 editingProfileHasKey = false
                                 apiKey = ""
                             },
@@ -635,7 +724,7 @@ fun ProvidersSettingsScreen(
                 }
             }
 
-            // CARD 3: Model Capability Slots (4 thin single-line auto-saving dropdown rows)
+            // CARD 3: Model Capability Slots (2-row layout so model names NEVER clip!)
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -645,13 +734,19 @@ fun ProvidersSettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            "Model Capability Slots",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Model Capability Slots",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "${allKnownModels.size} model(s) loaded • tap any slot to search all",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                        }
                         Surface(
                             onClick = onReVerifyAllModels,
                             enabled = !isVerifyingModels && !busy,
@@ -700,59 +795,91 @@ fun ProvidersSettingsScreen(
                         }
                     }
 
-                    CapabilitySlotDropdownRow(
+                    CapabilitySlotTwoRowCard(
                         slotLabel = "Chat / Vision",
                         selectedModel = settings.chatModelId.ifBlank { modelId },
                         verified = settings.chatModelVerified,
                         isFree = settings.chatModelFree,
-                        options = chatOptions,
+                        hasFetchedModels = allKnownModels.isNotEmpty(),
                         testTag = "slot_chat_model_input",
-                        onSelect = { picked ->
-                            val clean = stripModelsPrefix(picked)
-                            modelId = clean
-                            onSelectCapabilitySlot("chat", clean)
+                        onClick = {
+                            activeModelSheet = ActiveModelSheet(
+                                slotKey = "chat",
+                                title = "Chat / Vision Model",
+                                selectedModel = settings.chatModelId.ifBlank { modelId },
+                                verified = settings.chatModelVerified,
+                                onSelect = { picked ->
+                                    val clean = stripModelsPrefix(picked)
+                                    modelId = clean
+                                    onSelectCapabilitySlot("chat", clean)
+                                }
+                            )
                         }
                     )
 
-                    CapabilitySlotDropdownRow(
+                    CapabilitySlotTwoRowCard(
                         slotLabel = "Voice / Live",
                         selectedModel = settings.voiceLiveModelId,
                         verified = settings.voiceModelVerified,
                         isFree = settings.voiceModelFree,
-                        options = voiceOptions,
+                        hasFetchedModels = allKnownModels.isNotEmpty(),
                         testTag = "slot_voice_model_input",
-                        onSelect = { picked ->
-                            onSelectCapabilitySlot("voice", stripModelsPrefix(picked))
+                        onClick = {
+                            activeModelSheet = ActiveModelSheet(
+                                slotKey = "voice",
+                                title = "Voice / Live Model",
+                                selectedModel = settings.voiceLiveModelId,
+                                verified = settings.voiceModelVerified,
+                                onSelect = { picked ->
+                                    onSelectCapabilitySlot("voice", stripModelsPrefix(picked))
+                                }
+                            )
                         }
                     )
 
-                    CapabilitySlotDropdownRow(
+                    CapabilitySlotTwoRowCard(
                         slotLabel = "Image",
                         selectedModel = settings.imageModelId,
                         verified = settings.imageModelVerified,
                         isFree = settings.imageModelFree,
-                        options = imageOptions,
+                        hasFetchedModels = allKnownModels.isNotEmpty(),
                         testTag = "slot_image_model_input",
-                        onSelect = { picked ->
-                            onSelectCapabilitySlot("image", stripModelsPrefix(picked))
+                        onClick = {
+                            activeModelSheet = ActiveModelSheet(
+                                slotKey = "image",
+                                title = "Image Generation Model",
+                                selectedModel = settings.imageModelId,
+                                verified = settings.imageModelVerified,
+                                onSelect = { picked ->
+                                    onSelectCapabilitySlot("image", stripModelsPrefix(picked))
+                                }
+                            )
                         }
                     )
 
-                    CapabilitySlotDropdownRow(
+                    CapabilitySlotTwoRowCard(
                         slotLabel = "Video",
                         selectedModel = settings.videoModelId,
                         verified = settings.videoModelVerified,
                         isFree = settings.videoModelFree,
-                        options = videoOptions,
+                        hasFetchedModels = allKnownModels.isNotEmpty(),
                         testTag = "slot_video_model_input",
-                        onSelect = { picked ->
-                            onSelectCapabilitySlot("video", stripModelsPrefix(picked))
+                        onClick = {
+                            activeModelSheet = ActiveModelSheet(
+                                slotKey = "video",
+                                title = "Video Generation Model",
+                                selectedModel = settings.videoModelId,
+                                verified = settings.videoModelVerified,
+                                onSelect = { picked ->
+                                    onSelectCapabilitySlot("video", stripModelsPrefix(picked))
+                                }
+                            )
                         }
                     )
                 }
             }
 
-            // Ultra-compact Saved Profiles list at bottom only when user has profiles saved
+            // Saved Profiles list
             if (providers.isNotEmpty()) {
                 JarvisCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
@@ -784,7 +911,7 @@ fun ProvidersSettingsScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "${p.vendor} • ${stripModelsPrefix(p.modelId)}",
+                                    text = "${p.name.ifBlank { p.vendor }} • ${stripModelsPrefix(p.modelId)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (p.isDefault) colors.textPrimary else colors.textSecondary,
                                     maxLines = 1,
@@ -798,25 +925,27 @@ fun ProvidersSettingsScreen(
                                         .clickable {
                                             onCancelDiscovery()
                                             editingProfileId = p.id
+                                            editingProfileLabel = p.name.ifBlank { p.vendor }
                                             editingProfileHasKey = p.hasApiKey
                                             formTab = if (p.tabType == "CUSTOM") 1 else 0
-                                            selectedVendor = if (p.tabType == "DIRECT") p.vendor else selectedVendor
+                                            if (p.tabType == "DIRECT") {
+                                                selectedVendor = p.vendor
+                                            }
                                             baseUrl = p.baseUrl
                                             protocol = inferProtocol(p.baseUrl, p.protocol)
-                                            modelId = stripModelsPrefix(
-                                                settings.chatModelId.ifBlank { p.modelId }
-                                            )
+                                            modelId = stripModelsPrefix(p.modelId.ifBlank { settings.chatModelId })
                                             apiKey = ""
                                             lastAutoFetchKey = ""
-                                            statusText = "Editing ${p.vendor} — update fields & tap Update Provider."
+                                            statusText = "Editing ${p.name.ifBlank { p.vendor }} — leave key blank to keep saved encrypted key."
                                             statusIsError = false
+                                            scope.launch { scrollState.animateScrollTo(0) }
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         Icons.Rounded.Edit,
                                         contentDescription = "Edit provider",
-                                        tint = colors.accent.copy(alpha = 0.9f),
+                                        tint = colors.accent.copy(alpha = 0.95f),
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -827,6 +956,7 @@ fun ProvidersSettingsScreen(
                                         .clickable {
                                             if (editingProfileId == p.id) {
                                                 editingProfileId = null
+                                                editingProfileLabel = ""
                                                 editingProfileHasKey = false
                                                 apiKey = ""
                                             }
@@ -848,6 +978,369 @@ fun ProvidersSettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+        }
+    }
+
+    activeModelSheet?.let { sheet ->
+        ModelPickerBottomSheet(
+            title = sheet.title,
+            slotKey = sheet.slotKey,
+            allModels = allKnownModels,
+            selectedModel = sheet.selectedModel,
+            verified = sheet.verified,
+            onDismiss = { activeModelSheet = null },
+            onSelect = { picked ->
+                sheet.onSelect(picked)
+                activeModelSheet = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun CapabilitySlotTwoRowCard(
+    slotLabel: String,
+    selectedModel: String,
+    verified: Boolean,
+    isFree: Boolean,
+    hasFetchedModels: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val rawClean = stripModelsPrefix(selectedModel)
+    val displayValue = when {
+        rawClean.isNotBlank() -> rawClean
+        hasFetchedModels -> "Tap to select model"
+        else -> "Fetch models or enter API key"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.background.copy(alpha = 0.55f))
+            .border(1.dp, if (verified && rawClean.isNotBlank()) colors.success.copy(alpha = 0.4f) else colors.border, RoundedCornerShape(10.dp))
+            .testTag(testTag)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        // Tiny top sub-row: slot label + compact Free / Verified badges
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = slotLabel,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                color = colors.textSecondary,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+            if (isFree && rawClean.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(colors.accent.copy(alpha = 0.16f))
+                        .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(50))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = "Free",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                        color = colors.accent,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+            if (verified && rawClean.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(colors.success.copy(alpha = 0.18f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(colors.success)
+                    )
+                    Text(
+                        text = "Verified",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                        color = colors.success,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+        // Main row: full readable model name + chevron (ZERO clipping as "ge...")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = displayValue,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                color = if (rawClean.isBlank()) colors.textSecondary else colors.textPrimary,
+                fontWeight = if (rawClean.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                Icons.Rounded.ArrowDropDown,
+                contentDescription = "Select $slotLabel model",
+                tint = colors.accent,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModelPickerBottomSheet(
+    title: String,
+    slotKey: String,
+    allModels: List<String>,
+    selectedModel: String,
+    verified: Boolean,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var query by remember { mutableStateOf("") }
+    val cleanSelected = stripModelsPrefix(selectedModel)
+
+    val (recommendedAll, othersAll) = remember(allModels, cleanSelected, verified, slotKey) {
+        ProviderModelPickerHelper.buildGroupedModels(allModels, cleanSelected, verified, slotKey)
+    }
+
+    val filteredRec = remember(recommendedAll, query) {
+        if (query.isBlank()) recommendedAll else recommendedAll.filter { it.contains(query.trim(), ignoreCase = true) }
+    }
+    val filteredOthers = remember(othersAll, query) {
+        if (query.isBlank()) othersAll else othersAll.filter { it.contains(query.trim(), ignoreCase = true) }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface,
+        contentColor = colors.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 540.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "${filteredRec.size + filteredOthers.size} model(s) shown",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close model picker", tint = colors.textSecondary)
+                }
+            }
+
+            // Search bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.background)
+                    .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            "Search all fetched models...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
+                        cursorBrush = SolidColor(colors.accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("model_picker_search_input")
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Clear search",
+                        tint = colors.textSecondary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { query = "" }
+                    )
+                }
+            }
+
+            if (filteredRec.isEmpty() && filteredOthers.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (query.isNotBlank()) "No models match \"$query\"." else "No models fetched yet. Tap Refresh in Add / Configure Provider.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (filteredRec.isNotEmpty()) {
+                        item(key = "header_recommended") {
+                            Text(
+                                text = "Recommended / Verified (${filteredRec.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accent,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                            )
+                        }
+                        items(filteredRec, key = { "rec_$it" }) { opt ->
+                            ModelSheetRow(
+                                modelName = opt,
+                                isSelected = opt == cleanSelected,
+                                verified = verified && opt == cleanSelected,
+                                onClick = { onSelect(opt) }
+                            )
+                        }
+                    }
+                    if (filteredOthers.isNotEmpty()) {
+                        item(key = "header_all") {
+                            Text(
+                                text = "All Available Models (${filteredOthers.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)
+                            )
+                        }
+                        items(filteredOthers, key = { "all_$it" }) { opt ->
+                            ModelSheetRow(
+                                modelName = opt,
+                                isSelected = opt == cleanSelected,
+                                verified = verified && opt == cleanSelected,
+                                onClick = { onSelect(opt) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelSheetRow(
+    modelName: String,
+    isSelected: Boolean,
+    verified: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = JarvisTheme.colors
+    val looksFree = modelName.lowercase().let {
+        it.contains(":free") || it.contains("flash") || it.contains("free")
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isSelected) colors.accent.copy(alpha = 0.14f) else colors.raised.copy(alpha = 0.55f))
+            .border(
+                1.dp,
+                if (isSelected) colors.accent.copy(alpha = 0.7f) else colors.border.copy(alpha = 0.6f),
+                RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = modelName,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+            color = if (isSelected) colors.accent else colors.textPrimary,
+            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.weight(1f)
+        )
+        if (looksFree) {
+            Text(
+                text = "Free",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = colors.accent,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        if (verified) {
+            Text(
+                text = "Verified",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = colors.success,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        if (isSelected) {
+            Icon(
+                Icons.Rounded.Check,
+                contentDescription = "Selected",
+                tint = colors.accent,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }
@@ -914,154 +1407,6 @@ private fun CompactDropdownRow(
                     onClick = {
                         expanded = false
                         onSelect(key)
-                    }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CapabilitySlotDropdownRow(
-    slotLabel: String,
-    selectedModel: String,
-    verified: Boolean,
-    isFree: Boolean,
-    options: List<String>,
-    testTag: String,
-    onSelect: (String) -> Unit
-) {
-    val colors = JarvisTheme.colors
-    var expanded by remember { mutableStateOf(false) }
-    val rawClean = stripModelsPrefix(selectedModel)
-    val menuOptions = remember(options, rawClean, verified) {
-        val base = if (verified && rawClean.isNotBlank()) listOf(rawClean) + options else options
-        base.filter { it.isNotBlank() }.distinct()
-    }
-    val displayValue = when {
-        rawClean.isNotBlank() && (verified || menuOptions.contains(rawClean)) -> rawClean
-        menuOptions.isNotEmpty() -> "Select model"
-        else -> "No supported model on this API key"
-    }
-
-    Box(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 40.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(colors.background.copy(alpha = 0.55f))
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .testTag(testTag)
-                .clickable(enabled = menuOptions.isNotEmpty()) { expanded = true }
-                .padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = "$slotLabel: $displayValue",
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                color = if (displayValue.startsWith("No supported")) colors.textSecondary else colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            if (verified && rawClean.isNotBlank()) {
-                if (isFree) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(colors.accent.copy(alpha = 0.16f))
-                            .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(50))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "Free",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                            color = colors.accent,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(colors.success)
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(colors.success)
-                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = "Verified",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = colors.background,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-            Icon(
-                Icons.Rounded.ArrowDropDown,
-                contentDescription = "Pick $slotLabel model",
-                tint = colors.textSecondary,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .background(colors.raised)
-                .heightIn(max = 300.dp)
-        ) {
-            menuOptions.forEach { opt ->
-                val isSelected = opt == rawClean
-                val looksFree = opt.lowercase().let {
-                    it.contains(":free") || it.contains("flash") || it.contains("free")
-                }
-                DropdownMenuItem(
-                    text = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = opt,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (isSelected) colors.accent else colors.textPrimary,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (looksFree) {
-                                Text(
-                                    text = "Free",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                    color = colors.accent,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                            if (isSelected && verified) {
-                                Text(
-                                    text = "Verified",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                    color = colors.success,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(opt)
                     }
                 )
             }
@@ -1161,7 +1506,7 @@ private fun SlimInputField(
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
-                    visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+                    visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag(testTag)

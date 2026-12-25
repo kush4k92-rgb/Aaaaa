@@ -11,10 +11,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,9 +33,7 @@ import com.example.data.db.ProjectEntity
 import com.example.data.db.TaskEntity
 import com.example.data.prefs.JarvisSettings
 import com.example.ui.PendingAttachment
-import com.example.ui.components.HomeControlCard
 import com.example.ui.components.HomeInputBar
-import com.example.ui.components.HomeSummaryCards
 import com.example.ui.components.HomeTopBar
 import com.example.ui.components.ReactorHudCanvas
 import com.example.ui.components.ReactorStyle
@@ -46,8 +43,9 @@ import com.example.ui.components.TechnicalGridBackground
 import com.example.ui.theme.JarvisTheme
 
 /**
- * STRICTLY LOCKED Home Screen preserving the exact visual hierarchy:
- * Top Bar -> Hero Reactor + Status Pill + Helper -> Input Bar -> Control Card -> 2 Summary Cards.
+ * Ultra-clean minimalist Home Screen in Dark Navy (#080E1A) + Neon Cyan (#32DFF5):
+ * Top Bar -> Centered Hero Animated Reactor + Status Pill + Helper -> Anchored Unified Input Bar.
+ * Tools, Recent Projects, and Active Tasks live cleanly in Settings -> Tools and the Drawer.
  */
 @Composable
 fun HomeScreen(
@@ -74,7 +72,6 @@ fun HomeScreen(
 ) {
     val colors = JarvisTheme.colors
     var promptText by remember { mutableStateOf("") }
-    val scrollState = rememberScrollState()
     val context = LocalContext.current
 
     val attachmentLauncher = rememberLauncherForActivityResult(
@@ -118,9 +115,8 @@ fun HomeScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(scrollState)
                 .widthIn(max = 600.dp)
-                .align(Alignment.TopCenter),
+                .align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             HomeTopBar(
@@ -133,14 +129,16 @@ fun HomeScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (compact) 256.dp else 296.dp),
+                    .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
                 TechnicalGridBackground(modifier = Modifier.fillMaxSize())
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
                 ) {
                     ReactorHudCanvas(
                         state = sessionState,
@@ -152,61 +150,44 @@ fun HomeScreen(
                         contentDescriptionText = stringResource(R.string.cd_reactor),
                         onClick = onReactorTap,
                         modifier = Modifier
-                            .size(if (compact) 196.dp else 224.dp)
+                            .size(if (compact) 232.dp else 268.dp)
                             .testTag("home_reactor_button")
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     StatusPill(
                         label = statusLabel,
                         dotColor = statusDotColor,
                         onClick = onReactorTap,
                         modifier = Modifier.testTag("home_status_pill")
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     Text(
                         text = stringResource(R.string.home_helper),
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyLarge,
                         color = colors.textSecondary,
                         textAlign = TextAlign.Center
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(if (compact) 10.dp else 14.dp))
-
-            HomeInputBar(
-                promptText = promptText,
-                onPromptChange = { promptText = it },
-                pendingAttachment = pendingAttachment,
-                onAttachClick = { attachmentLauncher.launch(arrayOf("*/*")) },
-                onClearAttachment = { onAttachPicked(null) },
-                onSendClick = {
-                    onSendPrompt(promptText)
-                    promptText = ""
-                }
-            )
-
-            Spacer(modifier = Modifier.height(if (compact) 12.dp else 16.dp))
-
-            HomeControlCard(
-                compact = compact,
-                activeSkillsCount = activeSkillsCount,
-                onOpenToolsHub = onOpenToolsHub,
-                onOpenAiBrain = onOpenAiBrain,
-                onOpenSkills = onOpenSkills
-            )
-
-            Spacer(modifier = Modifier.height(if (compact) 10.dp else 14.dp))
-
-            HomeSummaryCards(
-                compact = compact,
-                projects = projects,
-                tasks = tasks,
-                onOpenProjects = onOpenProjects,
-                onOpenTasks = onOpenTasks
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = if (compact) 12.dp else 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                HomeInputBar(
+                    promptText = promptText,
+                    onPromptChange = { promptText = it },
+                    pendingAttachment = pendingAttachment,
+                    onAttachClick = { attachmentLauncher.launch(arrayOf("*/*")) },
+                    onClearAttachment = { onAttachPicked(null) },
+                    onSendClick = {
+                        onSendPrompt(promptText)
+                        promptText = ""
+                    }
+                )
+            }
         }
     }
 }

@@ -49,6 +49,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     private val deviceController = app.deviceController
     private val automationOrchestrator = app.automationOrchestrator
     val speechController = app.speechController
+    val callAssistantManager = app.callAssistantManager
     private val aiClient = app.aiClient
     private val toolRegistry = app.toolRegistry
 
@@ -59,18 +60,24 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _optimisticMessages = MutableStateFlow<List<ChatMessageEntity>>(emptyList())
+    private val _activeThreadOverride = MutableStateFlow<String?>(null)
+
+    private val effectiveThreadId = combine(
+        settings,
+        _activeThreadOverride
+    ) { s, overrideId ->
+        overrideId?.ifBlank { null } ?: s.activeThreadId.ifBlank { "default_thread" }
+    }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val roomMessages = settings
-        .map { it.activeThreadId.ifBlank { "default_thread" } }
+    private val roomMessages = effectiveThreadId
         .flatMapLatest { tid -> dao.observeMessages(tid) }
 
     val activeMessages: StateFlow<List<ChatMessageEntity>> = combine(
         roomMessages,
         _optimisticMessages,
-        settings
-    ) { dbMsgs, optMsgs, s ->
-        val tid = s.activeThreadId.ifBlank { "default_thread" }
+        effectiveThreadId
+    ) { dbMsgs, optMsgs, tid ->
         val dbIds = dbMsgs.map { it.id }.toSet()
         val pendingForThread = optMsgs.filter { it.threadId == tid && it.id !in dbIds }
         (dbMsgs + pendingForThread).sortedBy { it.timestamp }
@@ -85,6 +92,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     val isSpeakerOn: StateFlow<Boolean> = speechController.isSpeakerOn
     val pendingLaunch: StateFlow<PendingLaunchAction?> = deviceController.pendingLaunch
     val pendingSend: StateFlow<com.example.core.PendingSendConfirmation?> = automationOrchestrator.pendingSend
+    val pendingCall: StateFlow<com.example.core.PendingCallConfirmation?> = callAssistantManager.pendingCall
+    val aiCallState: StateFlow<com.example.core.AiCallState> = callAssistantManager.callState
+    val activeCallLabel: StateFlow<String> = callAssistantManager.activeContactLabel
+    val isCallAiMuted: StateFlow<Boolean> = callAssistantManager.isAiMuted
 
     private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
     val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
@@ -117,10 +128,16 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             dao.insertSkillsIgnore(com.example.core.ToolRegistry.builtInSkills)
             ensureActiveThread()
         }
+        callAssistantManager.onCallEndedWithSummary = { payload ->
+            viewModelScope.launch(crashGuard) {
+                emitCallSummaryCard(payload)
+            }
+        }
     }
 
     private suspend fun ensureActiveThread(): String {
-        val currentId = settings.value.activeThreadId.ifBlank { "default_thread" }
+        val currentId = _activeThreadOverride.value?.ifBlank { null }
+            ?: settings.value.activeThreadId.ifBlank { "default_thread" }
         val existing = dao.getAllThreadsOnce()
         if (existing.none { it.id == currentId }) {
             dao.upsertThread(ChatThreadEntity(id = currentId, title = "New Conversation"))
@@ -150,14 +167,16 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     }.getOrNull() ?: uri.lastPathSegment ?: "Attachment"
 
     fun startNewChat() {
+        val newId = "thread_${UUID.randomUUID().toString().take(8)}"
+        _activeThreadOverride.value = newId
         viewModelScope.launch {
-            val newId = "thread_${UUID.randomUUID().toString().take(8)}"
             dao.upsertThread(ChatThreadEntity(id = newId, title = "New Conversation"))
             settingsStore.update { it.copy(activeThreadId = newId) }
         }
     }
 
     fun selectThread(threadId: String) {
+        _activeThreadOverride.value = threadId
         viewModelScope.launch { settingsStore.update { it.copy(activeThreadId = threadId) } }
     }
 
@@ -244,13 +263,88 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         automationOrchestrator.dismissPendingSend()
     }
 
+    fun confirmPendingCall() {
+        viewModelScope.launch(crashGuard) {
+            val s = settings.value
+            val chosen = dao.getAllProvidersOnce().let { list ->
+                list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+            }
+            val apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+            val voiceProv = chosen?.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
+            val outcome = callAssistantManager.confirmAndStartCall(
+                provider = voiceProv,
+                apiKey = apiKey,
+                voiceId = s.selectedVoiceId
+            )
+            showBanner(outcome.message)
+        }
+    }
+
+    fun dismissPendingCall() = callAssistantManager.dismissPendingCall()
+    fun toggleCallAiMute() = callAssistantManager.toggleMuteAi()
+    fun takeOverActiveCall() = callAssistantManager.takeOverCall()
+    fun endActiveCall() = callAssistantManager.endCall()
+
+    private suspend fun emitCallSummaryCard(payload: com.example.core.CallSummaryPayload) {
+        val threadId = ensureActiveThread()
+        val s = settings.value
+        val chosen = dao.getAllProvidersOnce().let { list ->
+            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+        }
+        val apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+        var finalSummary = payload.formattedMarkdown
+
+        if (chosen != null && !s.localOnly && payload.turns.isNotEmpty()) {
+            val transcriptBlock = payload.turns.joinToString("\n") { "${it.speaker}: ${it.text}" }
+            val summaryPrompt = """
+Summarize this phone call cleanly in Markdown using these exact 5 bullet headings:
+### AI Call Summary (Speakerphone AI Call Mode)
+- **Contact & Duration:** ${payload.contactName} • ${com.example.core.AiCallAssistantManager.formatDuration(payload.durationSec)}
+- **Call ka Maqsad (Purpose):** ${payload.instruction}
+- **Saamne wale ne kya kaha (What they said):** ...
+- **JARVIS ne kya kaha (What JARVIS replied):** ...
+- **Final Result / Next Step:** ...
+Transcript:
+$transcriptBlock
+""".trimIndent()
+            val chatProv = chosen.copy(modelId = s.chatModelId.ifBlank { chosen.modelId })
+            val aiRes = aiClient.chat(
+                provider = chatProv,
+                apiKey = apiKey,
+                systemPrompt = "You write concise, structured phone call summaries in clear Hinglish/English.",
+                history = listOf(ChatMessageEntity("call_sum", threadId, "user", summaryPrompt)),
+                routerMode = RouterMode.FAST,
+                freeModelsOnly = s.freeModelsOnly,
+                localOnly = s.localOnly,
+                maxTokensOverride = 600,
+                temperatureOverride = 0.2,
+                includeFormatInstruction = false
+            )
+            if (aiRes.ok && aiRes.text.isNotBlank()) {
+                finalSummary = aiRes.text.trim()
+            }
+        }
+
+        emitAssistantMessage(
+            threadId = threadId,
+            content = finalSummary,
+            sourceMode = "CALL",
+            toolName = "AI Call Summary",
+            status = "Completed",
+            speakReply = s.voiceAssistantEnabled && s.autoSpeak,
+            activeProvider = chosen,
+            apiKey = apiKey
+        )
+    }
+
     fun submitUserInput(rawText: String, sourceMode: String = "TEXT", visionContext: String? = null) {
         val text = rawText.trim()
         val attachment = _pendingAttachment.value
         if (text.isEmpty() && attachment == null) return
         _pendingAttachment.value = null
 
-        val threadId = settings.value.activeThreadId.ifBlank { "default_thread" }
+        val threadId = _activeThreadOverride.value?.ifBlank { null }
+            ?: settings.value.activeThreadId.ifBlank { "default_thread" }
         val userContent = buildString {
             if (!visionContext.isNullOrBlank()) append("[Vision Frame Context: ").append(visionContext).append("]\n")
             append(text.ifEmpty { "Attached: ${attachment?.label}" })
@@ -344,6 +438,21 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                             sourceMode,
                             "automation.send_message",
                             res.status
+                        )
+                    }
+                    is NluIntent.AiCallRequest -> {
+                        val (ok, msg) = callAssistantManager.stageCallRequest(
+                            contactName = intent.contactName,
+                            instruction = intent.instruction,
+                            rawCommand = intent.rawCommand
+                        )
+                        emitAssistantMessage(
+                            activeId,
+                            msg,
+                            sourceMode,
+                            "AI Call Assistant",
+                            if (ok) "NeedsChoice" else "Error",
+                            speakReply = false
                         )
                     }
                     is NluIntent.CallContact -> {

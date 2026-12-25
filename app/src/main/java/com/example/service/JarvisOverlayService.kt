@@ -29,6 +29,9 @@ class JarvisOverlayService : Service() {
     private var orbDot: View? = null
     private var statusText: TextView? = null
     private var confirmBtn: Button? = null
+    private var stopBtn: Button? = null
+    private var callControlsRow: LinearLayout? = null
+    private var muteAiBtn: Button? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,11 +55,16 @@ class JarvisOverlayService : Service() {
             ACTION_UPDATE -> {
                 val message = intent.getStringExtra(EXTRA_STATUS).orEmpty().ifBlank { "JARVIS Ready" }
                 val showConfirm = intent.getBooleanExtra(EXTRA_SHOW_CONFIRM, false)
+                val callMode = intent.getBooleanExtra(EXTRA_CALL_MODE, false)
+                val aiMuted = intent.getBooleanExtra(EXTRA_AI_MUTED, false)
                 statusText?.text = message
-                confirmBtn?.visibility = if (showConfirm) View.VISIBLE else View.GONE
+                confirmBtn?.visibility = if (!callMode && showConfirm) View.VISIBLE else View.GONE
+                stopBtn?.visibility = if (callMode) View.GONE else View.VISIBLE
+                callControlsRow?.visibility = if (callMode) View.VISIBLE else View.GONE
+                muteAiBtn?.text = if (aiMuted) "Unmute AI" else "Mute AI"
                 val dotColor = when {
                     message.contains("error", ignoreCase = true) -> "#FF899B"
-                    message.contains("speaking", ignoreCase = true) -> "#43E5BA"
+                    message.contains("speaking", ignoreCase = true) || callMode -> "#43E5BA"
                     else -> "#32DFF5"
                 }
                 orbDot?.background = GradientDrawable().apply {
@@ -153,10 +161,75 @@ class JarvisOverlayService : Service() {
             }
         }
 
-        container.addView(orb)
-        container.addView(tv)
-        container.addView(confirm)
-        container.addView(stop)
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        topRow.addView(orb)
+        topRow.addView(tv)
+        topRow.addView(confirm)
+        topRow.addView(stop)
+
+        val muteBtn = Button(this).apply {
+            text = "Mute AI"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor("#080E1A"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#32DFF5"))
+                cornerRadius = dp(8).toFloat()
+            }
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(6) }
+            setOnClickListener { onMuteAiRequested?.invoke() }
+        }
+        val takeOverBtn = Button(this).apply {
+            text = "Take Over"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor("#EDF5FF"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#203249"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#32DFF5"))
+            }
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(6) }
+            setOnClickListener { onTakeOverCallRequested?.invoke() }
+        }
+        val endCallBtn = Button(this).apply {
+            text = "End Call"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor("#080E1A"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF899B"))
+                cornerRadius = dp(8).toFloat()
+            }
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f)
+            setOnClickListener { onEndCallRequested?.invoke() }
+        }
+        val callRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            addView(muteBtn)
+            addView(takeOverBtn)
+            addView(endCallBtn)
+        }
+
+        container.orientation = LinearLayout.VERTICAL
+        container.addView(topRow)
+        container.addView(callRow)
+        stopBtn = stop
+        callControlsRow = callRow
+        muteAiBtn = muteBtn
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -196,6 +269,9 @@ class JarvisOverlayService : Service() {
         orbDot = null
         statusText = null
         confirmBtn = null
+        stopBtn = null
+        callControlsRow = null
+        muteAiBtn = null
         isRunning = false
     }
 
@@ -212,6 +288,8 @@ class JarvisOverlayService : Service() {
         private const val ACTION_STOP = "com.example.jarvis.OVERLAY_STOP"
         private const val EXTRA_STATUS = "status"
         private const val EXTRA_SHOW_CONFIRM = "show_confirm"
+        private const val EXTRA_CALL_MODE = "call_mode"
+        private const val EXTRA_AI_MUTED = "ai_muted"
 
         @Volatile
         var isRunning: Boolean = false
@@ -226,6 +304,15 @@ class JarvisOverlayService : Service() {
         @Volatile
         var onOrbTapped: (() -> Unit)? = null
 
+        @Volatile
+        var onMuteAiRequested: (() -> Unit)? = null
+
+        @Volatile
+        var onTakeOverCallRequested: (() -> Unit)? = null
+
+        @Volatile
+        var onEndCallRequested: (() -> Unit)? = null
+
         fun updateStatus(context: Context, status: String, showConfirm: Boolean = false) {
             if (!Settings.canDrawOverlays(context)) return
             runCatching {
@@ -233,6 +320,20 @@ class JarvisOverlayService : Service() {
                     action = ACTION_UPDATE
                     putExtra(EXTRA_STATUS, status)
                     putExtra(EXTRA_SHOW_CONFIRM, showConfirm)
+                    putExtra(EXTRA_CALL_MODE, false)
+                }
+                context.startService(intent)
+            }
+        }
+
+        fun updateCallHud(context: Context, status: String, isMuted: Boolean) {
+            if (!Settings.canDrawOverlays(context)) return
+            runCatching {
+                val intent = Intent(context, JarvisOverlayService::class.java).apply {
+                    action = ACTION_UPDATE
+                    putExtra(EXTRA_STATUS, status)
+                    putExtra(EXTRA_CALL_MODE, true)
+                    putExtra(EXTRA_AI_MUTED, isMuted)
                 }
                 context.startService(intent)
             }

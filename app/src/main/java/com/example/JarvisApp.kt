@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import com.example.core.AiCallAssistantManager
 import com.example.core.AiMediaClient
 import com.example.core.AiProviderClient
 import com.example.core.AppAutomationOrchestrator
@@ -21,6 +22,7 @@ class JarvisApp : Application() {
     val deviceController by lazy { NativeDeviceController(this) }
     val automationOrchestrator by lazy { AppAutomationOrchestrator(this, deviceController) }
     val speechController by lazy { SpeechSessionController(this) }
+    val callAssistantManager by lazy { AiCallAssistantManager(this, deviceController, speechController) }
     val aiClient by lazy { AiProviderClient() }
     val mediaClient by lazy { AiMediaClient(aiClient) }
     val backupManager by lazy { BackupManager(this, dao) }

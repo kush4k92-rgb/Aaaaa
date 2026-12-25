@@ -1,0 +1,148 @@
+package com.example
+
+import android.content.Context
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
+import com.example.core.AiCallAssistantManager
+import com.example.core.CallTurn
+import com.example.core.MultilingualNlu
+import com.example.core.NluIntent
+import com.example.core.SpeechSessionController
+import com.example.data.db.ProviderProfileEntity
+import com.example.ui.components.SessionVisualState
+import com.example.ui.screens.ProviderModelPickerHelper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class JarvisCallAndProviderTest {
+
+    @Test
+    fun `call intent NLU parses compound hindi hinglish and english commands`() {
+        val r1 = MultilingualNlu.parse("Vinay ko call karo aur pucho wo kab aayega")
+        assertTrue("Expected AiCallRequest, got $r1", r1 is NluIntent.AiCallRequest)
+        val c1 = r1 as NluIntent.AiCallRequest
+        assertEquals("Vinay", c1.contactName)
+        assertEquals("pucho wo kab aayega", c1.instruction)
+
+        val r2 = MultilingualNlu.parse("Papa ko call karke batao main 10 minute mein aa raha hun")
+        assertTrue("Expected AiCallRequest, got $r2", r2 is NluIntent.AiCallRequest)
+        val c2 = r2 as NluIntent.AiCallRequest
+        assertEquals("Papa", c2.contactName)
+        assertEquals("batao main 10 minute mein aa raha hun", c2.instruction)
+
+        val r3 = MultilingualNlu.parse("call Vinay and ask when he is coming")
+        assertTrue("Expected AiCallRequest, got $r3", r3 is NluIntent.AiCallRequest)
+        val c3 = r3 as NluIntent.AiCallRequest
+        assertEquals("Vinay", c3.contactName)
+        assertEquals("ask when he is coming", c3.instruction)
+
+        val simple = MultilingualNlu.parse("Vinay ko call karo")
+        assertTrue("Expected simple CallContact, got $simple", simple is NluIntent.CallContact)
+        assertEquals("Vinay", (simple as NluIntent.CallContact).contactName)
+    }
+
+    @Test
+    fun `structured call summary includes all 5 required sections`() {
+        val summary = AiCallAssistantManager.buildStructuredCallSummary(
+            contactName = "Vinay",
+            durationSec = 75L,
+            instruction = "pucho wo kab aayega",
+            turns = listOf(
+                CallTurn("JARVIS", "Namaste Vinay, main JARVIS bol raha hun. Aap kab tak aaoge?"),
+                CallTurn("CALLER", "Main 15 minute mein pahunch raha hun.")
+            )
+        )
+        assertTrue(summary.contains("Speakerphone AI Call Mode"))
+        assertTrue(summary.contains("Contact & Duration"))
+        assertTrue(summary.contains("Vinay • 1m 15s"))
+        assertTrue(summary.contains("Call ka Maqsad (Purpose)"))
+        assertTrue(summary.contains("Saamne wale ne kya kaha (What they said)"))
+        assertTrue(summary.contains("Main 15 minute mein pahunch raha hun."))
+        assertTrue(summary.contains("JARVIS ne kya kaha (What JARVIS replied)"))
+        assertTrue(summary.contains("Final Result / Next Step"))
+    }
+
+    @Test
+    fun `model picker includes ALL fetched models across recommended and available groups`() {
+        val fetched = listOf(
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-native-audio-latest",
+            "models/imagen-3.0-generate-002",
+            "models/veo-2.0-generate-001",
+            "models/text-embedding-004",
+            "models/aqa"
+        )
+        val (recommended, others) = ProviderModelPickerHelper.buildGroupedModels(
+            allFetchedModels = fetched,
+            selectedModel = "gemini-2.5-flash-native-audio-latest",
+            verified = true,
+            slotKey = "voice"
+        )
+        val allShown = (recommended + others).toSet()
+        assertEquals(6, allShown.size)
+        assertTrue(recommended.contains("gemini-2.5-flash-native-audio-latest"))
+        assertTrue("Non-voice models must still be selectable under All Available Models", others.contains("text-embedding-004"))
+        assertTrue("Non-voice models must still be selectable under All Available Models", others.contains("aqa"))
+        assertTrue(allShown.none { it.startsWith("models/") })
+    }
+
+    @Test
+    fun `speech controller recovers cleanly from stalled TRANSCRIBING watchdog`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        controller.watchdogTimeoutMs = 150L
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        controller.setState(SessionVisualState.TRANSCRIBING)
+        assertEquals(SessionVisualState.TRANSCRIBING, controller.state.value)
+
+        Thread.sleep(300L)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+        assertNull(controller.ttsProgress.value)
+        assertTrue(controller.lastError.value?.contains("timed out", ignoreCase = true) == true)
+        controller.release()
+    }
+
+    @Test
+    fun `voice config update binds selected slot immediately without stale state`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        val profile = ProviderProfileEntity(
+            id = "p1",
+            name = "Gemini",
+            tabType = "DIRECT",
+            vendor = "Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            protocol = "gemini",
+            modelId = "gemini-2.5-flash",
+            isFreeModel = true,
+            isDefault = true,
+            keyAlias = "alias_1",
+            hasApiKey = true
+        )
+        controller.updateActiveVoiceConfig(
+            provider = profile,
+            apiKey = "test-key-123",
+            voiceModelId = "gemini-2.5-flash-native-audio-latest",
+            verified = true
+        )
+        val (resolvedProv, resolvedKey) = controller.resolveEffectiveVoiceTarget(
+            explicitProvider = profile,
+            explicitApiKey = "test-key-123"
+        )
+        assertEquals("gemini-2.5-flash-native-audio-latest", resolvedProv?.modelId)
+        assertEquals("test-key-123", resolvedKey)
+        assertTrue(controller.audioApiReady.value)
+        controller.release()
+    }
+}

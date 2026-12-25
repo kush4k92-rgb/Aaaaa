@@ -318,11 +318,15 @@ fun PermissionsScreen(
             "battery" -> launchSpecialSettings(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             "contacts" -> contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
             "phone_sms" -> phoneSmsLauncher.launch(
-                arrayOf(
-                    Manifest.permission.CALL_PHONE,
-                    Manifest.permission.SEND_SMS,
-                    Manifest.permission.READ_SMS
-                )
+                buildList {
+                    add(Manifest.permission.CALL_PHONE)
+                    add(Manifest.permission.READ_PHONE_STATE)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        add(Manifest.permission.ANSWER_PHONE_CALLS)
+                    }
+                    add(Manifest.permission.SEND_SMS)
+                    add(Manifest.permission.READ_SMS)
+                }.toTypedArray()
             )
             "mic" -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
             "camera" -> camLauncher.launch(Manifest.permission.CAMERA)
@@ -413,11 +417,15 @@ fun PermissionsScreen(
                                         "battery" -> launchSpecialSettings(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                                         "contacts" -> contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
                                         "phone_sms" -> phoneSmsLauncher.launch(
-                                            arrayOf(
-                                                Manifest.permission.CALL_PHONE,
-                                                Manifest.permission.SEND_SMS,
-                                                Manifest.permission.READ_SMS
-                                            )
+                                            buildList {
+                                                add(Manifest.permission.CALL_PHONE)
+                                                add(Manifest.permission.READ_PHONE_STATE)
+                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                                    add(Manifest.permission.ANSWER_PHONE_CALLS)
+                                                }
+                                                add(Manifest.permission.SEND_SMS)
+                                                add(Manifest.permission.READ_SMS)
+                                            }.toTypedArray()
                                         )
                                         "mic" -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         "camera" -> camLauncher.launch(Manifest.permission.CAMERA)

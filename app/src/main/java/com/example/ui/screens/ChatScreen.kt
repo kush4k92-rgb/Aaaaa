@@ -97,6 +97,10 @@ fun ChatScreen(
     isSpeakerOn: Boolean,
     pendingLaunch: PendingLaunchAction?,
     pendingSend: com.example.core.PendingSendConfirmation? = null,
+    pendingCall: com.example.core.PendingCallConfirmation? = null,
+    aiCallState: com.example.core.AiCallState = com.example.core.AiCallState.IDLE,
+    activeCallLabel: String = "",
+    isCallAiMuted: Boolean = false,
     pendingAttachment: PendingAttachment?,
     onSend: (String) -> Unit,
     onToggleVoice: () -> Unit,
@@ -108,6 +112,11 @@ fun ChatScreen(
     onDismissPendingLaunch: () -> Unit,
     onConfirmPendingSend: () -> Unit = {},
     onDismissPendingSend: () -> Unit = {},
+    onConfirmPendingCall: () -> Unit = {},
+    onDismissPendingCall: () -> Unit = {},
+    onToggleCallAiMute: () -> Unit = {},
+    onTakeOverCall: () -> Unit = {},
+    onEndActiveCall: () -> Unit = {},
     onContinueTruncated: () -> Unit,
     onDisableLocalOnly: () -> Unit,
     onAutoVerifyVoiceModel: () -> Unit = {},
@@ -360,6 +369,103 @@ fun ChatScreen(
                     }
                     TextButton(onClick = onDismissPendingSend) {
                         Text("Cancel", color = colors.textSecondary, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
+        // 1-tap Confirm Call prompt for AI Call Assistant (Speakerphone AI Call Mode)
+        AnimatedVisibility(visible = pendingCall != null) {
+            pendingCall?.let { pc ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.raised)
+                        .border(1.dp, colors.accent.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("chat_confirm_call_card"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        "Confirm Call • Speakerphone AI Call Mode",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "To ${pc.contactName} (${pc.phoneNumber})\nGoal: \"${pc.instruction}\"",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textPrimary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onConfirmPendingCall,
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("chat_confirm_call_btn")
+                        ) {
+                            Text("Confirm Call", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        }
+                        TextButton(onClick = onDismissPendingCall) {
+                            Text("Cancel", color = colors.textSecondary, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active Speakerphone AI Call Mode live HUD controls
+        AnimatedVisibility(
+            visible = aiCallState == com.example.core.AiCallState.DIALING ||
+                aiCallState == com.example.core.AiCallState.ACTIVE_SPEAKERPHONE ||
+                aiCallState == com.example.core.AiCallState.USER_TOOK_OVER ||
+                aiCallState == com.example.core.AiCallState.SUMMARIZING
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.success.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("chat_active_call_hud"),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${aiCallState.label}${if (activeCallLabel.isNotBlank()) " • $activeCallLabel" else ""}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.success,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onToggleCallAiMute,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).testTag("call_mute_ai_btn")
+                    ) {
+                        Text(if (isCallAiMuted) "Unmute AI" else "Mute AI", maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onTakeOverCall,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).testTag("call_take_over_btn")
+                    ) {
+                        Text("Take Over", maxLines = 1, softWrap = false)
+                    }
+                    Button(
+                        onClick = onEndActiveCall,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.background),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).testTag("call_end_btn")
+                    ) {
+                        Text("End Call", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -657,9 +763,18 @@ private fun ChatBubble(
 ) {
     val colors = JarvisTheme.colors
     val isUser = message.role == "user"
+    val isCallSummary = !isUser && message.toolName == "AI Call Summary"
     val alignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
-    val bubbleBg = if (isUser) colors.accent.copy(alpha = 0.16f) else colors.surface
-    val borderColor = if (isUser) colors.accent.copy(alpha = 0.5f) else colors.border
+    val bubbleBg = when {
+        isUser -> colors.accent.copy(alpha = 0.16f)
+        isCallSummary -> colors.raised
+        else -> colors.surface
+    }
+    val borderColor = when {
+        isUser -> colors.accent.copy(alpha = 0.5f)
+        isCallSummary -> colors.success.copy(alpha = 0.7f)
+        else -> colors.border
+    }
     val showContinue = !isUser && (isTruncated || message.executionStatus == "Truncated")
     val showLocalOnlyFix = !isUser &&
         (message.executionStatus == "Blocked" || message.executionStatus == "Error") &&
