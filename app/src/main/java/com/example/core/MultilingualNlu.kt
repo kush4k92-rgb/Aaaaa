@@ -201,6 +201,8 @@ object MultilingualNlu {
     private val appAutomationRegex = listOf(
         // "<app> open karke <goal>" / "YouTube open karke uski profile per jao" / "प्ले स्टोर ओपन करके फ्री फायर डाउनलोड करो"
         Regex("^(.+?)\\s+(?:open\\s+karke|open\\s+kar\\s+ke|open\\s+kar|khol\\s*kar|kholke|khol\\s+karke|kholdo|ओपन\\s+करके|खोल\\s*कर|खोलकर|खोल\\s+के)\\s+(.+)$", RegexOption.IGNORE_CASE),
+        // "<app> jao aur <goal>" / "Play Store jao aur setting mein jakar dekho ki Play Protect on hai ya nahin"
+        Regex("^(.+?)\\s+(?:jao|jaake|jakar|jaye|ja|mein\\s+jaake|mein\\s+jakar|me\\s+jakar|me\\s+jaake|pe\\s+jao|par\\s+jao|जाओ|जाकर|में\\s+जाकर)\\s+(?:aur|and|then|phir|फिर|और)\\s+(.+)$", RegexOption.IGNORE_CASE),
         // "open/turn on/torn on <app> and/aur/then/go to <multi-step goal>"
         Regex("^(?:open|launch|start|turn\\s+on|torn\\s+on|kholo|kholdo|खोलो)\\s+(play\\s*stor\\w*|google\\s*play|प्ले\\s*स्टोर|youtube|utube|utub|yt|यूट्यूब|spotify|chrome|crome|क्रोम|google|गूगल|instagram|insta|maps|music|whatsapp|whatsaap|wathapp|wathsp|whatsap|व्हाट्सएप|wa|telegram|browser|settings|setings|सेटिंग्स|files|file\\s*manager|gmail|gamil|जीमेल)\\s+(?:and|aur|then|karke|करके|go\\s+to|par|pe|per|mein|me|on|in|पर|में|पे)?\\s*(.+)$", RegexOption.IGNORE_CASE)
     )
@@ -299,6 +301,47 @@ object MultilingualNlu {
         return tokens.joinToString(" ").trim()
     }
 
+    private val correctiveNahiRegex = Regex(
+        "\\b(?:balki|instead|nahi|nahin)\\b|(?:नहीं|बल्कि)",
+        RegexOption.IGNORE_CASE
+    )
+
+    internal fun extractCorrectiveAffirmativeClause(text: String): String? {
+        val trimmed = text.trim()
+        val hasNegOrCorrection = negationPatterns.any { it.containsMatchIn(trimmed) } ||
+            correctiveNahiRegex.containsMatchIn(trimmed)
+        if (!hasNegOrCorrection) return null
+        // Case 1: comma-separated correction, e.g. "WhatsApp mat kholo, YouTube kholo" or "Don't open WhatsApp, open YouTube"
+        val commaIdx = trimmed.lastIndexOf(',')
+        if (commaIdx in 1 until trimmed.lastIndex) {
+            val tail = trimmed.substring(commaIdx + 1).trim()
+                .replace(Regex("^(?:balki|instead|but|please|sirf|only|बल्कि|सिर्फ)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (tail.length >= 3 && !negationPatterns.any { it.containsMatchIn(tail) }) {
+                return tail
+            }
+        }
+        // Case 2: inline "nahi/nahin/balki/instead", e.g. "5 baje nahi 7 baje alarm lagao"
+        val inlineMatch = Regex(
+            "^.+?\\s+(?:nahi|nahin|not|balki|instead|नहीं|बल्कि)\\s+(?:mat\\s+)?(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (inlineMatch != null) {
+            val tail = inlineMatch.groupValues[1].trim()
+                .replace(Regex("^(?:kholo|kholdo|open|karo|lagao|balki|sirf|only)\\s+(?=\\S+\\s+(?:kholo|open|karo|lagao))", RegexOption.IGNORE_CASE), "")
+                .trim()
+            // Avoid mistakenly treating pure negation like "YouTube nahi kholo" or "Play Protect on hai ya nahin" as a correction
+            val tailLower = tail.lowercase(Locale.ROOT)
+            val isPureTrailingNegation = tailLower in setOf("kholo", "kholna", "chahiye", "karna", "chala", "hai", "hain", "hua") ||
+                tailLower.startsWith("kholna") || tailLower.startsWith("chahiye") ||
+                Regex("\\bya\\s+nahi[n]?\\b", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+            if (!isPureTrailingNegation && tail.length >= 4 && !negationPatterns.any { it.containsMatchIn(tail) }) {
+                return tail
+            }
+        }
+        return null
+    }
+
     /**
      * Heuristic detecting multi-step, broken-language, or action-heavy Hindi/Hinglish/English
      * commands that should consult the lightweight LLM JSON intent parser before plain chat.
@@ -306,9 +349,14 @@ object MultilingualNlu {
     fun looksLikeActionRequest(rawInput: String): Boolean {
         val lower = rawInput.trim().lowercase(Locale.ROOT)
         if (lower.isEmpty()) return false
-        if (negationPatterns.any { it.containsMatchIn(rawInput) }) return false
-        if (quoteTranslationPatterns.any { it.containsMatchIn(rawInput) }) return false
-        if (questionPatterns.any { it.containsMatchIn(rawInput) }) return false
+        val effective = if (negationPatterns.any { it.containsMatchIn(rawInput) }) {
+            extractCorrectiveAffirmativeClause(rawInput) ?: return false
+        } else {
+            rawInput
+        }
+        val effectiveLower = effective.trim().lowercase(Locale.ROOT)
+        if (quoteTranslationPatterns.any { it.containsMatchIn(effective) }) return false
+        if (questionPatterns.any { it.containsMatchIn(effective) }) return false
         val actionHints = listOf(
             "download", "downlod", "dwnload", "install", "instoll", "uninstall", "click", "tap", "scroll",
             "type", "send", "message", "massege", "massge", "mesage", "maseg", "msg", "call", "sms",
@@ -319,7 +367,7 @@ object MultilingualNlu {
             "youtube", "utube", "utub", "chrome", "settings", "setings",
             "डाउनलोड", "इंस्टॉल", "ओपन", "खोल", "करके", "भेजो", "मैसेज", "कॉल", "प्ले स्टोर", "व्हाट्सएप", "प्रोफाइल", "जाओ"
         )
-        return actionHints.any { lower.contains(it) }
+        return actionHints.any { effectiveLower.contains(it) }
     }
 
     fun parse(rawInput: String, nowMs: Long = System.currentTimeMillis()): NluIntent {
@@ -344,12 +392,21 @@ object MultilingualNlu {
             return NluIntent.QuotedOrTranslation(text)
         }
 
-        // 3. Negation safety gate (e.g. "YouTube mat kholo", "यूट्यूब मत खोलो")
-        if (negationPatterns.any { it.containsMatchIn(text) }) {
-            return NluIntent.NegatedAction(
-                rawText = text,
-                reason = "Negation detected locally — action blocked before tool dispatch."
-            )
+        // 3. Negation safety gate + corrective negation resolution
+        // Pure negations ("YouTube mat kholo") return NegatedAction;
+        // Corrective clauses ("WhatsApp mat kholo, YouTube kholo" or "5 baje nahi 7 baje alarm lagao")
+        // resolve cleanly to the trailing affirmative intent.
+        if (negationPatterns.any { it.containsMatchIn(text) } || correctiveNahiRegex.containsMatchIn(text)) {
+            val affirmative = extractCorrectiveAffirmativeClause(text)
+            if (affirmative != null && !negationPatterns.any { it.containsMatchIn(affirmative) }) {
+                return parse(affirmative, nowMs)
+            }
+            if (negationPatterns.any { it.containsMatchIn(text) }) {
+                return NluIntent.NegatedAction(
+                    rawText = text,
+                    reason = "Negation detected locally — action blocked before tool dispatch."
+                )
+            }
         }
 
         // 4. Question check (questions like "kya youtube kholu?" or "should I open youtube?" do not auto-launch)

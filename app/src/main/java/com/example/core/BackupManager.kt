@@ -240,6 +240,8 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
                             sourceMode = o.optString("sourceMode", "TEXT"),
                             toolName = o.optString("toolName").ifBlank { null },
                             executionStatus = o.optString("executionStatus").ifBlank { null },
+                            attachmentLabel = o.optString("attachmentLabel").ifBlank { null },
+                            attachmentUri = remapRestoredAttachmentUri(o.optString("attachmentUri")),
                             timestamp = o.optLong("timestamp", System.currentTimeMillis())
                         )
                     )
@@ -256,6 +258,7 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
                             description = o.optString("description"),
                             uiDesignCode = o.optString("uiDesignCode"),
                             completeSourceCode = o.optString("completeSourceCode"),
+                            previewUri = remapRestoredAttachmentUri(o.optString("previewUri")),
                             createdAt = o.optLong("createdAt", System.currentTimeMillis()),
                             updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
                         )
@@ -323,12 +326,35 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
         }
         val messages = JSONArray().apply {
             dao.getAllMessagesOnce().filter { it.threadId in validThreadIds }.forEach { m ->
-                put(JSONObject().put("id", m.id).put("threadId", m.threadId).put("role", m.role).put("content", m.content).put("sourceMode", m.sourceMode).put("toolName", m.toolName.orEmpty()).put("executionStatus", m.executionStatus.orEmpty()).put("timestamp", m.timestamp))
+                put(
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("threadId", m.threadId)
+                        .put("role", m.role)
+                        .put("content", m.content)
+                        .put("sourceMode", m.sourceMode)
+                        .put("toolName", m.toolName.orEmpty())
+                        .put("executionStatus", m.executionStatus.orEmpty())
+                        .put("attachmentLabel", m.attachmentLabel.orEmpty())
+                        .put("attachmentUri", m.attachmentUri.orEmpty())
+                        .put("timestamp", m.timestamp)
+                )
             }
         }
         val projects = JSONArray().apply {
             dao.getAllProjectsOnce().forEach { p ->
-                put(JSONObject().put("id", p.id).put("title", p.title).put("studioType", p.studioType).put("description", p.description).put("uiDesignCode", p.uiDesignCode).put("completeSourceCode", p.completeSourceCode).put("createdAt", p.createdAt).put("updatedAt", p.updatedAt))
+                put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("title", p.title)
+                        .put("studioType", p.studioType)
+                        .put("description", p.description)
+                        .put("uiDesignCode", p.uiDesignCode)
+                        .put("completeSourceCode", p.completeSourceCode)
+                        .put("previewUri", p.previewUri.orEmpty())
+                        .put("createdAt", p.createdAt)
+                        .put("updatedAt", p.updatedAt)
+                )
             }
         }
         val tasks = JSONArray().apply {
@@ -347,6 +373,23 @@ class BackupManager(private val context: Context, private val dao: JarvisDao) {
         root.put("tasks", tasks)
         root.put("memories", memories)
         return root.toString()
+    }
+
+    internal fun remapRestoredAttachmentUri(raw: String?): String? {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        val isFileScheme = clean.startsWith("file://")
+        val path = if (isFileScheme) clean.removePrefix("file://") else clean
+        val marker = "/files/"
+        val idx = path.indexOf(marker)
+        return if (idx >= 0 && (isFileScheme || path.startsWith("/data/") || path.startsWith("/storage/"))) {
+            val relative = path.substring(idx + marker.length).trimStart('/')
+            if (relative.isEmpty() || relative.contains("..")) return null
+            val remapped = File(context.filesDir, relative)
+            if (isFileScheme) "file://${remapped.absolutePath}" else remapped.absolutePath
+        } else {
+            clean
+        }
     }
 
     private fun sha256(text: String): String {

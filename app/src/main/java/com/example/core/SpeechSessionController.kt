@@ -1788,7 +1788,8 @@ class SpeechSessionController(private val context: Context) {
         }
         val effectiveProvider = resolvedProvider
 
-        val chunks = splitIntoTtsChunks(clean, maxChunkChars = 380)
+        val max429Retries = 2
+        val chunks = splitIntoTtsChunks(clean, maxChunkChars = 600)
         var lastResult: Pair<Boolean, String> = true to "Done"
         for ((idx, chunk) in chunks.withIndex()) {
             if (playbackCancelled) {
@@ -1804,26 +1805,52 @@ class SpeechSessionController(private val context: Context) {
                 _ttsProgress.value = null
                 notifyStatusIfRunning("Speaking...")
             }
-            lastResult = when (effectiveProvider.protocol) {
-                "openai_compat" -> {
-                    val apiVoice = voiceId.removePrefix("api_").takeIf {
-                        it in setOf("alloy", "nova", "onyx", "echo", "shimmer", "fable")
-                    } ?: "nova"
-                    playOpenAiCompatTts(effectiveProvider.baseUrl, effectiveProvider.modelId, cleanKey, apiVoice, chunk, rate)
+
+            var attempt = 0
+            while (true) {
+                if (playbackCancelled) {
+                    _ttsProgress.value = null
+                    return@withContext false to "Playback stopped."
                 }
-                "gemini" -> {
-                    val geminiVoice = voiceId.removePrefix("api_").takeIf {
-                        it in setOf("Kore", "Charon", "Aoede", "Puck", "Fenrir")
-                    } ?: "Kore"
-                    playGeminiNativeAudioTts(effectiveProvider.baseUrl, effectiveProvider.modelId, cleanKey, geminiVoice, chunk)
+                lastResult = when (effectiveProvider.protocol) {
+                    "openai_compat" -> {
+                        val apiVoice = voiceId.removePrefix("api_").takeIf {
+                            it in setOf("alloy", "nova", "onyx", "echo", "shimmer", "fable")
+                        } ?: "nova"
+                        playOpenAiCompatTts(effectiveProvider.baseUrl, effectiveProvider.modelId, cleanKey, apiVoice, chunk, rate)
+                    }
+                    "gemini" -> {
+                        val geminiVoice = voiceId.removePrefix("api_").takeIf {
+                            it in setOf("Kore", "Charon", "Aoede", "Puck", "Fenrir")
+                        } ?: "Kore"
+                        playGeminiNativeAudioTts(effectiveProvider.baseUrl, effectiveProvider.modelId, cleanKey, geminiVoice, chunk)
+                    }
+                    else -> {
+                        val msg = "${effectiveProvider.vendor} does not support direct AI Voice output. Tap Auto-Verify & Select Voice Model to pick a supported provider."
+                        mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
+                        false to msg
+                    }
                 }
-                else -> {
-                    val msg = "${effectiveProvider.vendor} does not support direct AI Voice output. Tap Auto-Verify & Select Voice Model to pick a supported provider."
-                    mainHandler.post { latchFatalVoiceError(msg, showActionBanner = true) }
-                    false to msg
+                val isRateLimit = !lastResult.first && (lastResult.second.contains("429") || lastResult.second.contains("busy", ignoreCase = true) || lastResult.second.contains("quota", ignoreCase = true))
+                if (isRateLimit && attempt < max429Retries && !playbackCancelled) {
+                    attempt++
+                    val retryMsg = if (chunks.size > 1) {
+                        "Chunk ${idx + 1}/${chunks.size} — retrying ($attempt/$max429Retries)..."
+                    } else {
+                        "API busy — retrying ($attempt/$max429Retries)..."
+                    }
+                    _ttsProgress.value = retryMsg
+                    onProgress?.invoke(retryMsg)
+                    notifyStatusIfRunning(retryMsg)
+                    delay(1200L * attempt)
+                    continue
                 }
+                break
             }
             if (!lastResult.first) break
+            if (idx < chunks.lastIndex && !playbackCancelled) {
+                delay(180L)
+            }
         }
         _ttsProgress.value = null
         notifyStatusIfRunning("Ready")

@@ -28,6 +28,7 @@ data class UiNodeSnapshot(
     val clickable: Boolean,
     val editable: Boolean,
     val scrollable: Boolean = false,
+    val checked: Boolean = false,
     val bounds: Rect,
     val parentClickableBounds: Rect? = null
 )
@@ -126,6 +127,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (n.clickable) obj.put("click", true)
             if (n.editable) obj.put("edit", true)
             if (n.scrollable) obj.put("scroll", true)
+            if (n.checked) obj.put("checked", true)
             obj.put("b", "${n.bounds.left},${n.bounds.top},${n.bounds.right},${n.bounds.bottom}")
             val pb = n.parentClickableBounds
             if (!n.clickable && pb != null && pb.width() > 0 && pb.height() > 0) {
@@ -290,7 +292,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun swipeDirection(dir: String): Boolean = swipeByDirection(dir.trim().lowercase())
 
-    suspend fun scrollUntilFound(query: String, direction: String = "down", maxSwipes: Int = 8): Boolean {
+    suspend fun scrollUntilFound(query: String, direction: String = "down", maxSwipes: Int = 6): Boolean {
         val needle = query.trim().lowercase()
         if (needle.isEmpty()) return false
         for (attempt in 0..maxSwipes) {
@@ -466,6 +468,12 @@ class JarvisAccessibilityService : AccessibilityService() {
                         clickable = node.isClickable,
                         editable = node.isEditable,
                         scrollable = node.isScrollable,
+                        checked = if (Build.VERSION.SDK_INT >= 36) {
+                            node.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE
+                        } else {
+                            @Suppress("DEPRECATION")
+                            node.isChecked
+                        },
                         bounds = rect,
                         parentClickableBounds = parentBounds
                     )

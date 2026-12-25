@@ -375,6 +375,8 @@ class JarvisCallAndProviderTest {
         req.body!!.writeTo(buf)
         val json = org.json.JSONObject(buf.readUtf8())
         assertEquals(4096, json.getInt("max_tokens"))
+        assertTrue(!req.header("HTTP-Referer").isNullOrBlank())
+        assertEquals("JARVIS 2.0", req.header("X-Title"))
     }
 
     @Test
@@ -515,6 +517,18 @@ class JarvisCallAndProviderTest {
         assertEquals(SessionVisualState.ERROR, controller.state.value)
         assertTrue(controller.lastError.value?.contains("1008") == true)
         controller.release()
+
+        val order = com.example.core.GeminiLiveVoiceClient.preferredModelOrder()
+        assertEquals(com.example.core.GeminiLiveVoiceClient.DEFAULT_GEMINI_LIVE_MODEL, order[0])
+        assertEquals(com.example.core.GeminiLiveVoiceClient.PREVIEW_GEMINI_LIVE_MODEL, order[1])
+        assertEquals(com.example.core.GeminiLiveVoiceClient.FALLBACK_GEMINI_LIVE_MODEL, order[2])
+        assertEquals(3, com.example.core.GeminiLiveVoiceClient.MAX_RETRIES)
+        assertEquals(listOf(1000L, 3000L, 6000L), com.example.core.GeminiLiveVoiceClient.RECONNECT_BACKOFF_MS)
+        val liveClient = com.example.core.GeminiLiveVoiceClient(
+            onStateChanged = { _, _, _ -> },
+            onTranscript = {}
+        )
+        assertTrue(!liveClient.isStreamingAllowed())
     }
 
     @Test

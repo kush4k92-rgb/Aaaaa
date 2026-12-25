@@ -112,4 +112,16 @@ class BackupManagerTest {
         assertEquals(1, dao.getAllTasksOnce().size)
         assertEquals("Must survive corrupt import", dao.getAllTasksOnce().first().title)
     }
+
+    @Test
+    fun `restored attachment paths remap to current device filesDir and reject traversal`() {
+        val remapped = backupManager.remapRestoredAttachmentUri("file:///data/user/0/com.old.pkg/files/attachments/photo.png")
+        assertEquals("file://${context.filesDir.absolutePath}/attachments/photo.png", remapped)
+
+        val remappedPlain = backupManager.remapRestoredAttachmentUri("/data/user/0/com.old.pkg/files/audio/clip.mp3")
+        assertEquals("${context.filesDir.absolutePath}/audio/clip.mp3", remappedPlain)
+
+        assertEquals(null, backupManager.remapRestoredAttachmentUri("file:///data/user/0/com.old.pkg/files/../../etc/passwd"))
+        assertEquals("https://example.com/image.png", backupManager.remapRestoredAttachmentUri("https://example.com/image.png"))
+    }
 }

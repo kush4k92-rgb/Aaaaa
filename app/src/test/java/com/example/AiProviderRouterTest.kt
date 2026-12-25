@@ -152,4 +152,40 @@ class AiProviderRouterTest {
         assertNull(vidRes.videoFile)
         assertTrue(vidRes.error.contains("does not support video generation", ignoreCase = true))
     }
+
+    @Test
+    fun `local only permits private LAN hosts and rejects spoofed external query URLs`() {
+        val client = AiProviderClient()
+        val base = ProviderProfileEntity(
+            id = "p_lan",
+            name = "LAN",
+            tabType = "CUSTOM",
+            vendor = "Custom",
+            baseUrl = "http://192.168.1.42:11434/v1",
+            protocol = "openai_compat",
+            modelId = "llama3.2",
+            isFreeModel = false
+        )
+        assertNull(client.validateRoutingPolicy(base, freeModelsOnly = true, localOnly = true))
+        assertNull(client.validateRoutingPolicy(base.copy(baseUrl = "http://10.0.0.5:1234/v1"), freeModelsOnly = true, localOnly = true))
+        assertNull(client.validateRoutingPolicy(base.copy(baseUrl = "http://10.0.2.2:11434/v1"), freeModelsOnly = true, localOnly = true))
+        assertNull(client.validateRoutingPolicy(base.copy(baseUrl = "http://localhost:11434/v1"), freeModelsOnly = true, localOnly = true))
+        assertNotNull(client.validateRoutingPolicy(base.copy(baseUrl = "https://evil.com?host=127.0.0.1"), freeModelsOnly = false, localOnly = true))
+    }
+
+    @Test
+    fun `gemini flash counts as free tier under Free Models Only`() {
+        val client = AiProviderClient()
+        val geminiFlash = ProviderProfileEntity(
+            id = "p_gem",
+            name = "Gemini",
+            tabType = "DIRECT",
+            vendor = "Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            protocol = "gemini",
+            modelId = "gemini-2.5-flash",
+            isFreeModel = false
+        )
+        assertNull(client.validateRoutingPolicy(geminiFlash, freeModelsOnly = true, localOnly = false))
+    }
 }

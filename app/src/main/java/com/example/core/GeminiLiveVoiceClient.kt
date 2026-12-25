@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,11 +47,13 @@ class GeminiLiveVoiceClient(
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // keep WebSocket open
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
     private var audioTrack: AudioTrack? = null
     private var captureJob: Job? = null
     private var reconnectJob: Job? = null
@@ -59,6 +62,7 @@ class GeminiLiveVoiceClient(
     private val running = AtomicBoolean(false)
     private val userStopped = AtomicBoolean(false)
     private val awaitingResponse = AtomicBoolean(false)
+    private val isPlayingAudio = AtomicBoolean(false)
     private val setupCompleteReceived = AtomicBoolean(false)
     private val fallbackAttempted = AtomicBoolean(false)
     private val unavailableEmitted = AtomicBoolean(false)
@@ -68,6 +72,8 @@ class GeminiLiveVoiceClient(
     private var lastConnectAction: (() -> Unit)? = null
 
     val isActive: Boolean get() = running.get()
+
+    internal fun isStreamingAllowed(): Boolean = setupCompleteReceived.get()
 
     fun startGeminiLive(
         modelId: String,
@@ -264,6 +270,7 @@ class GeminiLiveVoiceClient(
                                 )
                         )
                         .put("inputAudioTranscription", JSONObject())
+                        .put("outputAudioTranscription", JSONObject())
                         .put(
                             "systemInstruction",
                             JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
@@ -509,7 +516,7 @@ class GeminiLiveVoiceClient(
         val attempt = retryCount.incrementAndGet()
         if (attempt > MAX_RETRIES) return false
         releaseAudio()
-        val backoffMs = if (attempt == 1) 1200L else 2500L
+        val backoffMs = RECONNECT_BACKOFF_MS.getOrElse(attempt - 1) { RECONNECT_BACKOFF_MS.last() }
         onStateChanged("Reconnecting $label ($attempt/$MAX_RETRIES)...", false, false)
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
@@ -564,6 +571,13 @@ class GeminiLiveVoiceClient(
                 }
             }
         }
+        if (NoiseSuppressor.isAvailable()) {
+            runCatching {
+                noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        }
 
         audioRecord = record
         record.startRecording()
@@ -585,6 +599,9 @@ class GeminiLiveVoiceClient(
 
                     val now = System.currentTimeMillis()
                     if (level >= SPEECH_RMS_THRESHOLD) {
+                        if (isPlayingAudio.get() && level >= BARGE_IN_RMS_THRESHOLD) {
+                            bargeInInterrupt()
+                        }
                         if (!speechActive) {
                             speechActive = true
                             speechStartedAtMs = now
@@ -655,8 +672,9 @@ class GeminiLiveVoiceClient(
             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                 track.play()
             }
+            isPlayingAudio.set(true)
             var offset = 0
-            while (offset < bytes.size && running.get()) {
+            while (offset < bytes.size && running.get() && isPlayingAudio.get()) {
                 val written = track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_BLOCKING)
                 if (written <= 0) break
                 offset += written
@@ -665,6 +683,7 @@ class GeminiLiveVoiceClient(
     }
 
     private fun flushPlayback() {
+        isPlayingAudio.set(false)
         runCatching {
             audioTrack?.pause()
             audioTrack?.flush()
@@ -673,11 +692,14 @@ class GeminiLiveVoiceClient(
     }
 
     private fun releaseAudio() {
+        isPlayingAudio.set(false)
         captureJob?.cancel()
         captureJob = null
         onAudioLevel?.invoke(0f)
         runCatching { echoCanceler?.release() }
         echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
         runCatching {
             audioRecord?.stop()
             audioRecord?.release()
@@ -706,17 +728,25 @@ class GeminiLiveVoiceClient(
     }
 
     companion object {
-        private const val MAX_RETRIES = 1
+        internal const val MAX_RETRIES = 3
+        internal val RECONNECT_BACKOFF_MS = listOf(1000L, 3000L, 6000L)
         const val PREVIEW_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
         const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
         const val FALLBACK_GEMINI_LIVE_MODEL = "gemini-2.0-flash-live-001"
         const val SPEECH_RMS_THRESHOLD = 0.08f
+        const val BARGE_IN_RMS_THRESHOLD = 0.14f
         const val SILENCE_COMMIT_MS = 2300L
         const val MAX_UTTERANCE_MS = 30_000L
         const val NO_SPEECH_TIMEOUT_MS = 10_000L
         const val MIN_SPEECH_MS = 250L
         const val THINKING_WATCHDOG_MS = 15_000L
         const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
+
+        internal fun preferredModelOrder(): List<String> = listOf(
+            DEFAULT_GEMINI_LIVE_MODEL,
+            PREVIEW_GEMINI_LIVE_MODEL,
+            FALLBACK_GEMINI_LIVE_MODEL
+        )
 
         internal fun resolvePreferredGeminiLiveModel(
             requestedModel: String,
@@ -731,12 +761,7 @@ class GeminiLiveVoiceClient(
                     return cleanReq
                 }
             }
-            val preferredOrder = listOf(
-                PREVIEW_GEMINI_LIVE_MODEL,
-                DEFAULT_GEMINI_LIVE_MODEL,
-                FALLBACK_GEMINI_LIVE_MODEL
-            )
-            for (cand in preferredOrder) {
+            for (cand in preferredModelOrder()) {
                 if (normalizedList.any { it.equals(cand, ignoreCase = true) }) return cand
             }
             val anyLive = normalizedList.firstOrNull {

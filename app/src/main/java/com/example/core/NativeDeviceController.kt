@@ -157,12 +157,19 @@ class NativeDeviceController(private val context: Context) {
         if (prefixHits.size == 1) return AppResolution(prefixHits.first(), emptyList())
         if (prefixHits.size > 1) return AppResolution(null, prefixHits.take(5))
 
-        // 4. Fuzzy contains / edit-distance <= 2
-        val fuzzyHits = apps.filter { app ->
-            val l = app.label.lowercase(Locale.ROOT)
-            l.contains(normalized) || levenshtein(l, normalized) <= 2
+        // 4. High-confidence fuzzy match (guard short queries against unrelated matches)
+        val fuzzyHits = if (normalized.length < 3) {
+            emptyList()
+        } else {
+            val maxDist = if (normalized.length >= 6) 2 else 1
+            apps.filter { app ->
+                val l = app.label.lowercase(Locale.ROOT)
+                (normalized.length >= 4 && l.contains(normalized)) || levenshtein(l, normalized) <= maxDist
+            }
         }
-        if (fuzzyHits.size == 1) return AppResolution(fuzzyHits.first(), emptyList())
+        if (fuzzyHits.size == 1 && levenshtein(fuzzyHits.first().label.lowercase(Locale.ROOT), normalized) <= 2) {
+            return AppResolution(fuzzyHits.first(), emptyList())
+        }
         return AppResolution(null, fuzzyHits.take(5))
     }
 

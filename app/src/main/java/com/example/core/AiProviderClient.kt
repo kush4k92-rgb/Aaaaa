@@ -172,16 +172,32 @@ class AiProviderClient(
     }
 
     internal fun isLoopbackBaseUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        return lower.startsWith("http://127.0.0.1") ||
-            lower.startsWith("http://localhost") ||
-            lower.startsWith("http://10.0.2.2")
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val host = runCatching { java.net.URI(trimmed).host?.lowercase().orEmpty() }.getOrDefault("")
+            .ifBlank {
+                trimmed.substringAfter("://", trimmed)
+                    .substringBefore('/')
+                    .substringBefore(':')
+                    .lowercase()
+            }
+        return host == "localhost" ||
+            host == "127.0.0.1" ||
+            host == "10.0.2.2" ||
+            host.startsWith("192.168.") ||
+            host.startsWith("10.")
     }
 
     private fun isKnownFreeModel(provider: ProviderProfileEntity): Boolean {
         val id = provider.modelId.lowercase()
+        val isGeminiFreeTier = provider.protocol == "gemini" &&
+            (id.contains("flash") || id.contains("lite")) &&
+            !id.contains("image") &&
+            !id.contains("imagen") &&
+            !id.contains("veo")
         return provider.isFreeModel ||
             id.contains(":free") ||
+            isGeminiFreeTier ||
             isLoopbackBaseUrl(provider.baseUrl)
     }
 
@@ -264,9 +280,16 @@ class AiProviderClient(
                             .build()
                     }
                     else -> {
+                        val isOpenRouter = cleanBase.contains("openrouter.ai", ignoreCase = true)
                         Request.Builder()
                             .url("$cleanBase/models")
-                            .apply { if (cleanKey.isNotBlank()) addHeader("Authorization", "Bearer $cleanKey") }
+                            .apply {
+                                if (cleanKey.isNotBlank()) addHeader("Authorization", "Bearer $cleanKey")
+                                if (isOpenRouter) {
+                                    addHeader("HTTP-Referer", "https://jarvis-app.local")
+                                    addHeader("X-Title", "JARVIS 2.0")
+                                }
+                            }
                             .get()
                             .build()
                     }
@@ -1600,10 +1623,17 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             // Prevent OpenRouter HTTP 402 from reserving the model's full 65536 token window on free credits.
             bodyJson.put("max_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
         }
+        val isOpenRouter = base.contains("openrouter.ai", ignoreCase = true)
         return Request.Builder()
             .url("${normalizeBaseUrl(base)}/chat/completions")
             .addHeader("Content-Type", "application/json")
-            .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer ${apiKey.trim()}") }
+            .apply {
+                if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer ${apiKey.trim()}")
+                if (isOpenRouter) {
+                    addHeader("HTTP-Referer", "https://jarvis-app.local")
+                    addHeader("X-Title", "JARVIS 2.0")
+                }
+            }
             .post(bodyJson.toString().toRequestBody(jsonMedia))
             .build()
     }

@@ -108,4 +108,37 @@ class MultilingualNluTest {
         assertEquals("youtube", hiOpen.appQuery)
         assertTrue(hiOpen.actionQuery?.contains("short", ignoreCase = true) == true)
     }
+
+    @Test
+    fun `corrective negations resolve to final affirmative intent instead of blanket block`() {
+        val waToYt = MultilingualNlu.parse("WhatsApp mat kholo, YouTube kholo")
+        assertTrue("Expected OpenApp(youtube), got $waToYt", waToYt is NluIntent.OpenApp)
+        assertEquals("youtube", (waToYt as NluIntent.OpenApp).appQuery)
+
+        val enSwitch = MultilingualNlu.parse("Don't open WhatsApp, open Chrome")
+        assertTrue("Expected OpenApp(chrome), got $enSwitch", enSwitch is NluIntent.OpenApp)
+        assertEquals("chrome", (enSwitch as NluIntent.OpenApp).appQuery)
+
+        val alarmCorrection = MultilingualNlu.extractCorrectiveAffirmativeClause("5 baje nahi 7 baje alarm lagao")
+        assertEquals("7 baje alarm lagao", alarmCorrection)
+        val alarmParsed = MultilingualNlu.parse("5 baje nahi 7 baje alarm lagao")
+        assertTrue("Correction must not be blanket-blocked as NegatedAction: $alarmParsed", alarmParsed !is NluIntent.NegatedAction)
+    }
+
+    @Test
+    fun `multi-step Play Store and YouTube navigation route to AppAutomation while questions stay QuestionOnly`() {
+        val playProtect = MultilingualNlu.parse("Play Store jao aur setting mein jakar dekho ki Play Protect on hai ya nahin")
+        assertTrue("Expected AppAutomation, got $playProtect", playProtect is NluIntent.AppAutomation)
+        assertEquals("play store", (playProtect as NluIntent.AppAutomation).appQuery)
+
+        val ytProfile = MultilingualNlu.parse("YouTube open karke uski profile per jao")
+        assertTrue("Expected AppAutomation, got $ytProfile", ytProfile is NluIntent.AppAutomation)
+        assertEquals("youtube", (ytProfile as NluIntent.AppAutomation).appQuery)
+
+        val canOpenYt = MultilingualNlu.parse("YouTube khol sakte ho kya?")
+        assertTrue("Expected QuestionOnly, got $canOpenYt", canOpenYt is NluIntent.QuestionOnly)
+
+        val whatIsPlayProtect = MultilingualNlu.parse("Play Protect kya hota hai?")
+        assertTrue("Expected QuestionOnly, got $whatIsPlayProtect", whatIsPlayProtect is NluIntent.QuestionOnly)
+    }
 }
