@@ -306,7 +306,7 @@ class JarvisCallAndProviderTest {
             providerLabel = "Gemini TTS"
         )
         assertEquals(
-            "Rate limit / quota reached on Gemini TTS (HTTP 429). Locked model was not changed.",
+            "Rate limit / quota reached on Gemini TTS (HTTP 429). Model: gemini-2.5-flash-preview-tts. Locked model was not changed.",
             formatted429
         )
         assertTrue(!formatted429.contains("{"))

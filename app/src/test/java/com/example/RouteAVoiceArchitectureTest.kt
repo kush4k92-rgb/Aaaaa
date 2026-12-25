@@ -137,7 +137,11 @@ class RouteAVoiceArchitectureTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
             val orchestrator = VoiceSessionOrchestrator(
                 ownScope = scope,
-                reconnectBackoffMs = listOf(1L, 2L, 4L, 8L),
+                reconnectBackoffMs = listOf(1L, 2L, 4L),
+                maxReconnectAttempts = 3,
+                connectingTimeoutMs = 0L,
+                transcribingTimeoutMs = 0L,
+                thinkingTimeoutMs = 0L,
                 delayFn = { }
             )
             orchestrator.startSession(
@@ -158,18 +162,22 @@ class RouteAVoiceArchitectureTest {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Same-Model Exponential Backoff Reconnection (1s, 2s, 4s, 8s)
+    // 3. Same-Model Bounded Exponential Backoff Reconnection (1s, 2s, 4s; max 3)
     // -------------------------------------------------------------------------
 
     @Test
-    fun `orchestrator reconnects exact same starter with 1s 2s 4s 8s backoff on NetworkDisconnected`() = runBlocking {
-        assertEquals(listOf(1000L, 2000L, 4000L, 8000L), VoiceSessionOrchestrator.DEFAULT_RECONNECT_BACKOFF_MS)
+    fun `orchestrator reconnects exact same starter with 1s 2s 4s backoff and stops after 3 exhausted retries`() = runBlocking {
+        assertEquals(listOf(1000L, 2000L, 4000L), VoiceSessionOrchestrator.DEFAULT_RECONNECT_BACKOFF_MS)
+        assertEquals(3, VoiceSessionOrchestrator.DEFAULT_MAX_RECONNECT_ATTEMPTS)
 
         val recordedDelays = CopyOnWriteArrayList<Long>()
         val attempts = CopyOnWriteArrayList<Int>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val orchestrator = VoiceSessionOrchestrator(
             ownScope = scope,
+            connectingTimeoutMs = 0L,
+            transcribingTimeoutMs = 0L,
+            thinkingTimeoutMs = 0L,
             delayFn = { ms -> recordedDelays.add(ms) }
         )
 
@@ -179,14 +187,14 @@ class RouteAVoiceArchitectureTest {
         )
         assertEquals(listOf(0), attempts)
 
-        // Simulate 4 transient network drops -> expects 1000, 2000, 4000, 8000 delays
+        // Simulate 3 transient network drops -> expects 1000, 2000, 4000 delays
         val drop = VoiceError.NetworkDisconnected("Socket EOF")
         assertTrue(drop.isRecoverable)
-        repeat(4) {
+        repeat(3) {
             orchestrator.onError(drop)
         }
-        assertEquals(listOf(1000L, 2000L, 4000L, 8000L), recordedDelays)
-        assertEquals(listOf(0, 1, 2, 3, 4), attempts)
+        assertEquals(listOf(1000L, 2000L, 4000L), recordedDelays)
+        assertEquals(listOf(0, 1, 2, 3), attempts)
         assertTrue(orchestrator.isUserVoiceSessionActive.value)
 
         // Recovery resets backoff counter to 1000ms
@@ -195,7 +203,16 @@ class RouteAVoiceArchitectureTest {
         orchestrator.onError(drop)
         assertEquals(1000L, recordedDelays.last())
 
-        // Non-recoverable 401 halts reconnection immediately
+        // 3 consecutive drops followed by a 4th exhausts bounded retries -> ERROR & inactive
+        orchestrator.onError(drop)
+        orchestrator.onError(drop)
+        orchestrator.onError(drop)
+        assertEquals(VoiceSessionState.ERROR, orchestrator.state.value)
+        assertFalse(orchestrator.isUserVoiceSessionActive.value)
+        assertTrue(orchestrator.lastVoiceError.value?.actionableReason?.contains("exhausted", ignoreCase = true) == true)
+
+        // Fresh session stopped immediately by non-recoverable 401
+        orchestrator.startSession(starter = { attempts.add(it) }, stopper = { })
         orchestrator.onError(VoiceError.AuthenticationFailed("Gemini", 401))
         assertEquals(VoiceSessionState.ERROR, orchestrator.state.value)
         assertFalse(orchestrator.isUserVoiceSessionActive.value)
@@ -203,12 +220,15 @@ class RouteAVoiceArchitectureTest {
     }
 
     @Test
-    fun `explicit stop cancels pending reconnection and returns to IDLE`() = runBlocking {
+    fun `explicit stop cancels pending reconnection and transitions to STOPPED`() = runBlocking {
         val gate = CompletableDeferred<Unit>()
         val attempts = AtomicInteger(0)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val orchestrator = VoiceSessionOrchestrator(
             ownScope = scope,
+            connectingTimeoutMs = 0L,
+            transcribingTimeoutMs = 0L,
+            thinkingTimeoutMs = 0L,
             delayFn = { gate.await() }
         )
         orchestrator.startSession(
@@ -225,7 +245,7 @@ class RouteAVoiceArchitectureTest {
         delay(50)
 
         assertEquals(1, attempts.get())
-        assertEquals(VoiceSessionState.IDLE, orchestrator.state.value)
+        assertEquals(VoiceSessionState.STOPPED, orchestrator.state.value)
         assertFalse(orchestrator.isUserVoiceSessionActive.value)
         scope.cancel()
     }
@@ -448,6 +468,7 @@ class RouteAVoiceArchitectureTest {
         delay(50)
 
         assertEquals("gemini-2.5-flash-native-audio-latest", fake.connectedConfig?.modelId)
+        assertTrue(states.contains(VoiceSessionState.READY))
         assertTrue(states.contains(VoiceSessionState.LISTENING))
 
         fake.emitEvent(TransportEvent.UserTranscript("Open YouTube", isFinal = true))

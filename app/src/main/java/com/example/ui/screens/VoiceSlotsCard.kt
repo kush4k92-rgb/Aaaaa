@@ -35,6 +35,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -77,11 +78,17 @@ import kotlinx.coroutines.launch
 fun VoiceAndIntelligenceSlotsCard(
     settings: JarvisSettings,
     providers: List<ProviderProfileEntity>,
+    slotHealth: Map<VoiceSlotType, com.example.core.voice.SlotHealthState> = emptyMap(),
     onPipelineModeChange: (VoicePipelineMode) -> Unit,
-    onSaveLockedSlot: (VoiceSlotType, providerId: String, modelId: String) -> Unit,
+    onSaveLockedSlot: (VoiceSlotType, providerId: String, modelId: String, voiceId: String) -> Unit,
+    onVerifySlot: suspend (VoiceSlotType) -> com.example.core.voice.SlotHealthState = {
+        com.example.core.voice.SlotHealthState()
+    },
     onFetchModelsForProvider: suspend (ProviderProfileEntity) -> ModelDiscoveryResult
 ) {
     val colors = JarvisTheme.colors
+    val scope = rememberCoroutineScope()
+    var verifyingSlot by remember { mutableStateOf<VoiceSlotType?>(null) }
     val activeMode = VoicePipelineMode.fromName(settings.voicePipelineMode)
     var editingSlot by remember { mutableStateOf<VoiceSlotType?>(null) }
 
@@ -140,8 +147,20 @@ fun VoiceAndIntelligenceSlotsCard(
                 }
                 val binding = settings.slotFor(slotType)
                 val provName = providers.firstOrNull { it.id == binding.providerId }?.vendor.orEmpty()
+                val health = slotHealth[slotType]
+                val statusLabel = when {
+                    health != null && health.status != com.example.core.voice.SlotVerificationStatus.UNCONFIGURED -> health.status.label
+                    binding.isConfigured -> com.example.core.voice.SlotVerificationStatus.CONFIGURED.label
+                    else -> com.example.core.voice.SlotVerificationStatus.UNCONFIGURED.label
+                }
                 val summary = when {
-                    binding.isConfigured && provName.isNotBlank() -> "$provName • ${binding.modelId}"
+                    binding.isConfigured && provName.isNotBlank() -> buildString {
+                        append("$provName • ${binding.modelId}")
+                        if (binding.voiceId.isNotBlank()) append(" (${binding.voiceId})")
+                        if (slotType == VoiceSlotType.STT) {
+                            append(if (binding.isStreamingCapable) " • Live" else " • Batch")
+                        }
+                    }
                     binding.modelId.isNotBlank() -> binding.modelId
                     else -> "Not locked"
                 }
@@ -164,9 +183,9 @@ fun VoiceAndIntelligenceSlotsCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${slotType.slotNumber}. ${slotType.displayTitle}",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
-                            color = colors.textPrimary,
+                            text = "${slotType.slotNumber}. ${slotType.displayTitle} · $statusLabel",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                            color = if (health?.status == com.example.core.voice.SlotVerificationStatus.FAILED) colors.error else colors.textPrimary,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -178,6 +197,38 @@ fun VoiceAndIntelligenceSlotsCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    if (binding.isConfigured) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = verifyingSlot == null) {
+                                    verifyingSlot = slotType
+                                    scope.launch {
+                                        onVerifySlot(slotType)
+                                        verifyingSlot = null
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .testTag("verify_slot_btn_${slotType.name.lowercase()}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (verifyingSlot == slotType) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = colors.accent
+                                )
+                            } else {
+                                Text(
+                                    text = "Verify",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.accent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
@@ -198,8 +249,8 @@ fun VoiceAndIntelligenceSlotsCard(
             providerModelsCacheJson = settings.providerModelsCacheJson,
             onDismiss = { editingSlot = null },
             onFetchModels = onFetchModelsForProvider,
-            onConfirm = { providerId, modelId ->
-                onSaveLockedSlot(slotType, providerId, modelId)
+            onConfirm = { providerId, modelId, voiceId ->
+                onSaveLockedSlot(slotType, providerId, modelId, voiceId)
                 editingSlot = null
             }
         )
@@ -215,7 +266,7 @@ private fun LockedSlotPickerSheet(
     providerModelsCacheJson: String,
     onDismiss: () -> Unit,
     onFetchModels: suspend (ProviderProfileEntity) -> ModelDiscoveryResult,
-    onConfirm: (providerId: String, modelId: String) -> Unit
+    onConfirm: (providerId: String, modelId: String, voiceId: String) -> Unit
 ) {
     val colors = JarvisTheme.colors
     val scope = rememberCoroutineScope()
@@ -230,6 +281,9 @@ private fun LockedSlotPickerSheet(
     }
     var selectedModelId by remember(slotType, initialSlot) {
         mutableStateOf(initialSlot.modelId)
+    }
+    var selectedVoiceId by remember(slotType, initialSlot) {
+        mutableStateOf(initialSlot.voiceId)
     }
     var searchQuery by remember { mutableStateOf("") }
     var fetching by remember { mutableStateOf(false) }
@@ -493,9 +547,25 @@ private fun LockedSlotPickerSheet(
                 }
             }
 
+            if (slotType == VoiceSlotType.LIVE_VOICE || slotType == VoiceSlotType.TTS) {
+                OutlinedTextField(
+                    value = selectedVoiceId,
+                    onValueChange = { selectedVoiceId = it },
+                    label = { Text("Voice ID (optional)") },
+                    placeholder = { Text("e.g., Kore, nova, ElevenLabs voice_id") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("slot_picker_voice_id_input")
+                )
+            }
             Spacer(modifier = Modifier.height(4.dp))
             Button(
-                onClick = { onConfirm(selectedProviderId, selectedModelId.ifBlank { searchQuery.trim() }) },
+                onClick = {
+                    onConfirm(
+                        selectedProviderId,
+                        selectedModelId.ifBlank { searchQuery.trim() },
+                        selectedVoiceId.trim()
+                    )
+                },
                 enabled = selectedProviderId.isNotBlank() && (selectedModelId.isNotBlank() || searchQuery.isNotBlank()),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.accent,

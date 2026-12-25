@@ -304,7 +304,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             slotType = type,
             provider = prov,
             modelId = slot.modelId.trim(),
-            apiKey = key.trim()
+            apiKey = key.trim(),
+            voiceId = slot.voiceId.trim(),
+            isStreamingCapable = slot.isStreamingCapable
         )
     }
 

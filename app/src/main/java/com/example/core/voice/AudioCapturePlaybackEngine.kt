@@ -1,7 +1,9 @@
 package com.example.core.voice
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -13,31 +15,52 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+
+enum class AudioOutputRoute {
+    SPEAKER,
+    EARPIECE,
+    BLUETOOTH
+}
 
 /**
  * Single-owner Android microphone capture and low-latency streaming playback engine.
- * - Captures 16kHz Mono PCM16 via `VOICE_COMMUNICATION`.
- * - Attaches hardware AcousticEchoCanceler, NoiseSuppressor, and AutomaticGainControl when available.
- * - Plays incoming PCM16 chunks immediately via `AudioTrack` (`MODE_STREAM`, `USAGE_VOICE_COMMUNICATION`).
- * - Manages `AudioFocusRequest` cleanly across incoming call focus losses.
- * - Guarantees resource release via `try/finally` so the mic is never leaked.
+ * - Uses a monotonic `captureSessionId` + lock object so a cancelled previous capture job
+ *   can NEVER stop or release a newly created `AudioRecord` or `AudioTrack`.
+ * - Verifies `RECORD_AUDIO` permission, `AudioRecord.STATE_INITIALIZED`, negative `read()` errors,
+ *   and detects sustained silent/zero-PCM capture (>2.5s) to prevent infinite `LISTENING` hangs.
+ * - Resets internal mute state cleanly on every fresh session start unless explicitly muted.
+ * - Attaches hardware `AcousticEchoCanceler`, `NoiseSuppressor`, and `AutomaticGainControl`
+ *   with safe availability checks and guaranteed `.release()`.
+ * - Supports dynamic sample rates + pure-Kotlin PCM16 linear resampling (`16kHz <-> 24kHz`).
  */
 class AudioCapturePlaybackEngine(
     context: Context,
-    private val inputSampleRateHz: Int = 16000,
+    private val defaultInputSampleRateHz: Int = 16000,
     private val defaultOutputSampleRateHz: Int = 24000
 ) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val ownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val captureLock = Any()
+    private val captureSessionSeq = AtomicLong(0L)
+
+    private val playbackLock = Any()
+    private val playbackSessionSeq = AtomicLong(0L)
 
     private var focusRequest: AudioFocusRequest? = null
     private var focusLossHandler: ((pausedByFocusLoss: Boolean) -> Unit)? = null
@@ -76,6 +99,7 @@ class AudioCapturePlaybackEngine(
 
     val capturing: Boolean get() = isCapturing.get()
     val playing: Boolean get() = isPlaying.get()
+    val muted: Boolean get() = isMuted.get()
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)
@@ -83,6 +107,40 @@ class AudioCapturePlaybackEngine(
 
     fun setOnFocusChange(listener: ((pausedByFocusLoss: Boolean) -> Unit)?) {
         focusLossHandler = listener
+    }
+
+    fun applyOutputRoute(route: AudioOutputRoute) {
+        runCatching {
+            when (route) {
+                AudioOutputRoute.SPEAKER -> {
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = true
+                }
+                AudioOutputRoute.EARPIECE -> {
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = false
+                }
+                AudioOutputRoute.BLUETOOTH -> {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = true
+                }
+            }
+        }
     }
 
     fun requestAudioFocus(): Boolean {
@@ -125,128 +183,231 @@ class AudioCapturePlaybackEngine(
         }
     }
 
+    fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
     /**
-     * Starts continuous 16kHz Mono PCM16 capture on `scope` (guaranteed cleanup on cancel/error).
-     * Returns a [VoiceError] if hardware initialization or mic permission fails, or null on success.
+     * Starts continuous PCM16 capture on `scope` under a unique monotonic `captureSessionId`.
+     * Returns a [VoiceError] immediately if permission or hardware initialization fails,
+     * or `null` once `AudioRecord` is initialized and actively recording.
      */
     @SuppressLint("MissingPermission")
     fun startCapture(
         scope: CoroutineScope = ownScope,
-        chunkBytes: Int = 1600, // ~50ms at 16kHz mono PCM16
+        sampleRateHz: Int = defaultInputSampleRateHz,
+        chunkBytes: Int = (sampleRateHz / 10), // ~50ms at 16-bit mono
+        resetMute: Boolean = true,
+        onCaptureError: ((VoiceError) -> Unit)? = null,
         onPcmChunk: (pcm16: ByteArray, length: Int, rmsLevel: Float) -> Unit
     ): VoiceError? {
-        stopCapture()
-        val minBuf = AudioRecord.getMinBufferSize(
-            inputSampleRateHz,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            return VoiceError.AudioHardwareFailure("Microphone buffer unavailable")
-        }
-
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                inputSampleRateHz,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf * 2, chunkBytes * 2)
-            )
-        } catch (se: SecurityException) {
+        if (!hasRecordAudioPermission()) {
             return VoiceError.MicPermissionDenied
-        } catch (t: Throwable) {
-            return VoiceError.AudioHardwareFailure(t.localizedMessage ?: "AudioRecord init failed")
         }
 
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { record.release() }
-            return VoiceError.AudioHardwareFailure("AudioRecord failed to initialize")
-        }
+        val sessionId: Long
+        val record: AudioRecord
+        val effects: AudioEffectsBundle
 
-        attachAudioEffects(record.audioSessionId)
-        audioRecord = record
+        synchronized(captureLock) {
+            stopCaptureLocked()
+            if (resetMute) {
+                isMuted.set(false)
+            }
+            val safeChunkBytes = chunkBytes.coerceAtLeast(640).let { if (it % 2 == 0) it else it + 1 }
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRateHz,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                return VoiceError.AudioHardwareFailure("Microphone buffer unavailable for ${sampleRateHz}Hz.")
+            }
 
-        try {
-            record.startRecording()
-        } catch (t: Throwable) {
-            releaseRecordAndEffects()
-            return VoiceError.AudioHardwareFailure(t.localizedMessage ?: "startRecording failed")
-        }
+            val created = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sampleRateHz,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf * 2, safeChunkBytes * 2)
+                )
+            } catch (se: SecurityException) {
+                return VoiceError.MicPermissionDenied
+            } catch (t: Throwable) {
+                return VoiceError.AudioHardwareFailure(t.localizedMessage ?: "AudioRecord init failed")
+            }
 
-        isCapturing.set(true)
-        captureJob = scope.launch(Dispatchers.IO) {
-            val buffer = ByteArray(chunkBytes)
+            if (created.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { created.release() }
+                return VoiceError.AudioHardwareFailure("AudioRecord failed to initialize. Check if another app is using the mic.")
+            }
+
+            effects = attachAudioEffects(created.audioSessionId)
             try {
-                while (isActive && isCapturing.get()) {
-                    val read = record.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        if (isMuted.get()) {
-                            onPcmChunk(ByteArray(0), 0, 0f)
-                            continue
+                created.startRecording()
+            } catch (t: Throwable) {
+                releaseEffects(effects)
+                runCatching { created.release() }
+                return VoiceError.AudioHardwareFailure(t.localizedMessage ?: "startRecording failed")
+            }
+
+            sessionId = captureSessionSeq.incrementAndGet()
+            record = created
+            audioRecord = created
+            echoCanceler = effects.aec
+            noiseSuppressor = effects.ns
+            gainControl = effects.agc
+            isCapturing.set(true)
+
+            val job = scope.launch(Dispatchers.IO) {
+                val buffer = ByteArray(safeChunkBytes)
+                var silentStartMs = 0L
+                var sawNonZeroFrame = false
+                var reportedSilenceError = false
+                try {
+                    while (isActive && captureSessionSeq.get() == sessionId) {
+                        val read = runCatching {
+                            record.read(buffer, 0, buffer.size)
+                        }.getOrDefault(AudioRecord.ERROR_INVALID_OPERATION)
+
+                        if (captureSessionSeq.get() != sessionId) break
+
+                        if (read > 0) {
+                            if (isMuted.get()) {
+                                silentStartMs = 0L
+                                onPcmChunk(ByteArray(0), 0, 0f)
+                                continue
+                            }
+                            val copy = buffer.copyOf(read)
+                            val maxAbs = computePeakAbs(copy, read)
+                            if (maxAbs > ZERO_PCM_PEAK_THRESHOLD) {
+                                sawNonZeroFrame = true
+                                silentStartMs = 0L
+                            } else if (!sawNonZeroFrame && !reportedSilenceError) {
+                                val now = System.currentTimeMillis()
+                                if (silentStartMs == 0L) {
+                                    silentStartMs = now
+                                } else if (now - silentStartMs >= SILENT_MIC_TIMEOUT_MS) {
+                                    reportedSilenceError = true
+                                    onCaptureError?.invoke(
+                                        VoiceError.AudioHardwareFailure(
+                                            detail = "Microphone capturing silence or blocked by another app",
+                                            failedStage = "Mic"
+                                        )
+                                    )
+                                    break
+                                }
+                            }
+                            val level = VoiceActivityDetector.computeNormalizedRms(copy, read)
+                            onPcmChunk(copy, read, level)
+                        } else if (
+                            read == AudioRecord.ERROR_INVALID_OPERATION ||
+                            read == AudioRecord.ERROR_BAD_VALUE ||
+                            read == AudioRecord.ERROR_DEAD_OBJECT
+                        ) {
+                            onCaptureError?.invoke(
+                                VoiceError.AudioHardwareFailure(
+                                    detail = "Microphone read error (code $read)",
+                                    failedStage = "Mic"
+                                )
+                            )
+                            break
                         }
-                        val copy = buffer.copyOf(read)
-                        val level = VoiceActivityDetector.computeNormalizedRms(copy, read)
-                        onPcmChunk(copy, read, level)
-                    } else if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_BAD_VALUE) {
-                        break
+                    }
+                } finally {
+                    // Only release if THIS session still owns the hardware handle
+                    synchronized(captureLock) {
+                        if (captureSessionSeq.get() == sessionId) {
+                            isCapturing.set(false)
+                            releaseRecordAndEffectsLocked(record, effects)
+                            if (audioRecord === record) {
+                                audioRecord = null
+                                echoCanceler = null
+                                noiseSuppressor = null
+                                gainControl = null
+                            }
+                        } else {
+                            // Still guarantee our own local handle is released cleanly
+                            releaseEffects(effects)
+                            runCatching {
+                                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+                            }
+                            runCatching { record.release() }
+                        }
                     }
                 }
-            } finally {
-                isCapturing.set(false)
-                releaseRecordAndEffects()
             }
+            captureJob = job
         }
         return null
     }
 
     fun stopCapture() {
+        synchronized(captureLock) {
+            stopCaptureLocked()
+        }
+    }
+
+    private fun stopCaptureLocked() {
+        // Bump sequence first so any active coroutine knows it no longer owns the slot
+        captureSessionSeq.incrementAndGet()
         isCapturing.set(false)
         captureJob?.cancel()
         captureJob = null
-        releaseRecordAndEffects()
-    }
-
-    private fun attachAudioEffects(audioSessionId: Int) {
-        if (AcousticEchoCanceler.isAvailable()) {
-            runCatching {
-                echoCanceler = AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true }
-            }
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            runCatching {
-                noiseSuppressor = NoiseSuppressor.create(audioSessionId)?.apply { enabled = true }
-            }
-        }
-        if (AutomaticGainControl.isAvailable()) {
-            runCatching {
-                gainControl = AutomaticGainControl.create(audioSessionId)?.apply { enabled = true }
-            }
-        }
-    }
-
-    private fun releaseRecordAndEffects() {
-        runCatching { echoCanceler?.release() }
-        echoCanceler = null
-        runCatching { noiseSuppressor?.release() }
-        noiseSuppressor = null
-        runCatching { gainControl?.release() }
-        gainControl = null
         val rec = audioRecord
+        val fx = AudioEffectsBundle(echoCanceler, noiseSuppressor, gainControl)
         audioRecord = null
+        echoCanceler = null
+        noiseSuppressor = null
+        gainControl = null
         if (rec != null) {
-            runCatching {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
-                }
-            }
-            runCatching { rec.release() }
+            releaseRecordAndEffectsLocked(rec, fx)
+        } else {
+            releaseEffects(fx)
         }
+    }
+
+    private data class AudioEffectsBundle(
+        val aec: AcousticEchoCanceler?,
+        val ns: NoiseSuppressor?,
+        val agc: AutomaticGainControl?
+    )
+
+    private fun attachAudioEffects(audioSessionId: Int): AudioEffectsBundle {
+        val aec = if (runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false)) {
+            runCatching { AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        val ns = if (runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)) {
+            runCatching { NoiseSuppressor.create(audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        val agc = if (runCatching { AutomaticGainControl.isAvailable() }.getOrDefault(false)) {
+            runCatching { AutomaticGainControl.create(audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        return AudioEffectsBundle(aec, ns, agc)
+    }
+
+    private fun releaseEffects(bundle: AudioEffectsBundle) {
+        runCatching { bundle.aec?.release() }
+        runCatching { bundle.ns?.release() }
+        runCatching { bundle.agc?.release() }
+    }
+
+    private fun releaseRecordAndEffectsLocked(record: AudioRecord, effects: AudioEffectsBundle) {
+        releaseEffects(effects)
+        runCatching {
+            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop()
+            }
+        }
+        runCatching { record.release() }
     }
 
     /**
      * Ensures the streaming [AudioTrack] playback loop is active and enqueues a PCM16 chunk.
+     * Automatically strips WAV headers if present and handles dynamic sample rates safely.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun enqueuePlayback(
         pcm16: ByteArray,
         sampleRateHz: Int = defaultOutputSampleRateHz,
@@ -254,71 +415,84 @@ class AudioCapturePlaybackEngine(
         onPlaybackStateChanged: ((playing: Boolean) -> Unit)? = null
     ) {
         if (pcm16.isEmpty()) return
-        if (playbackJob?.isActive != true) {
-            playbackQueue = Channel(Channel.UNLIMITED)
-            playbackJob = scope.launch(Dispatchers.IO) {
-                try {
-                    for ((bytes, rate) in playbackQueue) {
-                        if (!isActive) break
-                        ensureTrack(rate)
-                        val track = audioTrack ?: continue
-                        if (!isPlaying.getAndSet(true)) {
-                            onPlaybackStateChanged?.invoke(true)
+        val (cleanPcm, effectiveRate) = normalizeAudioChunk(pcm16, sampleRateHz)
+        if (cleanPcm.isEmpty()) return
+
+        synchronized(playbackLock) {
+            if (playbackJob?.isActive != true) {
+                val myPlaySeq = playbackSessionSeq.incrementAndGet()
+                val queue = Channel<Pair<ByteArray, Int>>(Channel.UNLIMITED)
+                playbackQueue = queue
+                playbackJob = scope.launch(Dispatchers.IO) {
+                    try {
+                        for ((bytes, rate) in queue) {
+                            if (!isActive || playbackSessionSeq.get() != myPlaySeq) break
+                            val track = synchronized(playbackLock) {
+                                ensureTrackLocked(rate)
+                            } ?: continue
+                            if (!isPlaying.getAndSet(true)) {
+                                onPlaybackStateChanged?.invoke(true)
+                            }
+                            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                runCatching { track.play() }
+                            }
+                            var offset = 0
+                            while (offset < bytes.size && isActive && isPlaying.get() && playbackSessionSeq.get() == myPlaySeq) {
+                                val written = runCatching {
+                                    track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_BLOCKING)
+                                }.getOrDefault(-1)
+                                if (written <= 0) break
+                                offset += written
+                            }
+                            if (queue.isEmpty && isPlaying.getAndSet(false)) {
+                                onPlaybackStateChanged?.invoke(false)
+                            }
                         }
-                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                            runCatching { track.play() }
-                        }
-                        var offset = 0
-                        while (offset < bytes.size && isActive && isPlaying.get()) {
-                            val written = runCatching {
-                                track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_BLOCKING)
-                            }.getOrDefault(-1)
-                            if (written <= 0) break
-                            offset += written
-                        }
-                        if (playbackQueue.isEmpty && isPlaying.getAndSet(false)) {
+                    } finally {
+                        if (playbackSessionSeq.get() == myPlaySeq && isPlaying.getAndSet(false)) {
                             onPlaybackStateChanged?.invoke(false)
                         }
                     }
-                } finally {
-                    if (isPlaying.getAndSet(false)) {
-                        onPlaybackStateChanged?.invoke(false)
-                    }
                 }
             }
+            playbackQueue.trySend(cleanPcm to effectiveRate)
         }
-        playbackQueue.trySend(pcm16 to sampleRateHz)
     }
 
     /**
      * Instant barge-in flush: clears pending chunks and immediately pauses/flushes `AudioTrack`.
      */
     fun flushPlayback() {
-        isPlaying.set(false)
-        while (playbackQueue.tryReceive().isSuccess) {
-            // Drain queued audio chunks immediately
-        }
-        runCatching {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.play()
+        synchronized(playbackLock) {
+            isPlaying.set(false)
+            while (playbackQueue.tryReceive().isSuccess) {
+                // Drain queued audio chunks immediately
+            }
+            runCatching {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.play()
+            }
         }
     }
 
     fun releasePlayback() {
-        isPlaying.set(false)
-        playbackJob?.cancel()
-        playbackJob = null
-        while (playbackQueue.tryReceive().isSuccess) {
-            // Drain
-        }
-        val track = audioTrack
-        audioTrack = null
-        if (track != null) {
-            runCatching {
-                track.pause()
-                track.flush()
-                track.release()
+        synchronized(playbackLock) {
+            playbackSessionSeq.incrementAndGet()
+            isPlaying.set(false)
+            playbackJob?.cancel()
+            playbackJob = null
+            while (playbackQueue.tryReceive().isSuccess) {
+                // Drain
+            }
+            val track = audioTrack
+            audioTrack = null
+            if (track != null) {
+                runCatching {
+                    track.pause()
+                    track.flush()
+                    track.release()
+                }
             }
         }
     }
@@ -330,8 +504,8 @@ class AudioCapturePlaybackEngine(
         focusLossHandler = null
     }
 
-    private fun ensureTrack(sampleRateHz: Int) {
-        if (audioTrack != null && currentTrackSampleRate == sampleRateHz) return
+    private fun ensureTrackLocked(sampleRateHz: Int): AudioTrack? {
+        if (audioTrack != null && currentTrackSampleRate == sampleRateHz) return audioTrack
         val old = audioTrack
         audioTrack = null
         if (old != null) {
@@ -347,7 +521,7 @@ class AudioCapturePlaybackEngine(
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(sampleRateHz / 5 * 2) // >= ~200ms buffer
-        audioTrack = runCatching {
+        val created = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -367,5 +541,115 @@ class AudioCapturePlaybackEngine(
                 .build()
                 .apply { play() }
         }.getOrNull()
+        audioTrack = created
+        return created
+    }
+
+    companion object {
+        const val ZERO_PCM_PEAK_THRESHOLD = 4
+        const val SILENT_MIC_TIMEOUT_MS = 2500L
+
+        fun computePeakAbs(pcm16: ByteArray, length: Int = pcm16.size): Int {
+            var peak = 0
+            var i = 0
+            while (i + 1 < length) {
+                val lo = pcm16[i].toInt() and 0xFF
+                val hi = pcm16[i + 1].toInt()
+                val sample = abs(((hi shl 8) or lo).toShort().toInt())
+                if (sample > peak) peak = sample
+                i += 2
+            }
+            return peak
+        }
+
+        /**
+         * Strips a standard RIFF/WAVE header if present and extracts its embedded sample rate.
+         */
+        fun normalizeAudioChunk(bytes: ByteArray, defaultSampleRateHz: Int): Pair<ByteArray, Int> {
+            if (bytes.size > 44 &&
+                bytes[0] == 'R'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte() &&
+                bytes[8] == 'W'.code.toByte() &&
+                bytes[9] == 'A'.code.toByte() &&
+                bytes[10] == 'V'.code.toByte() &&
+                bytes[11] == 'E'.code.toByte()
+            ) {
+                val rate = ByteBuffer.wrap(bytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    .takeIf { it in 8000..48000 } ?: defaultSampleRateHz
+                // Locate "data" subchunk
+                var idx = 12
+                while (idx + 8 <= bytes.size) {
+                    val id = String(bytes, idx, 4, Charsets.US_ASCII)
+                    val sz = ByteBuffer.wrap(bytes, idx + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    if (id == "data") {
+                        val start = idx + 8
+                        val end = if (sz > 0) (start + sz).coerceAtMost(bytes.size) else bytes.size
+                        return bytes.copyOfRange(start, end) to rate
+                    }
+                    idx += 8 + sz.coerceAtLeast(0)
+                }
+                return bytes.copyOfRange(44, bytes.size) to rate
+            }
+            return bytes to defaultSampleRateHz
+        }
+
+        /**
+         * Pure-Kotlin linear resampler for Mono PCM16 (e.g., 16kHz -> 24kHz for OpenAI Realtime).
+         */
+        fun resamplePcm16(pcm16: ByteArray, fromRateHz: Int, toRateHz: Int): ByteArray {
+            if (fromRateHz <= 0 || toRateHz <= 0 || fromRateHz == toRateHz || pcm16.size < 4) {
+                return pcm16
+            }
+            val inSamples = pcm16.size / 2
+            val ratio = fromRateHz.toDouble() / toRateHz.toDouble()
+            val outSamples = (inSamples / ratio).toInt().coerceAtLeast(1)
+            val out = ByteArray(outSamples * 2)
+            val inBuf = ByteBuffer.wrap(pcm16, 0, inSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+            val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            val src = ShortArray(inSamples)
+            for (i in 0 until inSamples) src[i] = inBuf.short
+            for (i in 0 until outSamples) {
+                val pos = i * ratio
+                val idx0 = pos.toInt().coerceIn(0, inSamples - 1)
+                val idx1 = (idx0 + 1).coerceIn(0, inSamples - 1)
+                val frac = pos - idx0
+                val sample = (src[idx0] * (1.0 - frac) + src[idx1] * frac).toInt().coerceIn(-32768, 32767)
+                outBuf.putShort(sample.toShort())
+            }
+            return out
+        }
+
+        /**
+         * Tracks sustained silent/zero PCM frames deterministically (unit-testable).
+         */
+        class SilenceCaptureMonitor(private val timeoutMs: Long = SILENT_MIC_TIMEOUT_MS) {
+            private var sawNonZero = false
+            private var silentSinceMs = 0L
+
+            fun reset() {
+                sawNonZero = false
+                silentSinceMs = 0L
+            }
+
+            /**
+             * Returns `true` if the mic has delivered only zero/near-zero frames for >= [timeoutMs].
+             */
+            fun recordFrame(pcm16: ByteArray, length: Int, nowMs: Long): Boolean {
+                if (sawNonZero) return false
+                val peak = computePeakAbs(pcm16, length)
+                if (peak > ZERO_PCM_PEAK_THRESHOLD) {
+                    sawNonZero = true
+                    silentSinceMs = 0L
+                    return false
+                }
+                if (silentSinceMs == 0L) {
+                    silentSinceMs = nowMs
+                    return false
+                }
+                return (nowMs - silentSinceMs) >= timeoutMs
+            }
+        }
     }
 }

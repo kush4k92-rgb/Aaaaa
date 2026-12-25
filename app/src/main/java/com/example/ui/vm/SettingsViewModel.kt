@@ -246,10 +246,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val _slotHealth = MutableStateFlow<Map<com.example.core.voice.VoiceSlotType, com.example.core.voice.SlotHealthState>>(emptyMap())
+    val slotHealth: StateFlow<Map<com.example.core.voice.VoiceSlotType, com.example.core.voice.SlotHealthState>> = _slotHealth.asStateFlow()
+
     fun saveLockedSlot(
         slotType: com.example.core.voice.VoiceSlotType,
         providerId: String,
-        modelId: String
+        modelId: String,
+        voiceId: String = ""
     ) {
         val cleanPid = providerId.trim()
         val cleanMid = modelId.trim()
@@ -263,17 +267,65 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 cleanMid,
                 prov?.protocol ?: "openai_compat"
             )
+            val adapter = prov?.let { com.example.core.voice.adapters.VoiceProviderAdapterRegistry.resolve(it) }
+            val streamingCapable = adapter?.capabilities?.supportsStreamingStt == true &&
+                slotType == com.example.core.voice.VoiceSlotType.STT
             val locked = com.example.core.voice.LockedModelSlot(
                 providerId = cleanPid,
-                modelId = normalizedModel
+                modelId = normalizedModel,
+                voiceId = voiceId.trim(),
+                isStreamingCapable = streamingCapable
             )
             settingsStore.update { cur -> cur.withLockedSlot(slotType, locked) }
+            _slotHealth.value = _slotHealth.value + (
+                slotType to com.example.core.voice.SlotHealthState(
+                    status = com.example.core.voice.SlotVerificationStatus.CONFIGURED,
+                    detail = if (slotType == com.example.core.voice.VoiceSlotType.STT) {
+                        if (streamingCapable) "Streaming STT ready" else "Batch WAV STT"
+                    } else "Locked — tap Verify to test",
+                    lastCheckedAtMs = System.currentTimeMillis()
+                )
+            )
             if (slotType == com.example.core.voice.VoiceSlotType.LIVE_VOICE && prov != null) {
                 val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias) else null
                 speechController.updateActiveVoiceConfig(prov, key, normalizedModel, verified = true)
             }
             _settingsToast.value = "${slotType.displayTitle} locked: ${prov?.vendor ?: "Provider"} • $normalizedModel"
         }
+    }
+
+    suspend fun verifyLockedSlot(slotType: com.example.core.voice.VoiceSlotType): com.example.core.voice.SlotHealthState {
+        val slot = settings.value.slotFor(slotType)
+        if (!slot.isConfigured) {
+            val uncfg = com.example.core.voice.SlotHealthState(
+                status = com.example.core.voice.SlotVerificationStatus.UNCONFIGURED,
+                detail = "Lock a provider and model first."
+            )
+            _slotHealth.value = _slotHealth.value + (slotType to uncfg)
+            return uncfg
+        }
+        val prov = dao.getAllProvidersOnce().firstOrNull { it.id == slot.providerId }
+        if (prov == null) {
+            val missing = com.example.core.voice.SlotHealthState(
+                status = com.example.core.voice.SlotVerificationStatus.FAILED,
+                detail = "Saved provider no longer exists."
+            )
+            _slotHealth.value = _slotHealth.value + (slotType to missing)
+            return missing
+        }
+        val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias).orEmpty() else ""
+        val adapter = com.example.core.voice.adapters.VoiceProviderAdapterRegistry.resolve(prov)
+        val result = adapter.verifySlot(
+            slotType = slotType,
+            provider = prov,
+            modelId = slot.modelId,
+            apiKey = key,
+            voiceId = slot.voiceId.ifBlank { settings.value.selectedVoiceId },
+            httpClient = com.example.core.voice.StreamingVoicePipeline.defaultHttpClient()
+        )
+        _slotHealth.value = _slotHealth.value + (slotType to result)
+        _settingsToast.value = "${slotType.displayTitle}: ${result.status.label} — ${result.detail}"
+        return result
     }
 
     suspend fun discoverModelsForProvider(provider: ProviderProfileEntity): ModelDiscoveryResult {

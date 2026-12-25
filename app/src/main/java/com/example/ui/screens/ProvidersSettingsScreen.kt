@@ -153,7 +153,11 @@ fun ProvidersSettingsScreen(
     onReVerifyAllModels: () -> Unit = {},
     onVerifyMediaSlot: (slot: String) -> Unit = {},
     onPipelineModeChange: (com.example.core.voice.VoicePipelineMode) -> Unit = {},
-    onSaveLockedSlot: (com.example.core.voice.VoiceSlotType, providerId: String, modelId: String) -> Unit = { _, _, _ -> },
+    slotHealth: Map<com.example.core.voice.VoiceSlotType, com.example.core.voice.SlotHealthState> = emptyMap(),
+    onSaveLockedSlot: (com.example.core.voice.VoiceSlotType, providerId: String, modelId: String, voiceId: String) -> Unit = { _, _, _, _ -> },
+    onVerifySlot: suspend (com.example.core.voice.VoiceSlotType) -> com.example.core.voice.SlotHealthState = {
+        com.example.core.voice.SlotHealthState()
+    },
     onFetchModelsForProvider: suspend (ProviderProfileEntity) -> ModelDiscoveryResult = { ModelDiscoveryResult(false, emptyList(), "Not wired") },
     onBack: () -> Unit
 ) {
@@ -471,8 +475,10 @@ fun ProvidersSettingsScreen(
             VoiceAndIntelligenceSlotsCard(
                 settings = settings,
                 providers = providers,
+                slotHealth = slotHealth,
                 onPipelineModeChange = onPipelineModeChange,
                 onSaveLockedSlot = onSaveLockedSlot,
+                onVerifySlot = onVerifySlot,
                 onFetchModelsForProvider = onFetchModelsForProvider
             )
 

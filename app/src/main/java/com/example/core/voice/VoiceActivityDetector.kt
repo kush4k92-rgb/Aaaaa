@@ -12,23 +12,28 @@ sealed interface VadSignal {
 }
 
 /**
- * Pure-Kotlin, testable Voice Activity Detector with:
+ * Pure-Kotlin, testable Voice Activity Detector tuned for Hindi, Hinglish, Bhojpuri,
+ * English, and short commands ("haan", "ruko", "hello"):
  * - Adaptive EMA noise floor updated strictly during silence frames
- * - Patient end-of-speech silence detection (default 1900ms, within 1800ms–2200ms)
- * - Max utterance guard (default 30s)
+ * - Smoothed RMS energy to catch quiet speech without tripping on single-frame clicks
+ * - Patient end-of-speech silence tail (default 1750ms, within 1500ms–2000ms)
+ * - Bounded max utterance guard (default 30s)
  * - Sustained barge-in detection during SPEAKING (>= 180ms above AEC-adjusted RMS floor)
  */
 class VoiceActivityDetector(
-    val minSpeechMs: Long = 240L,
-    val endOfSpeechSilenceMs: Long = 1900L,
+    val minSpeechMs: Long = 180L,
+    val endOfSpeechSilenceMs: Long = 1750L,
     val maxUtteranceMs: Long = 30_000L,
     val bargeInHoldMs: Long = 180L,
-    val baseSpeechThreshold: Float = 0.065f,
+    val baseSpeechThreshold: Float = 0.055f,
     val baseBargeInThreshold: Float = 0.14f,
-    val noiseFloorMultiplier: Float = 2.6f,
-    val bargeInNoiseMultiplier: Float = 3.6f
+    val noiseFloorMultiplier: Float = 2.4f,
+    val bargeInNoiseMultiplier: Float = 3.5f
 ) {
-    var noiseFloor: Float = 0.015f
+    var noiseFloor: Float = 0.014f
+        private set
+
+    var smoothedRms: Float = 0f
         private set
 
     var isSpeechActive: Boolean = false
@@ -41,6 +46,7 @@ class VoiceActivityDetector(
 
     fun reset() {
         isSpeechActive = false
+        smoothedRms = 0f
         speechStartedAtMs = 0L
         lastSpeechAtMs = 0L
         bargeInStartedAtMs = 0L
@@ -48,7 +54,7 @@ class VoiceActivityDetector(
     }
 
     fun currentSpeechThreshold(): Float =
-        maxOf(baseSpeechThreshold, noiseFloor * noiseFloorMultiplier).coerceIn(0.04f, 0.45f)
+        maxOf(baseSpeechThreshold, noiseFloor * noiseFloorMultiplier).coerceIn(0.035f, 0.45f)
 
     fun currentBargeInThreshold(): Float =
         maxOf(baseBargeInThreshold, noiseFloor * bargeInNoiseMultiplier).coerceIn(0.10f, 0.65f)
@@ -63,6 +69,13 @@ class VoiceActivityDetector(
         isAssistantSpeaking: Boolean
     ): List<VadSignal> {
         val level = rmsLevel.coerceIn(0f, 1f)
+        // Light attack/release smoothing to reduce transient pops while reacting fast to speech
+        smoothedRms = if (level >= smoothedRms) {
+            smoothedRms * 0.25f + level * 0.75f
+        } else {
+            smoothedRms * 0.55f + level * 0.45f
+        }
+        val effective = maxOf(level, smoothedRms)
         val signals = mutableListOf<VadSignal>()
 
         if (isAssistantSpeaking) {
@@ -85,12 +98,12 @@ class VoiceActivityDetector(
             return signals
         }
 
-        // Assistant not speaking: clear barge-in tracking
         bargeInStartedAtMs = 0L
         bargeInEmittedForCurrentBurst = false
 
         val speechThreshold = currentSpeechThreshold()
-        if (level >= speechThreshold) {
+        val isSpeakingFrame = if (isSpeechActive) level >= speechThreshold else effective >= speechThreshold
+        if (isSpeakingFrame) {
             if (!isSpeechActive) {
                 isSpeechActive = true
                 speechStartedAtMs = nowMs
@@ -105,7 +118,6 @@ class VoiceActivityDetector(
             }
         } else {
             if (!isSpeechActive) {
-                // Adapt noise floor smoothly during silence only
                 noiseFloor = (noiseFloor * 0.94f + level * 0.06f).coerceIn(0.005f, 0.25f)
             } else {
                 val spokeDuration = lastSpeechAtMs - speechStartedAtMs
@@ -118,7 +130,6 @@ class VoiceActivityDetector(
                     isSpeechActive = false
                     signals += VadSignal.SpeechEnd
                 } else if (spokeDuration < minSpeechMs && silenceDuration >= 500L) {
-                    // Discard brief transient mic blip
                     isSpeechActive = false
                     speechStartedAtMs = 0L
                     lastSpeechAtMs = 0L
@@ -143,7 +154,7 @@ class VoiceActivityDetector(
                 i += 2
             }
             val rms = sqrt(sumSq / sampleCount)
-            return (rms * 4.5).toFloat().coerceIn(0f, 1f)
+            return (rms * 5.0).toFloat().coerceIn(0f, 1f)
         }
     }
 }

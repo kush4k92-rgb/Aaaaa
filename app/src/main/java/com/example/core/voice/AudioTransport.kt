@@ -12,7 +12,7 @@ data class TransportToolDeclaration(
 )
 
 /**
- * Exact session configuration locked to ONE provider and ONE model.
+ * Exact session configuration locked to ONE provider, ONE model, and ONE voice ID.
  * No fallback arrays or alternate keys are permitted in this contract.
  */
 data class TransportSessionConfig(
@@ -25,8 +25,9 @@ data class TransportSessionConfig(
     val systemInstruction: String,
     val inputSampleRateHz: Int = 16000,
     val outputSampleRateHz: Int = 24000,
-    val serverVadSilenceMs: Int = 1900,
-    val tools: List<TransportToolDeclaration> = emptyList()
+    val serverVadSilenceMs: Int = 1750,
+    val tools: List<TransportToolDeclaration> = emptyList(),
+    val resumptionHandle: String? = null
 )
 
 /**
@@ -42,6 +43,7 @@ sealed interface TransportEvent {
         val name: String,
         val args: Map<String, String>
     ) : TransportEvent
+    data class ResumptionHandle(val handle: String, val resumable: Boolean) : TransportEvent
     data object TurnComplete : TransportEvent
     data object Interrupted : TransportEvent
     data class Disconnected(val code: Int, val reason: String) : TransportEvent
@@ -58,6 +60,7 @@ interface AudioTransport {
     val events: Flow<TransportEvent>
     suspend fun connect(config: TransportSessionConfig)
     suspend fun sendAudioChunk(pcm16: ByteArray, sampleRateHz: Int)
+    suspend fun sendTextMessage(text: String) {}
     suspend fun signalEndOfUserTurn()
     suspend fun sendToolResult(callId: String, name: String, resultJson: String)
     suspend fun cancelCurrentResponse()

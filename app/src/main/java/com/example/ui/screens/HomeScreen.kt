@@ -102,8 +102,8 @@ fun HomeScreen(
         showingTransientReason -> colors.error
         sessionState == SessionVisualState.ERROR -> colors.error
         sessionState == SessionVisualState.SPEAKING -> colors.success
-        sessionState == SessionVisualState.THINKING || sessionState == SessionVisualState.EXECUTING || sessionState == SessionVisualState.UNDERSTANDING -> colors.warning
-        sessionState == SessionVisualState.PAUSED || sessionState == SessionVisualState.ENDED || sessionState == SessionVisualState.INTERRUPTED -> colors.textSecondary
+        sessionState == SessionVisualState.THINKING || sessionState == SessionVisualState.EXECUTING || sessionState == SessionVisualState.UNDERSTANDING || sessionState == SessionVisualState.RECONNECTING -> colors.warning
+        sessionState == SessionVisualState.PAUSED || sessionState == SessionVisualState.ENDED || sessionState == SessionVisualState.STOPPED || sessionState == SessionVisualState.INTERRUPTED -> colors.textSecondary
         else -> colors.accent
     }
 
@@ -112,16 +112,19 @@ fun HomeScreen(
     } else {
         when (sessionState) {
             SessionVisualState.IDLE -> stringResource(R.string.status_ready)
+            SessionVisualState.CONNECTING -> "CONNECTING..."
+            SessionVisualState.READY -> stringResource(R.string.status_ready)
             SessionVisualState.LISTENING -> stringResource(R.string.status_listening)
             SessionVisualState.TRANSCRIBING -> stringResource(R.string.status_transcribing)
             SessionVisualState.UNDERSTANDING -> stringResource(R.string.status_understanding)
             SessionVisualState.THINKING -> stringResource(R.string.status_thinking)
             SessionVisualState.EXECUTING -> stringResource(R.string.status_executing)
             SessionVisualState.SPEAKING -> stringResource(R.string.status_speaking)
+            SessionVisualState.RECONNECTING -> "RECONNECTING..."
             SessionVisualState.INTERRUPTED -> stringResource(R.string.status_interrupted)
             SessionVisualState.PAUSED -> stringResource(R.string.status_paused)
             SessionVisualState.ERROR -> stringResource(R.string.status_error)
-            SessionVisualState.ENDED -> stringResource(R.string.status_ended)
+            SessionVisualState.ENDED, SessionVisualState.STOPPED -> stringResource(R.string.status_ended)
         }
     }
 

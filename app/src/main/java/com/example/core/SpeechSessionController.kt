@@ -91,6 +91,9 @@ class SpeechSessionController(private val context: Context) {
         audioEngine = audioEngine,
         onStateChanged = { st -> onVoiceStateTransition(st) },
         onAudioLevel = { lvl -> _audioLevel.value = lvl },
+        onUserPartialTranscript = { partial ->
+            mainHandler.post { _partialTranscript.value = partial }
+        },
         onUserTranscript = { txt ->
             mainHandler.post {
                 _partialTranscript.value = txt
@@ -102,7 +105,8 @@ class SpeechSessionController(private val context: Context) {
                 activeAssistantTranscriptListener?.invoke(txt)
             }
         },
-        onError = { err -> orchestrator.onError(err) }
+        onError = { err -> orchestrator.onError(err) },
+        historyProvider = { getConversationMemorySnapshot() }
     )
 
     private var nativePipeline: NativeSpeechToSpeechPipeline? = null
@@ -236,10 +240,18 @@ class SpeechSessionController(private val context: Context) {
                             _lastError.value = null
                             _voiceFallbackBanner.value = null
                         }
+                        VoiceSessionState.READY -> {
+                            _ttsProgress.value = "Ready"
+                            _lastError.value = null
+                            _voiceFallbackBanner.value = null
+                        }
                         VoiceSessionState.LISTENING -> {
                             _ttsProgress.value = "Listening..."
                             _lastError.value = null
                             _voiceFallbackBanner.value = null
+                        }
+                        VoiceSessionState.TRANSCRIBING -> {
+                            _ttsProgress.value = "Transcribing..."
                         }
                         VoiceSessionState.THINKING -> {
                             _ttsProgress.value = "Thinking..."
@@ -247,6 +259,10 @@ class SpeechSessionController(private val context: Context) {
                         VoiceSessionState.SPEAKING -> {
                             _ttsProgress.value = "Speaking..."
                         }
+                        VoiceSessionState.PAUSED -> {
+                            _ttsProgress.value = "Paused"
+                        }
+                        VoiceSessionState.STOPPED,
                         VoiceSessionState.IDLE -> {
                             _ttsProgress.value = null
                         }
@@ -371,10 +387,11 @@ class SpeechSessionController(private val context: Context) {
             tools = LiveToolCatalog.coreDeclarations()
         )
 
+        var latestResumption: String? = null
         val pipeline = NativeSpeechToSpeechPipeline(
             transport = transport,
             audioEngine = audioEngine,
-            vad = VoiceActivityDetector(endOfSpeechSilenceMs = 1900L, maxUtteranceMs = 30_000L, bargeInHoldMs = 180L),
+            vad = VoiceActivityDetector(endOfSpeechSilenceMs = 1750L, maxUtteranceMs = 30_000L, bargeInHoldMs = 180L),
             onStateChanged = { st -> onVoiceStateTransition(st) },
             onAudioLevel = { lvl -> _audioLevel.value = lvl },
             onUserTranscript = { txt, isFinal ->
@@ -389,10 +406,11 @@ class SpeechSessionController(private val context: Context) {
                 }
             },
             toolCallHandler = onToolCall,
+            onResumptionHandle = { handle -> latestResumption = handle },
             onError = { err -> orchestrator.onError(err) },
             onDisconnected = { code, reason ->
                 if (code != 1000 && orchestrator.isUserVoiceSessionActive.value) {
-                    val err = VoiceError.NetworkDisconnected(reason.ifBlank { "socket closed ($code)" })
+                    val err = VoiceError.NetworkDisconnected(reason.ifBlank { "socket closed ($code)" }, "Live WebSocket", cleanModel)
                     orchestrator.onError(err)
                 }
             }
@@ -406,7 +424,10 @@ class SpeechSessionController(private val context: Context) {
 
         orchestrator.startSession(
             starter = {
-                pipeline.start(config = config, scope = effectiveScope)
+                val cfgWithResume = if (!latestResumption.isNullOrBlank()) {
+                    config.copy(resumptionHandle = latestResumption)
+                } else config
+                pipeline.start(config = cfgWithResume, scope = effectiveScope)
             },
             stopper = {
                 pipeline.stop()
@@ -420,6 +441,19 @@ class SpeechSessionController(private val context: Context) {
                 pipeline.bargeInInterrupt()
             }
         )
+        return true
+    }
+
+    /**
+     * Sends a typed text message directly into the active Native Live voice session
+     * (`clientContent` on Gemini Live / `conversation.item.create` + `response.create` on OpenAI Realtime).
+     */
+    fun sendLiveTextMessage(text: String): Boolean {
+        val active = nativePipeline ?: return false
+        if (!active.isActive || text.isBlank()) return false
+        effectiveScope.launch {
+            active.sendTypedText(text.trim())
+        }
         return true
     }
 
@@ -536,7 +570,7 @@ class SpeechSessionController(private val context: Context) {
                     val tmp = File.createTempFile("jarvis_once_", ".wav")
                     val res = try {
                         tmp.writeBytes(wavBytes)
-                        streamingPipeline.transcribeWithSlot(sttSlot, tmp, languageTag)
+                        streamingPipeline.transcribeFileWithSlot(sttSlot, tmp, languageTag)
                     } finally {
                         tmp.delete()
                     }
@@ -614,7 +648,7 @@ class SpeechSessionController(private val context: Context) {
             return false to VoiceError.AuthenticationFailed(provider.name.ifBlank { provider.vendor }, 401).userMessage
         }
         val slot = ResolvedModelSlot(VoiceSlotType.STT, provider, provider.modelId, apiKey.trim())
-        return when (val res = streamingPipeline.transcribeWithSlot(slot, audioFile, languageTag)) {
+        return when (val res = streamingPipeline.transcribeFileWithSlot(slot, audioFile, languageTag)) {
             is SlotResult.Success -> true to res.value
             is SlotResult.Failure -> false to res.error.userMessage
         }
@@ -707,8 +741,10 @@ class SpeechSessionController(private val context: Context) {
     fun toggleSpeaker() {
         val next = !_isSpeakerOn.value
         _isSpeakerOn.value = next
-        @Suppress("DEPRECATION")
-        runCatching { audioManager.isSpeakerphoneOn = next }
+        audioEngine.applyOutputRoute(
+            if (next) com.example.core.voice.AudioOutputRoute.SPEAKER
+            else com.example.core.voice.AudioOutputRoute.EARPIECE
+        )
     }
 
     fun interrupt() {

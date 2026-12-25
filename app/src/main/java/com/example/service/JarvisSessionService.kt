@@ -144,7 +144,7 @@ class JarvisSessionService : Service() {
                 Triple(vState, vErr, muted)
             }.collect { (vState, vErr, muted) ->
                 val text = when {
-                    muted && (vState == VoiceSessionState.LISTENING || vState == VoiceSessionState.SPEAKING) -> "Muted"
+                    muted && (vState == VoiceSessionState.LISTENING || vState == VoiceSessionState.SPEAKING || vState == VoiceSessionState.READY) -> "Muted"
                     vState == VoiceSessionState.ERROR -> {
                         val short = vErr?.shortLabel ?: "Voice error"
                         "Error: $short"

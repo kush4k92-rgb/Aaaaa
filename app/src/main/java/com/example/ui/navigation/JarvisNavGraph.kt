@@ -390,7 +390,9 @@ fun JarvisNavGraph(
                 onReVerifyAllModels = { settingsVm.reVerifyAllModels() },
                 onVerifyMediaSlot = { slot -> settingsVm.verifyMediaSlot(slot) },
                 onPipelineModeChange = { mode -> settingsVm.setVoicePipelineMode(mode) },
-                onSaveLockedSlot = { slotType, pid, mid -> settingsVm.saveLockedSlot(slotType, pid, mid) },
+                slotHealth = settingsVm.slotHealth.collectAsStateWithLifecycle().value,
+                onSaveLockedSlot = { slotType, pid, mid, vid -> settingsVm.saveLockedSlot(slotType, pid, mid, vid) },
+                onVerifySlot = { slotType -> settingsVm.verifyLockedSlot(slotType) },
                 onFetchModelsForProvider = { prov -> settingsVm.discoverModelsForProvider(prov) },
                 onBack = { navController.popBackStack() }
             )

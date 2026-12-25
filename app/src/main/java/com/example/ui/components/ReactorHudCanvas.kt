@@ -53,15 +53,19 @@ enum class ReactorStyle(val displayName: String) {
 
 enum class SessionVisualState(val statusPill: String) {
     IDLE("SYSTEM READY"),
+    CONNECTING("CONNECTING"),
+    READY("READY"),
     LISTENING("LISTENING"),
     TRANSCRIBING("TRANSCRIBING"),
     UNDERSTANDING("UNDERSTANDING"),
     THINKING("THINKING"),
     EXECUTING("EXECUTING"),
     SPEAKING("SPEAKING"),
+    RECONNECTING("RECONNECTING"),
     INTERRUPTED("INTERRUPTED"),
     PAUSED("PAUSED"),
     ERROR("ERROR"),
+    STOPPED("STOPPED"),
     ENDED("ENDED")
 }
 

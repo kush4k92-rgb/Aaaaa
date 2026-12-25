@@ -211,6 +211,9 @@ class SettingsDataStore(private val context: Context) {
         val SLOT_AI_BRAIN_MODEL_ID = stringPreferencesKey("slot_ai_brain_model_id")
         val SLOT_TTS_PROVIDER_ID = stringPreferencesKey("slot_tts_provider_id")
         val SLOT_TTS_MODEL_ID = stringPreferencesKey("slot_tts_model_id")
+        val SLOT_LIVE_VOICE_VOICE_ID = stringPreferencesKey("slot_live_voice_voice_id")
+        val SLOT_TTS_VOICE_ID = stringPreferencesKey("slot_tts_voice_id")
+        val SLOT_STT_STREAMING_CAPABLE = booleanPreferencesKey("slot_stt_streaming_capable")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
 
         val OCR_ENABLED = booleanPreferencesKey("ocr_enabled")
@@ -271,11 +274,13 @@ class SettingsDataStore(private val context: Context) {
         voicePipelineMode = p[Keys.VOICE_PIPELINE_MODE] ?: VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH.name,
         liveVoiceSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] ?: "",
-            modelId = p[Keys.SLOT_LIVE_VOICE_MODEL_ID] ?: p[Keys.LIVE_VOICE_MODEL_ID] ?: ""
+            modelId = p[Keys.SLOT_LIVE_VOICE_MODEL_ID] ?: p[Keys.LIVE_VOICE_MODEL_ID] ?: "",
+            voiceId = p[Keys.SLOT_LIVE_VOICE_VOICE_ID] ?: ""
         ),
         sttSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_STT_PROVIDER_ID] ?: "",
-            modelId = p[Keys.SLOT_STT_MODEL_ID] ?: ""
+            modelId = p[Keys.SLOT_STT_MODEL_ID] ?: "",
+            isStreamingCapable = p[Keys.SLOT_STT_STREAMING_CAPABLE] ?: false
         ),
         aiBrainSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_AI_BRAIN_PROVIDER_ID] ?: "",
@@ -283,7 +288,8 @@ class SettingsDataStore(private val context: Context) {
         ),
         ttsSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_TTS_PROVIDER_ID] ?: "",
-            modelId = p[Keys.SLOT_TTS_MODEL_ID] ?: ""
+            modelId = p[Keys.SLOT_TTS_MODEL_ID] ?: "",
+            voiceId = p[Keys.SLOT_TTS_VOICE_ID] ?: ""
         ),
         customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
         ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
@@ -345,12 +351,15 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.VOICE_PIPELINE_MODE] = updated.voicePipelineMode
             p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] = updated.liveVoiceSlot.providerId
             p[Keys.SLOT_LIVE_VOICE_MODEL_ID] = updated.liveVoiceSlot.modelId
+            p[Keys.SLOT_LIVE_VOICE_VOICE_ID] = updated.liveVoiceSlot.voiceId
             p[Keys.SLOT_STT_PROVIDER_ID] = updated.sttSlot.providerId
             p[Keys.SLOT_STT_MODEL_ID] = updated.sttSlot.modelId
+            p[Keys.SLOT_STT_STREAMING_CAPABLE] = updated.sttSlot.isStreamingCapable
             p[Keys.SLOT_AI_BRAIN_PROVIDER_ID] = updated.aiBrainSlot.providerId
             p[Keys.SLOT_AI_BRAIN_MODEL_ID] = updated.aiBrainSlot.modelId
             p[Keys.SLOT_TTS_PROVIDER_ID] = updated.ttsSlot.providerId
             p[Keys.SLOT_TTS_MODEL_ID] = updated.ttsSlot.modelId
+            p[Keys.SLOT_TTS_VOICE_ID] = updated.ttsSlot.voiceId
             p[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
             p[Keys.OCR_ENABLED] = updated.ocrEnabled
             p[Keys.STABLE_OBJECT_CHIPS] = updated.stableObjectChips

@@ -1,6 +1,7 @@
 package com.example.core.voice
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
@@ -10,12 +11,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Pipeline 1: Native Speech-to-Speech over a transport-agnostic [AudioTransport].
  * - Uses ONLY the locked `liveVoiceSlot` (zero cross-model or cross-pipeline fallback).
- * - Streams 16kHz PCM16 mic chunks to [transport] once `TransportEvent.Connected` arrives.
+ * - Waits strictly for BOTH `TransportEvent.Connected` (`setupComplete`/`session.updated`)
+ *   AND verified `AudioRecord` readiness BEFORE entering `READY` -> `LISTENING`.
+ * - Surfaces sustained silent/zero-PCM capture failures (>2.5s) as `AudioHardwareFailure`.
  * - Routes `TransportEvent.ToolCall` directly to [toolCallHandler] and replies via `sendToolResult`.
+ * - Supports typed user text input inside an active live voice session and `sessionResumption` handles.
  * - Supports instant barge-in flush via [AudioCapturePlaybackEngine] + [VoiceActivityDetector].
- *
- * Passing a fake [AudioTransport] allows full unit testing without hardware or network,
- * and allows a future `WebRtcAudioTransport` to drop in with zero changes here.
  */
 class NativeSpeechToSpeechPipeline(
     private val transport: AudioTransport,
@@ -26,12 +27,17 @@ class NativeSpeechToSpeechPipeline(
     private val onUserTranscript: (text: String, isFinal: Boolean) -> Unit = { _, _ -> },
     private val onAssistantTranscript: (text: String, isFinal: Boolean) -> Unit = { _, _ -> },
     private val toolCallHandler: VoiceToolCallHandler? = null,
+    private val onResumptionHandle: (handle: String) -> Unit = {},
     private val onError: (VoiceError) -> Unit = {},
     private val onDisconnected: (code: Int, reason: String) -> Unit = { _, _ -> }
 ) {
     private var eventJob: Job? = null
     private val active = AtomicBoolean(false)
     private val assistantSpeaking = AtomicBoolean(false)
+
+    @Volatile
+    var latestResumptionHandle: String? = null
+        private set
 
     val isActive: Boolean get() = active.get()
 
@@ -46,15 +52,21 @@ class NativeSpeechToSpeechPipeline(
         vad.reset()
         onStateChanged(VoiceSessionState.CONNECTING)
 
-        eventJob = scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+        eventJob = scope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             transport.events.collect { event ->
                 if (!active.get()) return@collect
                 when (event) {
                     TransportEvent.Connected -> {
-                        onStateChanged(VoiceSessionState.LISTENING)
                         if (!skipAudioHardware && audioEngine != null) {
                             audioEngine.requestAudioFocus()
-                            val micErr = audioEngine.startCapture(scope = scope) { chunk, _, rms ->
+                            val micErr = audioEngine.startCapture(
+                                scope = scope,
+                                sampleRateHz = config.inputSampleRateHz,
+                                resetMute = true,
+                                onCaptureError = { err ->
+                                    if (active.get()) onError(err)
+                                }
+                            ) { chunk, _, rms ->
                                 onAudioLevel(rms)
                                 if (chunk.isEmpty()) return@startCapture
                                 val signals = vad.processFrame(
@@ -74,8 +86,11 @@ class NativeSpeechToSpeechPipeline(
                             }
                             if (micErr != null) {
                                 onError(micErr)
+                                return@collect
                             }
                         }
+                        onStateChanged(VoiceSessionState.READY)
+                        onStateChanged(VoiceSessionState.LISTENING)
                     }
                     is TransportEvent.AudioChunk -> {
                         assistantSpeaking.set(true)
@@ -96,6 +111,12 @@ class NativeSpeechToSpeechPipeline(
                     }
                     is TransportEvent.AssistantTranscript -> {
                         onAssistantTranscript(event.text, event.isFinal)
+                    }
+                    is TransportEvent.ResumptionHandle -> {
+                        if (event.resumable && event.handle.isNotBlank()) {
+                            latestResumptionHandle = event.handle
+                            onResumptionHandle(event.handle)
+                        }
                     }
                     is TransportEvent.ToolCall -> {
                         onStateChanged(VoiceSessionState.THINKING)
@@ -139,6 +160,12 @@ class NativeSpeechToSpeechPipeline(
         }
 
         transport.connect(config)
+    }
+
+    suspend fun sendTypedText(text: String) {
+        if (!active.get() || text.isBlank()) return
+        onStateChanged(VoiceSessionState.THINKING)
+        transport.sendTextMessage(text)
     }
 
     suspend fun bargeInInterrupt() {

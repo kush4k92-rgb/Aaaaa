@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -18,8 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Route A WebSocket transport for Gemini Live (`BidiGenerateContent`).
- * - Locked strictly to `config.modelId` and `config.apiKey` (ZERO model switching or fallback).
- * - Awaits `setupComplete` before streaming any PCM16 microphone audio.
+ * - Decodes BOTH Text AND Binary (`ByteString` UTF-8) WebSocket frames so Gemini Live
+ *   `setupComplete`, audio chunks, transcripts, and tool calls are never silently dropped.
+ * - Locked strictly to `config.modelId`, `config.voiceName`, and `config.apiKey`.
+ * - Supports `clientContent` typed text messages inside an active live voice session.
+ * - Supports `sessionResumption` handles when provided by the server.
  * - Sends keep-alive WebSocket pings every 20 seconds.
  */
 class GeminiLiveWebSocketTransport(
@@ -58,7 +62,16 @@ class GeminiLiveWebSocketTransport(
             return
         }
         if (config.apiKey.isBlank()) {
-            _events.tryEmit(TransportEvent.Error(VoiceError.AuthenticationFailed(config.providerLabel, 401)))
+            _events.tryEmit(
+                TransportEvent.Error(
+                    VoiceError.AuthenticationFailed(
+                        provider = config.providerLabel,
+                        code = 401,
+                        failedStage = "Live WebSocket",
+                        lockedModelId = cleanModel
+                    )
+                )
+            )
             return
         }
 
@@ -69,27 +82,28 @@ class GeminiLiveWebSocketTransport(
         val req = Request.Builder().url(url).build()
 
         webSocket = okHttpClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
                 val setupPayload = buildSetupPayload(config)
-                ws.send(setupPayload.toString())
+                webSocket.send(setupPayload.toString())
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
+            override fun onMessage(webSocket: WebSocket, text: String) {
                 handleIncomingJson(text)
             }
 
-            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                ws.close(code, reason)
+            // CRITICAL: Gemini Live frequently sends JSON frames as Binary ByteString frames!
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleIncomingJson(bytes.utf8())
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 setupReady.set(false)
                 if (!closedByCaller.get()) {
-                    val flushU = flushBuffer(userTranscriptBuf)
-                    if (flushU.isNotEmpty()) _events.tryEmit(TransportEvent.UserTranscript(flushU, true))
-                    val flushA = flushBuffer(assistantTranscriptBuf)
-                    if (flushA.isNotEmpty()) _events.tryEmit(TransportEvent.AssistantTranscript(flushA, true))
-
+                    flushPendingTranscripts()
                     if (code != 1000) {
                         _events.tryEmit(
                             TransportEvent.Error(
@@ -108,7 +122,7 @@ class GeminiLiveWebSocketTransport(
                 deferred.complete(false)
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 setupReady.set(false)
                 if (!closedByCaller.get()) {
                     val err = if (response != null && response.code >= 400) {
@@ -122,7 +136,12 @@ class GeminiLiveWebSocketTransport(
                             retryAfterHeader = response.header("Retry-After")
                         )
                     } else {
-                        VoiceErrorParser.fromThrowable(t, config.providerLabel)
+                        VoiceErrorParser.fromThrowable(
+                            t = t,
+                            providerLabel = config.providerLabel,
+                            failedStage = "Live WebSocket",
+                            lockedModelId = cleanModel
+                        )
                     }
                     _events.tryEmit(TransportEvent.Error(err))
                     _events.tryEmit(TransportEvent.Disconnected(response?.code ?: -1, err.userMessage))
@@ -136,7 +155,12 @@ class GeminiLiveWebSocketTransport(
         if (confirmed == null && !closedByCaller.get() && !setupReady.get()) {
             _events.tryEmit(
                 TransportEvent.Error(
-                    VoiceError.NetworkDisconnected("Gemini Live setup timed out")
+                    VoiceError.RequestTimeout(
+                        provider = config.providerLabel,
+                        failedStage = "Live WebSocket",
+                        lockedModelId = cleanModel,
+                        detail = "Gemini Live setupComplete timed out after ${SETUP_TIMEOUT_MS / 1000}s"
+                    )
                 )
             )
             runCatching { webSocket?.cancel() }
@@ -144,13 +168,19 @@ class GeminiLiveWebSocketTransport(
         }
     }
 
-    private fun handleIncomingJson(raw: String) {
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
+    internal fun handleIncomingFrameForTest(bytes: ByteString) {
+        handleIncomingJson(bytes.utf8())
+    }
+
+    internal fun handleIncomingJson(raw: String) {
+        val cleanRaw = raw.trim()
+        if (cleanRaw.isEmpty()) return
+        val root = runCatching { JSONObject(cleanRaw) }.getOrNull() ?: return
 
         if (root.has("error")) {
             val errObj = root.optJSONObject("error")
             val code = errObj?.optInt("code", 0) ?: 0
-            val msg = errObj?.optString("message").orEmpty().ifBlank { raw }
+            val msg = errObj?.optString("message").orEmpty().ifBlank { cleanRaw }
             val cfg = currentConfig
             val voiceErr = VoiceErrorParser.fromHttp(
                 code = if (code > 0) code else 500,
@@ -169,6 +199,15 @@ class GeminiLiveWebSocketTransport(
             setupCompleteDeferred?.complete(true)
             _events.tryEmit(TransportEvent.Connected)
             return
+        }
+
+        if (root.has("sessionResumptionUpdate")) {
+            val res = root.optJSONObject("sessionResumptionUpdate")
+            val newHandle = res?.optString("newHandle").orEmpty()
+            val resumable = res?.optBoolean("resumable", false) ?: false
+            if (newHandle.isNotBlank()) {
+                _events.tryEmit(TransportEvent.ResumptionHandle(newHandle, resumable))
+            }
         }
 
         if (root.has("toolCall")) {
@@ -227,43 +266,56 @@ class GeminiLiveWebSocketTransport(
                 val txt = p.optString("text").orEmpty()
                 if (txt.isNotBlank() && outputTx.isBlank()) {
                     appendChunk(assistantTranscriptBuf, txt)
+                    _events.tryEmit(TransportEvent.AssistantTranscript(txt.trim(), isFinal = false))
                 }
             }
         }
 
         if (serverContent.optBoolean("interrupted", false)) {
-            val uFinal = flushBuffer(userTranscriptBuf)
-            if (uFinal.isNotEmpty()) _events.tryEmit(TransportEvent.UserTranscript(uFinal, isFinal = true))
-            val aFinal = flushBuffer(assistantTranscriptBuf)
-            if (aFinal.isNotEmpty()) _events.tryEmit(TransportEvent.AssistantTranscript(aFinal, isFinal = true))
+            flushPendingTranscripts()
             _events.tryEmit(TransportEvent.Interrupted)
         }
 
         if (serverContent.optBoolean("turnComplete", false)) {
-            val uFinal = flushBuffer(userTranscriptBuf)
-            if (uFinal.isNotEmpty()) _events.tryEmit(TransportEvent.UserTranscript(uFinal, isFinal = true))
-            val aFinal = flushBuffer(assistantTranscriptBuf)
-            if (aFinal.isNotEmpty()) _events.tryEmit(TransportEvent.AssistantTranscript(aFinal, isFinal = true))
+            flushPendingTranscripts()
             _events.tryEmit(TransportEvent.TurnComplete)
         }
+    }
+
+    private fun flushPendingTranscripts() {
+        val uFinal = flushBuffer(userTranscriptBuf)
+        if (uFinal.isNotEmpty()) _events.tryEmit(TransportEvent.UserTranscript(uFinal, isFinal = true))
+        val aFinal = flushBuffer(assistantTranscriptBuf)
+        if (aFinal.isNotEmpty()) _events.tryEmit(TransportEvent.AssistantTranscript(aFinal, isFinal = true))
     }
 
     override suspend fun sendAudioChunk(pcm16: ByteArray, sampleRateHz: Int) {
         if (!setupReady.get() || pcm16.isEmpty()) return
         val ws = webSocket ?: return
-        val b64 = Base64.encodeToString(pcm16, Base64.NO_WRAP)
+        val effectiveBytes = if (sampleRateHz == 16000) {
+            pcm16
+        } else {
+            AudioCapturePlaybackEngine.resamplePcm16(pcm16, sampleRateHz, 16000)
+        }
+        val b64 = Base64.encodeToString(effectiveBytes, Base64.NO_WRAP)
         val msg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=$sampleRateHz")
-                        .put("data", b64)
-                )
+                "audio",
+                JSONObject()
+                    .put("mimeType", "audio/pcm;rate=16000")
+                    .put("data", b64)
             )
         )
         runCatching { ws.send(msg.toString()) }
+    }
+
+    override suspend fun sendTextMessage(text: String) {
+        val clean = text.trim()
+        if (!setupReady.get() || clean.isEmpty()) return
+        val ws = webSocket ?: return
+        val payload = buildClientContentTextPayload(clean)
+        runCatching { ws.send(payload.toString()) }
     }
 
     override suspend fun signalEndOfUserTurn() {
@@ -296,8 +348,8 @@ class GeminiLiveWebSocketTransport(
     }
 
     override suspend fun cancelCurrentResponse() {
-        // Gemini Live handles server-side barge-in via continuous user audio stream;
-        // local playback flush occurs inside AudioCapturePlaybackEngine.
+        // Gemini Live handles barge-in server-side via continuous audio stream;
+        // local AudioTrack flush occurs immediately inside AudioCapturePlaybackEngine.
     }
 
     override suspend fun disconnect() {
@@ -358,6 +410,20 @@ class GeminiLiveWebSocketTransport(
             return match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: defaultRate
         }
 
+        internal fun buildClientContentTextPayload(text: String): JSONObject = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", text)))
+                    )
+                )
+                .put("turnComplete", true)
+        )
+
         internal fun buildSetupPayload(config: TransportSessionConfig): JSONObject {
             val cleanModel = normalizeGeminiModel(config.modelId)
             val fullModel = "models/$cleanModel"
@@ -396,6 +462,12 @@ class GeminiLiveWebSocketTransport(
                     "systemInstruction",
                     JSONObject().put("parts", JSONArray().put(JSONObject().put("text", config.systemInstruction)))
                 )
+
+            if (!config.resumptionHandle.isNullOrBlank()) {
+                setup.put("sessionResumption", JSONObject().put("handle", config.resumptionHandle))
+            } else {
+                setup.put("sessionResumption", JSONObject())
+            }
 
             if (config.tools.isNotEmpty()) {
                 val decls = JSONArray()

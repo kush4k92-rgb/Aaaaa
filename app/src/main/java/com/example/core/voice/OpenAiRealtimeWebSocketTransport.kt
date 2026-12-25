@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -18,9 +19,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Route A WebSocket transport for OpenAI Realtime API (and compatible realtime endpoints).
- * - Locked strictly to `config.modelId`, `config.baseUrl`, and `config.apiKey`.
- * - Awaits `session.updated` before streaming any PCM16 microphone chunks.
- * - Handles `response.audio.delta`, transcripts, tool calls, and `response.cancel`.
+ * - Decodes BOTH Text AND Binary (`ByteString` UTF-8) WebSocket frames.
+ * - Locked strictly to `config.modelId`, `config.voiceName`, `config.baseUrl`, and `config.apiKey`.
+ * - Sends `Authorization: Bearer` + `OpenAI-Beta: realtime=v1` and waits for `session.updated`
+ *   (also observing `session.created`).
+ * - Resamples 16kHz -> 24kHz PCM16 automatically if capture rate differs.
+ * - Supports typed text input via `conversation.item.create` + `response.create`.
  */
 class OpenAiRealtimeWebSocketTransport(
     private val okHttpClient: OkHttpClient = defaultWebSocketClient()
@@ -55,7 +59,16 @@ class OpenAiRealtimeWebSocketTransport(
             return
         }
         if (config.apiKey.isBlank()) {
-            _events.tryEmit(TransportEvent.Error(VoiceError.AuthenticationFailed(config.providerLabel, 401)))
+            _events.tryEmit(
+                TransportEvent.Error(
+                    VoiceError.AuthenticationFailed(
+                        provider = config.providerLabel,
+                        code = 401,
+                        failedStage = "Live WebSocket",
+                        lockedModelId = cleanModel
+                    )
+                )
+            )
             return
         }
 
@@ -70,20 +83,24 @@ class OpenAiRealtimeWebSocketTransport(
             .build()
 
         webSocket = okHttpClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
                 val update = buildSessionUpdatePayload(config)
-                ws.send(update.toString())
+                webSocket.send(update.toString())
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
+            override fun onMessage(webSocket: WebSocket, text: String) {
                 handleIncomingJson(text)
             }
 
-            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                ws.close(code, reason)
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleIncomingJson(bytes.utf8())
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 sessionReady.set(false)
                 if (!closedByCaller.get()) {
                     if (code != 1000) {
@@ -104,7 +121,7 @@ class OpenAiRealtimeWebSocketTransport(
                 deferred.complete(false)
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 sessionReady.set(false)
                 if (!closedByCaller.get()) {
                     val err = if (response != null && response.code >= 400) {
@@ -118,7 +135,12 @@ class OpenAiRealtimeWebSocketTransport(
                             retryAfterHeader = response.header("Retry-After")
                         )
                     } else {
-                        VoiceErrorParser.fromThrowable(t, config.providerLabel)
+                        VoiceErrorParser.fromThrowable(
+                            t = t,
+                            providerLabel = config.providerLabel,
+                            failedStage = "Live WebSocket",
+                            lockedModelId = cleanModel
+                        )
                     }
                     _events.tryEmit(TransportEvent.Error(err))
                     _events.tryEmit(TransportEvent.Disconnected(response?.code ?: -1, err.userMessage))
@@ -129,18 +151,32 @@ class OpenAiRealtimeWebSocketTransport(
 
         val confirmed = withTimeoutOrNull(SESSION_TIMEOUT_MS) { deferred.await() }
         if (confirmed == null && !closedByCaller.get() && !sessionReady.get()) {
-            _events.tryEmit(TransportEvent.Error(VoiceError.NetworkDisconnected("Realtime session setup timed out")))
+            _events.tryEmit(
+                TransportEvent.Error(
+                    VoiceError.RequestTimeout(
+                        provider = config.providerLabel,
+                        failedStage = "Live WebSocket",
+                        lockedModelId = cleanModel,
+                        detail = "OpenAI Realtime session.updated timed out after ${SESSION_TIMEOUT_MS / 1000}s"
+                    )
+                )
+            )
             runCatching { webSocket?.cancel() }
             webSocket = null
         }
     }
 
-    private fun handleIncomingJson(raw: String) {
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
+    internal fun handleIncomingJson(raw: String) {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return
+        val root = runCatching { JSONObject(clean) }.getOrNull() ?: return
         val type = root.optString("type")
         val cfg = currentConfig
 
         when (type) {
+            "session.created" -> {
+                // Session exists; wait for session.updated to confirm our locked voice/format/tools.
+            }
             "session.updated" -> {
                 sessionReady.set(true)
                 sessionUpdatedDeferred?.complete(true)
@@ -201,18 +237,35 @@ class OpenAiRealtimeWebSocketTransport(
             }
             "error" -> {
                 val errObj = root.optJSONObject("error")
-                val errMsg = errObj?.optString("message").orEmpty().ifBlank { raw }
+                val errMsg = errObj?.optString("message").orEmpty().ifBlank { clean }
                 val lower = errMsg.lowercase()
                 val voiceErr = when {
                     lower.contains("rate_limit") || lower.contains("quota") || lower.contains("429") ->
-                        VoiceError.QuotaExceeded(cfg?.providerLabel ?: "OpenAI")
-                    lower.contains("model") && (lower.contains("not found") || lower.contains("invalid")) ->
+                        VoiceError.QuotaExceeded(
+                            provider = cfg?.providerLabel ?: "OpenAI",
+                            failedStage = "Live WebSocket",
+                            lockedModelId = cfg?.modelId.orEmpty()
+                        )
+                    lower.contains("invalid_api_key") || lower.contains("unauthorized") ->
+                        VoiceError.AuthenticationFailed(
+                            provider = cfg?.providerLabel ?: "OpenAI",
+                            code = 401,
+                            failedStage = "Live WebSocket",
+                            lockedModelId = cfg?.modelId.orEmpty()
+                        )
+                    lower.contains("model") && (lower.contains("not found") || lower.contains("invalid") || lower.contains("does not exist")) ->
                         VoiceError.EndpointIncompatible(
                             slotName = VoiceSlotType.LIVE_VOICE.displayTitle,
                             modelId = cfg?.modelId.orEmpty(),
-                            detail = errMsg
+                            detail = errMsg,
+                            failedStage = "Live WebSocket"
                         )
-                    else -> VoiceError.ProtocolError(0, errMsg)
+                    else -> VoiceError.ProtocolError(
+                        code = 0,
+                        detail = errMsg,
+                        failedStage = "Live WebSocket",
+                        lockedModelId = cfg?.modelId.orEmpty()
+                    )
                 }
                 _events.tryEmit(TransportEvent.Error(voiceErr))
                 sessionUpdatedDeferred?.complete(false)
@@ -223,11 +276,40 @@ class OpenAiRealtimeWebSocketTransport(
     override suspend fun sendAudioChunk(pcm16: ByteArray, sampleRateHz: Int) {
         if (!sessionReady.get() || pcm16.isEmpty()) return
         val ws = webSocket ?: return
-        val b64 = Base64.encodeToString(pcm16, Base64.NO_WRAP)
+        val pcm24k = if (sampleRateHz == 24000) {
+            pcm16
+        } else {
+            AudioCapturePlaybackEngine.resamplePcm16(pcm16, sampleRateHz, 24000)
+        }
+        val b64 = Base64.encodeToString(pcm24k, Base64.NO_WRAP)
         val payload = JSONObject()
             .put("type", "input_audio_buffer.append")
             .put("audio", b64)
         runCatching { ws.send(payload.toString()) }
+    }
+
+    override suspend fun sendTextMessage(text: String) {
+        val clean = text.trim()
+        if (!sessionReady.get() || clean.isEmpty()) return
+        val ws = webSocket ?: return
+        val item = JSONObject()
+            .put("type", "conversation.item.create")
+            .put(
+                "item",
+                JSONObject()
+                    .put("type", "message")
+                    .put("role", "user")
+                    .put(
+                        "content",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("type", "input_text")
+                                .put("text", clean)
+                        )
+                    )
+            )
+        runCatching { ws.send(item.toString()) }
+        runCatching { ws.send(JSONObject().put("type", "response.create").toString()) }
     }
 
     override suspend fun signalEndOfUserTurn() {
