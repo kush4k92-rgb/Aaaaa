@@ -21,6 +21,7 @@ import com.example.JarvisApp
 import com.example.MainActivity
 import com.example.R
 import com.example.core.SpeechSessionController
+import com.example.core.voice.VoiceSessionState
 import com.example.ui.components.SessionVisualState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,10 +63,22 @@ class JarvisSessionService : Service() {
                 stopActiveSessionAndSelf()
                 return START_NOT_STICKY
             }
+            ACTION_TOGGLE_MUTE -> {
+                val app = application as? JarvisApp
+                app?.speechController?.toggleMute()
+                val muted = app?.speechController?.isMuted?.value == true
+                val label = if (muted) "Muted" else app?.speechController?.voiceState?.value?.notificationLabel() ?: "Listening..."
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, label, isMuted = muted))
+                }
+                return START_NOT_STICKY
+            }
             ACTION_UPDATE_STATUS -> {
                 val status = intent.getStringExtra(EXTRA_STATUS).orEmpty().ifBlank { "Active..." }
+                val muted = (application as? JarvisApp)?.speechController?.isMuted?.value == true
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, status))
+                nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, status, isMuted = muted))
             }
             ACTION_START_VOICE, ACTION_START_AUTOMATION, ACTION_START_PROJECTION -> {
                 val action = intent.action
@@ -124,32 +137,23 @@ class JarvisSessionService : Service() {
         statusSyncJob?.cancel()
         statusSyncJob = activeScope.launch {
             combine(
-                app.speechController.state,
-                app.speechController.lastError,
-                app.speechController.transientStatusMessage
-            ) { st, err, transient ->
-                Triple(st, err, transient)
-            }.collect { (st, err, transient) ->
+                app.speechController.voiceState,
+                app.speechController.lastVoiceError,
+                app.speechController.isMuted
+            ) { vState, vErr, muted ->
+                Triple(vState, vErr, muted)
+            }.collect { (vState, vErr, muted) ->
                 val text = when {
-                    !transient.isNullOrBlank() && transient.contains("API busy", ignoreCase = true) -> transient
-                    st == SessionVisualState.LISTENING -> "Listening..."
-                    st == SessionVisualState.TRANSCRIBING ||
-                        st == SessionVisualState.UNDERSTANDING ||
-                        st == SessionVisualState.THINKING -> "Thinking..."
-                    st == SessionVisualState.SPEAKING -> "Speaking..."
-                    st == SessionVisualState.EXECUTING -> "Working..."
-                    st == SessionVisualState.PAUSED -> "Paused"
-                    st == SessionVisualState.INTERRUPTED -> "Interrupted"
-                    st == SessionVisualState.ENDED -> "Stopped"
-                    st == SessionVisualState.ERROR -> {
-                        val short = SpeechSessionController.shortStatusLabel(err.orEmpty().ifBlank { "Voice error" })
+                    muted && (vState == VoiceSessionState.LISTENING || vState == VoiceSessionState.SPEAKING) -> "Muted"
+                    vState == VoiceSessionState.ERROR -> {
+                        val short = vErr?.shortLabel ?: "Voice error"
                         "Error: $short"
                     }
-                    else -> "Ready"
+                    else -> vState.notificationLabel()
                 }
                 runCatching {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, text))
+                    nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, text, isMuted = muted))
                 }
             }
         }
@@ -285,7 +289,7 @@ class JarvisSessionService : Service() {
         super.onDestroy()
     }
 
-    private fun buildNotification(title: String, body: String) = run {
+    private fun buildNotification(title: String, body: String, isMuted: Boolean = false) = run {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -300,6 +304,14 @@ class JarvisSessionService : Service() {
             Intent(this, JarvisSessionService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val muteIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, JarvisSessionService::class.java).apply { action = ACTION_TOGGLE_MUTE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val muteLabel = if (isMuted) "UNMUTE" else "MUTE"
+        val muteIcon = if (isMuted) android.R.drawable.ic_lock_silent_mode_off else android.R.drawable.ic_lock_silent_mode
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
@@ -308,6 +320,7 @@ class JarvisSessionService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .addAction(muteIcon, muteLabel, muteIntent)
             .addAction(android.R.drawable.ic_media_pause, "STOP", stopIntent)
             .build()
     }
@@ -331,6 +344,7 @@ class JarvisSessionService : Service() {
         const val ACTION_START_AUTOMATION = "com.example.service.ACTION_START_AUTOMATION"
         const val ACTION_START_PROJECTION = "com.example.service.ACTION_START_PROJECTION"
         const val ACTION_UPDATE_STATUS = "com.example.service.ACTION_UPDATE_STATUS"
+        const val ACTION_TOGGLE_MUTE = "com.example.service.ACTION_TOGGLE_MUTE"
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val EXTRA_STATUS = "extra_status"
 

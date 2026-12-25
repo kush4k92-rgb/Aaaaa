@@ -152,6 +152,9 @@ fun ProvidersSettingsScreen(
     @Suppress("UNUSED_PARAMETER")
     onReVerifyAllModels: () -> Unit = {},
     onVerifyMediaSlot: (slot: String) -> Unit = {},
+    onPipelineModeChange: (com.example.core.voice.VoicePipelineMode) -> Unit = {},
+    onSaveLockedSlot: (com.example.core.voice.VoiceSlotType, providerId: String, modelId: String) -> Unit = { _, _, _ -> },
+    onFetchModelsForProvider: suspend (ProviderProfileEntity) -> ModelDiscoveryResult = { ModelDiscoveryResult(false, emptyList(), "Not wired") },
     onBack: () -> Unit
 ) {
     val colors = JarvisTheme.colors
@@ -463,6 +466,15 @@ fun ProvidersSettingsScreen(
                     }
                 }
             }
+
+            // CARD 2B: Route A — Voice & Intelligence Slots (4 Permanently Locked Slots)
+            VoiceAndIntelligenceSlotsCard(
+                settings = settings,
+                providers = providers,
+                onPipelineModeChange = onPipelineModeChange,
+                onSaveLockedSlot = onSaveLockedSlot,
+                onFetchModelsForProvider = onFetchModelsForProvider
+            )
 
             // CARD 3: Media Models
             JarvisCard(modifier = Modifier.fillMaxWidth().testTag("media_models_card")) {

@@ -202,53 +202,104 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 updatedAt = System.currentTimeMillis()
             )
             dao.upsertProvider(savedEntity)
-            val existingLocked = settings.value.liveVoiceModelId.ifBlank { settings.value.voiceLiveModelId }
-            val directVoiceModel = if (settings.value.liveVoiceModelLocked && com.example.core.SpeechSessionController.isLiveVoiceModel(existingLocked)) {
-                com.example.core.AiProviderClient.normalizeModelIdStatic(existingLocked, effectiveProtocol)
-            } else {
-                resolveDirectVoiceModel(effectiveProtocol, existingLocked)
-            }
-            val effectiveKey = cleanTypedKey.ifBlank { previousKey }
+            // Preserve any already-locked slot — NEVER overwrite or clear user-locked slots on save/edit!
             settingsStore.update { cur ->
-                val lockedId = if (cur.liveVoiceModelLocked && com.example.core.SpeechSessionController.isLiveVoiceModel(cur.liveVoiceModelId)) {
-                    cur.liveVoiceModelId
-                } else {
-                    directVoiceModel.ifBlank { cur.liveVoiceModelId }
-                }
-                cur.copy(
-                    chatModelId = normalizedModel.ifBlank { cur.chatModelId },
-                    chatModelFree = if (normalizedModel.isNotBlank()) effectiveFree else cur.chatModelFree,
-                    chatModelVerified = true,
-                    voiceLiveModelId = lockedId,
-                    liveVoiceModelId = lockedId,
-                    liveVoiceModelLocked = lockedId.isNotBlank() && effectiveKey.isNotBlank(),
-                    voiceModelVerified = effectiveKey.isNotBlank() && lockedId.isNotBlank(),
-                    lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
+                com.example.data.prefs.SettingsDataStore.migrateLegacySlotsIfBlank(
+                    current = cur.copy(
+                        chatModelId = cur.chatModelId.ifBlank { normalizedModel },
+                        chatModelFree = if (cur.chatModelId.isBlank() && normalizedModel.isNotBlank()) effectiveFree else cur.chatModelFree,
+                        chatModelVerified = true,
+                        lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
+                    ),
+                    defaultProviderId = if (makeProfileDefault) savedEntity.id else "",
+                    defaultProviderProtocol = savedEntity.protocol,
+                    defaultProviderModelId = savedEntity.modelId
                 )
             }
             val refreshedList = dao.getAllProvidersOnce()
             val refreshedActive = refreshedList.firstOrNull { it.isDefault } ?: savedEntity
             val refreshedActiveKey = if (refreshedActive.id == savedEntity.id) {
-                effectiveKey.ifBlank { null }
+                cleanTypedKey.ifBlank { previousKey }.ifBlank { null }
             } else {
                 if (refreshedActive.keyAlias.isNotBlank()) vault.readSecret(refreshedActive.keyAlias) else null
             }
-            speechController.updateSavedProvidersForVoiceBridge(
-                activeProvider = refreshedActive,
-                activeApiKey = refreshedActiveKey,
-                allProviders = refreshedList,
-                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
-                voiceModelId = directVoiceModel,
-                verified = !refreshedActiveKey.isNullOrBlank() && directVoiceModel.isNotBlank(),
-                liveConversation = settings.value.liveConversation
+            val liveSlot = settings.value.liveVoiceSlot
+            val liveModelForActive = if (liveSlot.isConfigured) liveSlot.modelId else ""
+            speechController.updateActiveVoiceConfig(
+                provider = refreshedActive,
+                apiKey = refreshedActiveKey,
+                voiceModelId = liveModelForActive,
+                verified = liveSlot.isConfigured
             )
-            // Direct API mode: Chat, Vision & Voice work immediately with NO blocking verification probes.
             _settingsToast.value = if (matchedExisting != null) {
-                "Updated \"${savedEntity.vendor}\" — ready for Direct API."
+                "Updated \"${savedEntity.vendor}\" — locked slots preserved."
             } else {
-                "Saved \"${savedEntity.vendor}\" — ready for Direct API."
+                "Saved \"${savedEntity.vendor}\" — ready to assign in Voice & Intelligence Slots."
             }
         }
+    }
+
+    fun setVoicePipelineMode(mode: com.example.core.voice.VoicePipelineMode) {
+        viewModelScope.launch(crashGuard) {
+            settingsStore.update { it.copy(voicePipelineMode = mode.name) }
+            _settingsToast.value = "Voice pipeline set to ${mode.shortLabel}."
+        }
+    }
+
+    fun saveLockedSlot(
+        slotType: com.example.core.voice.VoiceSlotType,
+        providerId: String,
+        modelId: String
+    ) {
+        val cleanPid = providerId.trim()
+        val cleanMid = modelId.trim()
+        if (cleanPid.isBlank() || cleanMid.isBlank()) {
+            _settingsToast.value = "Select both a saved provider and model ID."
+            return
+        }
+        viewModelScope.launch(crashGuard) {
+            val prov = dao.getAllProvidersOnce().firstOrNull { it.id == cleanPid }
+            val normalizedModel = com.example.core.AiProviderClient.normalizeModelIdStatic(
+                cleanMid,
+                prov?.protocol ?: "openai_compat"
+            )
+            val locked = com.example.core.voice.LockedModelSlot(
+                providerId = cleanPid,
+                modelId = normalizedModel
+            )
+            settingsStore.update { cur -> cur.withLockedSlot(slotType, locked) }
+            if (slotType == com.example.core.voice.VoiceSlotType.LIVE_VOICE && prov != null) {
+                val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias) else null
+                speechController.updateActiveVoiceConfig(prov, key, normalizedModel, verified = true)
+            }
+            _settingsToast.value = "${slotType.displayTitle} locked: ${prov?.vendor ?: "Provider"} • $normalizedModel"
+        }
+    }
+
+    suspend fun discoverModelsForProvider(provider: ProviderProfileEntity): ModelDiscoveryResult {
+        val key = if (provider.keyAlias.isNotBlank()) vault.readSecret(provider.keyAlias) else null
+        val res = aiClient.discoverModels(
+            baseUrl = provider.baseUrl,
+            protocol = provider.protocol,
+            apiKey = key,
+            localOnly = settings.value.localOnly
+        )
+        if (res.ok && res.models.isNotEmpty() && !res.cancelledAsStale) {
+            val trimmed = res.models.take(300)
+            settingsStore.update { cur ->
+                val updatedCache = putProviderModelsInCache(cur.providerModelsCacheJson, provider.id, trimmed)
+                cur.copy(
+                    providerModelsCacheJson = updatedCache,
+                    discoveredModelsCsv = (trimmed + cur.discoveredModelsCsv.split(","))
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .take(300)
+                        .joinToString(",")
+                )
+            }
+        }
+        return res
     }
 
     /**
@@ -600,39 +651,32 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun previewVoice(voice: VoiceOption) {
         val s = settings.value
-        val allProviders = providers.value
-        val activeProv = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
-        val activeKey = activeProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-        val bridge = com.example.core.SpeechSessionController.resolveVoiceBridge(
-            activeProvider = activeProv,
-            activeApiKey = activeKey,
-            savedProviders = allProviders,
-            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null }
-        )
-        when (bridge) {
-            is com.example.core.VoiceBridgeResolution.Direct -> {
-                speechController.speak(
-                    text = "JARVIS 2.0 voice check. System ready.",
-                    voiceId = voice.id,
-                    rate = s.speechRate,
-                    activeProvider = bridge.provider.copy(modelId = s.voiceLiveModelId.ifBlank { bridge.provider.modelId }),
-                    apiKey = bridge.apiKey
+        val ttsSlot = s.ttsSlot
+        if (!ttsSlot.isConfigured) {
+            speechController.latchVoiceError(
+                com.example.core.voice.VoiceError.SlotNotConfigured(
+                    com.example.core.voice.VoiceSlotType.TTS.displayTitle
                 )
-            }
-            is com.example.core.VoiceBridgeResolution.Bridged -> {
-                val bridgedVoiceModel = resolveDirectVoiceModel(bridge.voiceProvider.protocol, s.voiceLiveModelId)
-                speechController.speak(
-                    text = "JARVIS 2.0 voice check. System ready.",
-                    voiceId = voice.id,
-                    rate = s.speechRate,
-                    activeProvider = bridge.voiceProvider.copy(modelId = bridgedVoiceModel.ifBlank { bridge.voiceProvider.modelId }),
-                    apiKey = bridge.voiceApiKey
-                )
-            }
-            is com.example.core.VoiceBridgeResolution.Unavailable -> {
-                speechController.latchFatalVoiceError(bridge.reason, showActionBanner = true)
-            }
+            )
+            return
         }
+        val prov = providers.value.firstOrNull { it.id == ttsSlot.providerId }
+        if (prov == null) {
+            speechController.latchVoiceError(
+                com.example.core.voice.VoiceError.SlotNotConfigured(
+                    com.example.core.voice.VoiceSlotType.TTS.displayTitle
+                )
+            )
+            return
+        }
+        val apiKey = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias) else null
+        speechController.speak(
+            text = "JARVIS 2.0 voice check. System ready.",
+            voiceId = voice.id,
+            rate = s.speechRate,
+            activeProvider = prov.copy(modelId = ttsSlot.modelId),
+            apiKey = apiKey
+        )
     }
 
     fun stopVoicePreview() {
@@ -981,6 +1025,26 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 } else current.discoveredModelsCsv,
                 lastModelVerifyAt = System.currentTimeMillis()
             )
+        }
+
+        fun getProviderModelsFromCache(cacheJson: String, providerId: String): List<String> {
+            if (cacheJson.isBlank() || providerId.isBlank()) return emptyList()
+            return runCatching {
+                val root = org.json.JSONObject(cacheJson)
+                val arr = root.optJSONArray(providerId) ?: return@runCatching emptyList()
+                (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+            }.getOrDefault(emptyList())
+        }
+
+        fun putProviderModelsInCache(cacheJson: String, providerId: String, models: List<String>): String {
+            if (providerId.isBlank()) return cacheJson
+            return runCatching {
+                val root = if (cacheJson.isNotBlank()) org.json.JSONObject(cacheJson) else org.json.JSONObject()
+                val arr = org.json.JSONArray()
+                models.distinct().take(300).forEach { arr.put(it) }
+                root.put(providerId, arr)
+                root.toString()
+            }.getOrDefault(cacheJson)
         }
     }
 }

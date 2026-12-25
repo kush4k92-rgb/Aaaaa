@@ -261,11 +261,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val clean = text.trim()
         if (clean.isEmpty()) return false to "Enter text to speak."
         val s = settingsStore.settingsFlow.first()
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return false to "No AI provider configured. Open Settings → AI Providers to add your key."
+        val ttsSlot = s.ttsSlot
+        if (!ttsSlot.isConfigured) {
+            return false to com.example.core.voice.VoiceError.SlotNotConfigured(
+                com.example.core.voice.VoiceSlotType.TTS.displayTitle
+            ).userMessage
+        }
+        val chosen = dao.getAllProvidersOnce().firstOrNull { it.id == ttsSlot.providerId }
+            ?: return false to com.example.core.voice.VoiceError.SlotNotConfigured(
+                com.example.core.voice.VoiceSlotType.TTS.displayTitle
+            ).userMessage
         val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
         if (policyErr != null) return false to policyErr
-        val effectiveVoiceProvider = chosen.copy(modelId = s.voiceLiveModelId.ifBlank { chosen.modelId })
+        val effectiveVoiceProvider = chosen.copy(modelId = ttsSlot.modelId)
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         return speechController.speakWithResult(
             text = clean,
@@ -284,10 +292,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val recordedFile = speechController.stopAudioRecording()
             ?: return false to "Recording was empty or failed. Please try again."
         val s = settingsStore.settingsFlow.first()
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
+        val sttSlot = s.sttSlot
+        if (!sttSlot.isConfigured) {
+            recordedFile.delete()
+            return false to com.example.core.voice.VoiceError.SlotNotConfigured(
+                com.example.core.voice.VoiceSlotType.STT.displayTitle
+            ).userMessage
+        }
+        val chosen = dao.getAllProvidersOnce().firstOrNull { it.id == sttSlot.providerId }
             ?: run {
                 recordedFile.delete()
-                return false to "No AI provider configured for transcription. Add Gemini or OpenAI/Groq in Settings → AI Providers."
+                return false to com.example.core.voice.VoiceError.SlotNotConfigured(
+                    com.example.core.voice.VoiceSlotType.STT.displayTitle
+                ).userMessage
             }
         val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
         if (policyErr != null) {
@@ -296,7 +313,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         return speechController.transcribeAudioWithProvider(
-            provider = chosen,
+            provider = chosen.copy(modelId = sttSlot.modelId),
             apiKey = key,
             audioFile = recordedFile,
             languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
@@ -307,10 +324,27 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(crashGuard) {
             val s = settingsStore.settingsFlow.first()
             val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
-            val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            val key = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+            val sttSlot = s.sttSlot
+            if (!sttSlot.isConfigured) {
+                speechController.latchVoiceError(
+                    com.example.core.voice.VoiceError.SlotNotConfigured(
+                        com.example.core.voice.VoiceSlotType.STT.displayTitle
+                    )
+                )
+                return@launch
+            }
+            val chosen = dao.getAllProvidersOnce().firstOrNull { it.id == sttSlot.providerId }
+            if (chosen == null) {
+                speechController.latchVoiceError(
+                    com.example.core.voice.VoiceError.SlotNotConfigured(
+                        com.example.core.voice.VoiceSlotType.STT.displayTitle
+                    )
+                )
+                return@launch
+            }
+            val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
             speechController.startApiVoiceListening(
-                provider = chosen?.copy(modelId = s.chatModelId.ifBlank { chosen.modelId }),
+                provider = chosen.copy(modelId = sttSlot.modelId),
                 apiKey = key,
                 languageTag = langTag,
                 useForegroundService = false,
@@ -327,9 +361,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     suspend fun generateWithActiveProvider(prompt: String, systemHint: String): Pair<Boolean, String> {
         val currentSettings = settingsStore.settingsFlow.first()
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return false to "No AI provider configured. Add one in Settings → AI Providers to run live generation."
-        val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
+        val allProviders = dao.getAllProvidersOnce()
+        val brainSlot = currentSettings.aiBrainSlot
+        val chosen = if (brainSlot.isConfigured) {
+            allProviders.firstOrNull { it.id == brainSlot.providerId }
+        } else {
+            allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
+        } ?: return false to "No AI provider configured. Add one in Settings → AI Providers to run live generation."
+        val effectiveChatProvider = chosen.copy(
+            modelId = if (brainSlot.isConfigured) brainSlot.modelId else currentSettings.chatModelId.ifBlank { chosen.modelId }
+        )
         val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val res = aiClient.chat(
             provider = effectiveChatProvider,

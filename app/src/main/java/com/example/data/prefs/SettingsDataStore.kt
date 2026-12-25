@@ -10,6 +10,9 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.core.voice.LockedModelSlot
+import com.example.core.voice.VoicePipelineMode
+import com.example.core.voice.VoiceSlotType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -100,7 +103,15 @@ data class JarvisSettings(
     val imageModelFree: Boolean = false,
     val videoModelFree: Boolean = false,
     val discoveredModelsCsv: String = "",
+    val providerModelsCacheJson: String = "",
     val lastModelVerifyAt: Long = 0L,
+
+    // 3b. Route A: 4 Independently Selectable & Permanently Locked Voice/Brain Slots
+    val voicePipelineMode: String = VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH.name,
+    val liveVoiceSlot: LockedModelSlot = LockedModelSlot(),
+    val sttSlot: LockedModelSlot = LockedModelSlot(),
+    val aiBrainSlot: LockedModelSlot = LockedModelSlot(),
+    val ttsSlot: LockedModelSlot = LockedModelSlot(),
 
     // 4. Intelligence & Mind
     val customInstructions: String = "",
@@ -127,6 +138,28 @@ data class JarvisSettings(
     val activeThreadId: String = "default_thread"
 ) {
     val localOnlyMode: Boolean get() = localOnly
+
+    fun slotFor(type: VoiceSlotType): LockedModelSlot = when (type) {
+        VoiceSlotType.LIVE_VOICE -> liveVoiceSlot
+        VoiceSlotType.STT -> sttSlot
+        VoiceSlotType.AI_BRAIN -> aiBrainSlot
+        VoiceSlotType.TTS -> ttsSlot
+    }
+
+    fun withLockedSlot(type: VoiceSlotType, slot: LockedModelSlot): JarvisSettings = when (type) {
+        VoiceSlotType.LIVE_VOICE -> copy(
+            liveVoiceSlot = slot,
+            liveVoiceModelId = slot.modelId.ifBlank { liveVoiceModelId },
+            voiceLiveModelId = slot.modelId.ifBlank { voiceLiveModelId },
+            liveVoiceModelLocked = slot.isConfigured
+        )
+        VoiceSlotType.STT -> copy(sttSlot = slot)
+        VoiceSlotType.AI_BRAIN -> copy(
+            aiBrainSlot = slot,
+            chatModelId = slot.modelId.ifBlank { chatModelId }
+        )
+        VoiceSlotType.TTS -> copy(ttsSlot = slot)
+    }
 }
 
 class SettingsDataStore(private val context: Context) {
@@ -167,7 +200,17 @@ class SettingsDataStore(private val context: Context) {
         val IMAGE_MODEL_FREE = booleanPreferencesKey("image_model_free")
         val VIDEO_MODEL_FREE = booleanPreferencesKey("video_model_free")
         val DISCOVERED_MODELS_CSV = stringPreferencesKey("discovered_models_csv")
+        val PROVIDER_MODELS_CACHE_JSON = stringPreferencesKey("provider_models_cache_json")
         val LAST_MODEL_VERIFY_AT = longPreferencesKey("last_model_verify_at")
+        val VOICE_PIPELINE_MODE = stringPreferencesKey("voice_pipeline_mode")
+        val SLOT_LIVE_VOICE_PROVIDER_ID = stringPreferencesKey("slot_live_voice_provider_id")
+        val SLOT_LIVE_VOICE_MODEL_ID = stringPreferencesKey("slot_live_voice_model_id")
+        val SLOT_STT_PROVIDER_ID = stringPreferencesKey("slot_stt_provider_id")
+        val SLOT_STT_MODEL_ID = stringPreferencesKey("slot_stt_model_id")
+        val SLOT_AI_BRAIN_PROVIDER_ID = stringPreferencesKey("slot_ai_brain_provider_id")
+        val SLOT_AI_BRAIN_MODEL_ID = stringPreferencesKey("slot_ai_brain_model_id")
+        val SLOT_TTS_PROVIDER_ID = stringPreferencesKey("slot_tts_provider_id")
+        val SLOT_TTS_MODEL_ID = stringPreferencesKey("slot_tts_model_id")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
 
         val OCR_ENABLED = booleanPreferencesKey("ocr_enabled")
@@ -223,7 +266,25 @@ class SettingsDataStore(private val context: Context) {
         imageModelFree = p[Keys.IMAGE_MODEL_FREE] ?: false,
         videoModelFree = p[Keys.VIDEO_MODEL_FREE] ?: false,
         discoveredModelsCsv = p[Keys.DISCOVERED_MODELS_CSV] ?: "",
+        providerModelsCacheJson = p[Keys.PROVIDER_MODELS_CACHE_JSON] ?: "",
         lastModelVerifyAt = p[Keys.LAST_MODEL_VERIFY_AT] ?: 0L,
+        voicePipelineMode = p[Keys.VOICE_PIPELINE_MODE] ?: VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH.name,
+        liveVoiceSlot = LockedModelSlot(
+            providerId = p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] ?: "",
+            modelId = p[Keys.SLOT_LIVE_VOICE_MODEL_ID] ?: p[Keys.LIVE_VOICE_MODEL_ID] ?: ""
+        ),
+        sttSlot = LockedModelSlot(
+            providerId = p[Keys.SLOT_STT_PROVIDER_ID] ?: "",
+            modelId = p[Keys.SLOT_STT_MODEL_ID] ?: ""
+        ),
+        aiBrainSlot = LockedModelSlot(
+            providerId = p[Keys.SLOT_AI_BRAIN_PROVIDER_ID] ?: "",
+            modelId = p[Keys.SLOT_AI_BRAIN_MODEL_ID] ?: p[Keys.CHAT_MODEL_ID] ?: ""
+        ),
+        ttsSlot = LockedModelSlot(
+            providerId = p[Keys.SLOT_TTS_PROVIDER_ID] ?: "",
+            modelId = p[Keys.SLOT_TTS_MODEL_ID] ?: ""
+        ),
         customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
         ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
         stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
@@ -279,7 +340,17 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.IMAGE_MODEL_FREE] = updated.imageModelFree
             p[Keys.VIDEO_MODEL_FREE] = updated.videoModelFree
             p[Keys.DISCOVERED_MODELS_CSV] = updated.discoveredModelsCsv
+            p[Keys.PROVIDER_MODELS_CACHE_JSON] = updated.providerModelsCacheJson
             p[Keys.LAST_MODEL_VERIFY_AT] = updated.lastModelVerifyAt
+            p[Keys.VOICE_PIPELINE_MODE] = updated.voicePipelineMode
+            p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] = updated.liveVoiceSlot.providerId
+            p[Keys.SLOT_LIVE_VOICE_MODEL_ID] = updated.liveVoiceSlot.modelId
+            p[Keys.SLOT_STT_PROVIDER_ID] = updated.sttSlot.providerId
+            p[Keys.SLOT_STT_MODEL_ID] = updated.sttSlot.modelId
+            p[Keys.SLOT_AI_BRAIN_PROVIDER_ID] = updated.aiBrainSlot.providerId
+            p[Keys.SLOT_AI_BRAIN_MODEL_ID] = updated.aiBrainSlot.modelId
+            p[Keys.SLOT_TTS_PROVIDER_ID] = updated.ttsSlot.providerId
+            p[Keys.SLOT_TTS_MODEL_ID] = updated.ttsSlot.modelId
             p[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
             p[Keys.OCR_ENABLED] = updated.ocrEnabled
             p[Keys.STABLE_OBJECT_CHIPS] = updated.stableObjectChips
@@ -329,5 +400,54 @@ class SettingsDataStore(private val context: Context) {
             freeModelsOnly = false,
             localOnly = false
         )
+    }
+
+    companion object {
+        /**
+         * Non-destructive upgrade migration: fills blank slot bindings from legacy saved
+         * provider/model settings so existing users keep working without losing keys or
+         * ever overwriting an already-locked slot.
+         */
+        fun migrateLegacySlotsIfBlank(
+            current: JarvisSettings,
+            defaultProviderId: String,
+            defaultProviderProtocol: String,
+            defaultProviderModelId: String
+        ): JarvisSettings {
+            if (defaultProviderId.isBlank()) return current
+            val isGemini = defaultProviderProtocol.equals("gemini", ignoreCase = true)
+            val newLive = if (current.liveVoiceSlot.isConfigured) {
+                current.liveVoiceSlot
+            } else {
+                val legacyLiveModel = current.liveVoiceSlot.modelId
+                    .ifBlank { current.liveVoiceModelId }
+                    .ifBlank { if (isGemini) "gemini-2.5-flash-native-audio-latest" else "" }
+                if (legacyLiveModel.isNotBlank()) LockedModelSlot(defaultProviderId, legacyLiveModel) else current.liveVoiceSlot
+            }
+            val newBrain = if (current.aiBrainSlot.isConfigured) {
+                current.aiBrainSlot
+            } else {
+                val legacyBrainModel = current.aiBrainSlot.modelId
+                    .ifBlank { current.chatModelId }
+                    .ifBlank { defaultProviderModelId }
+                if (legacyBrainModel.isNotBlank()) LockedModelSlot(defaultProviderId, legacyBrainModel) else current.aiBrainSlot
+            }
+            val newStt = if (current.sttSlot.isConfigured) {
+                current.sttSlot
+            } else {
+                current.sttSlot
+            }
+            val newTts = if (current.ttsSlot.isConfigured) {
+                current.ttsSlot
+            } else {
+                current.ttsSlot
+            }
+            return current.copy(
+                liveVoiceSlot = newLive,
+                aiBrainSlot = newBrain,
+                sttSlot = newStt,
+                ttsSlot = newTts
+            )
+        }
     }
 }

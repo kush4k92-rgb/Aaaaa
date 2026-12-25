@@ -147,13 +147,13 @@ class JarvisUpgradeRegressionTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = SpeechSessionController(context)
         val pcm = ByteArray(3200) { 1 }
-        val wav = controller.buildWavBytes(pcm, sampleRate = 16000)
+        val wav = com.example.core.voice.StreamingVoicePipeline.wrapPcm16AsWav(pcm, sampleRate = 16000)
         assertEquals(44 + pcm.size, wav.size)
         assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
         assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
 
         // Calling speak with no provider MUST latch error + action banner without silent system fallback
-        controller.speak(text = "Hello world", activeProvider = null, apiKey = null)
+        controller.speak(text = "Hello world", voiceId = "Kore", activeProvider = null, apiKey = null)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(SessionVisualState.ERROR, controller.state.value)
         assertTrue(!controller.voiceFallbackBanner.value.isNullOrBlank())
@@ -162,16 +162,14 @@ class JarvisUpgradeRegressionTest {
 
     @Test
     fun `long TTS scripts are split into sequential chunks under 380 chars`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val controller = SpeechSessionController(context)
         val longScript = (1..12).joinToString(" ") {
             "Sentence number $it explains how JARVIS automates Android apps cleanly without hanging."
         }
         assertTrue(longScript.length > 800)
-        val chunks = controller.splitIntoTtsChunks(longScript, maxChunkChars = 380)
+        val chunker = com.example.core.voice.SentenceChunker(minClauseChars = 12)
+        val chunks = chunker.append(longScript) + chunker.flush()
         assertTrue("Expected multiple chunks, got ${chunks.size}", chunks.size >= 3)
         assertTrue("Every chunk must be <= 380 chars", chunks.all { it.length <= 380 })
-        controller.release()
     }
 
     @Test

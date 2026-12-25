@@ -1359,44 +1359,27 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             }
             val useStream = onPartialChunk != null && effectiveProtocol == "openai_compat"
 
-            val candidateModels = if (effectiveProtocol == "gemini") {
-                buildGeminiFallbackModelChain(cleanModel)
-            } else {
-                listOf(cleanModel)
+            // Strict single-model execution: ZERO silent fallback, model swap, or key rotation.
+            val request = when (effectiveProtocol) {
+                "gemini" -> buildGeminiRequest(
+                    cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
+                )
+                "anthropic" -> buildAnthropicRequest(
+                    cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
+                )
+                else -> buildOpenAiRequest(
+                    cleanBase, cleanModel, cleanKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
+                )
             }
-
-            var finalResp: okhttp3.Response? = null
-            var usedModel = cleanModel
-            var lastErrBody = ""
-            var lastCode = 0
-
-            for ((idx, candidateModel) in candidateModels.withIndex()) {
-                val request = when (effectiveProtocol) {
-                    "gemini" -> buildGeminiRequest(
-                        cleanBase, candidateModel, cleanKey.orEmpty(), effectiveSystem, history, temperature, maxTokens, imageBase64, imageMimeType
-                    )
-                    "anthropic" -> buildAnthropicRequest(
-                        cleanBase, candidateModel, cleanKey.orEmpty(), effectiveSystem, history, maxTokens, imageBase64, imageMimeType
-                    )
-                    else -> buildOpenAiRequest(
-                        cleanBase, candidateModel, cleanKey, effectiveSystem, history, temperature, maxTokens, stream = useStream, imageBase64, imageMimeType
-                    )
-                }
-                val attemptResp = client.newCall(request).execute()
-                if (attemptResp.isSuccessful) {
-                    finalResp = attemptResp
-                    usedModel = candidateModel
-                    break
-                }
-                lastCode = attemptResp.code
-                lastErrBody = attemptResp.body?.string().orEmpty()
+            val usedModel = cleanModel
+            val attemptResp = client.newCall(request).execute()
+            val finalResp: okhttp3.Response? = if (attemptResp.isSuccessful) attemptResp else null
+            val lastCode = if (finalResp == null) attemptResp.code else 0
+            val lastErrBody = if (finalResp == null) {
+                val body = attemptResp.body?.string().orEmpty()
                 attemptResp.close()
-                if (lastCode == 503 && idx < candidateModels.lastIndex) {
-                    delay(250L)
-                    continue
-                }
-                break
-            }
+                body
+            } else ""
 
             val resp = finalResp
             if (resp == null) {
@@ -1746,26 +1729,6 @@ Formatting rules (adapt cleanly to the user's question):
                 }
             }
             return clean
-        }
-
-        val GEMINI_FALLBACK_MODELS = listOf(
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-2.5-flash-lite"
-        )
-
-        fun buildGeminiFallbackModelChain(primaryModel: String): List<String> {
-            val clean = normalizeModelIdStatic(primaryModel, "gemini")
-            val chain = mutableListOf<String>()
-            if (clean.isNotBlank() && !clean.contains("native-audio", true) && !clean.contains("live", true) && !clean.contains("tts", true)) {
-                chain.add(clean)
-            }
-            for (cand in GEMINI_FALLBACK_MODELS) {
-                if (chain.none { it.equals(cand, ignoreCase = true) }) {
-                    chain.add(cand)
-                }
-            }
-            return chain
         }
     }
 }

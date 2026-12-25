@@ -226,93 +226,86 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                         .map { it.role to it.content }
                     speechController.updateConversationMemory(recentTurns)
                     val allProviders = dao.getAllProvidersOnce()
-                    val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
-                    val apiKey = if (chosen != null && chosen.keyAlias.isNotBlank()) {
-                        vault.readSecret(chosen.keyAlias).orEmpty()
-                    } else ""
-                    val bridge = com.example.core.SpeechSessionController.resolveVoiceBridge(
-                        activeProvider = chosen,
-                        activeApiKey = apiKey,
-                        savedProviders = allProviders,
-                        keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null }
-                    )
-                    when (bridge) {
-                        is com.example.core.VoiceBridgeResolution.Unavailable -> {
-                            speechController.latchFatalVoiceError(bridge.reason, showActionBanner = true)
-                            return@launch
-                        }
-                        is com.example.core.VoiceBridgeResolution.Bridged -> {
-                            speechController.clearVoiceFallbackBanner()
-                            val sttProvider = bridge.voiceProvider.copy(
-                                modelId = if (bridge.voiceProvider.protocol == "gemini") {
-                                    s.chatModelId.takeIf { it.startsWith("gemini", ignoreCase = true) } ?: "gemini-2.5-flash"
-                                } else {
-                                    bridge.voiceProvider.modelId
+                    val pipelineMode = com.example.core.voice.VoicePipelineMode.fromName(s.voicePipelineMode)
+                    speechController.clearVoiceFallbackBanner()
+
+                    when (pipelineMode) {
+                        com.example.core.voice.VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH -> {
+                            val liveSlot = s.liveVoiceSlot
+                            val resolved = resolveLockedSlot(liveSlot, com.example.core.voice.VoiceSlotType.LIVE_VOICE, allProviders)
+                            if (resolved == null) {
+                                speechController.latchVoiceError(
+                                    com.example.core.voice.VoiceError.SlotNotConfigured(
+                                        com.example.core.voice.VoiceSlotType.LIVE_VOICE.displayTitle
+                                    )
+                                )
+                                return@launch
+                            }
+                            // Strictly Native Live Speech-to-Speech via liveVoiceSlot — NO silent downgrade to REST STT/TTS!
+                            speechController.startLiveVoiceSession(
+                                provider = resolved.provider.copy(modelId = resolved.modelId),
+                                apiKey = resolved.apiKey,
+                                voiceId = s.selectedVoiceId,
+                                onUserTranscript = { spoken ->
+                                    viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                        mirrorVoiceMessageToChat("user", spoken, toolName = "Live Voice")
+                                    }
+                                },
+                                onAssistantReply = { replyText ->
+                                    viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                        mirrorVoiceMessageToChat("assistant", replyText, toolName = "Live Voice")
+                                    }
+                                },
+                                onToolCall = { callId, toolName, args ->
+                                    executeLiveVoiceToolCall(toolName, args)
                                 }
                             )
-                            speechController.startApiVoiceListening(
-                                provider = sttProvider,
-                                apiKey = bridge.voiceApiKey,
-                                languageTag = langTag,
-                                useForegroundService = true
-                            ) { transcript ->
-                                // Reasoning runs through the user's active third-party/custom API
-                                submitUserInput(transcript, sourceMode = "VOICE")
-                            }
-                            return@launch
                         }
-                        is com.example.core.VoiceBridgeResolution.Direct -> {
-                            val voiceProv = bridge.provider
-                            val voiceKey = bridge.apiKey
-                            if (voiceKey.isNotBlank()) {
-                                speechController.clearVoiceFallbackBanner()
-                            }
-                            val liveStarted = if (!s.localOnly && voiceKey.isNotBlank()) {
-                                val lockedVoiceModel = s.liveVoiceModelId
-                                    .ifBlank { s.voiceLiveModelId }
-                                    .ifBlank { voiceProv.modelId }
-                                val liveProvider = voiceProv.copy(modelId = lockedVoiceModel)
-                                speechController.startLiveVoiceSession(
-                                    provider = liveProvider,
-                                    apiKey = voiceKey,
-                                    voiceId = s.selectedVoiceId,
-                                    discoveredModelsCsv = s.discoveredModelsCsv,
-                                    fallbackChatModelId = s.chatModelId.ifBlank { voiceProv.modelId },
-                                    onUserTranscript = { spoken ->
-                                        viewModelScope.launch(Dispatchers.IO + crashGuard) {
-                                            mirrorVoiceMessageToChat("user", spoken, toolName = "Live Voice")
-                                        }
-                                    },
-                                    onAssistantReply = { replyText ->
-                                        viewModelScope.launch(Dispatchers.IO + crashGuard) {
-                                            mirrorVoiceMessageToChat("assistant", replyText, toolName = "Live Voice")
-                                        }
-                                    },
-                                    onToolCall = { _, toolName, args, respond ->
-                                        viewModelScope.launch(Dispatchers.IO + crashGuard) {
-                                            val resultText = executeLiveVoiceToolCall(toolName, args)
-                                            respond(resultText)
-                                        }
+                        com.example.core.voice.VoicePipelineMode.STREAMING_STT_BRAIN_TTS -> {
+                            val sttResolved = resolveLockedSlot(s.sttSlot, com.example.core.voice.VoiceSlotType.STT, allProviders)
+                            val brainResolved = resolveLockedSlot(s.aiBrainSlot, com.example.core.voice.VoiceSlotType.AI_BRAIN, allProviders)
+                            val ttsResolved = resolveLockedSlot(s.ttsSlot, com.example.core.voice.VoiceSlotType.TTS, allProviders)
+                            speechController.startStreamingVoiceSession(
+                                sttSlot = sttResolved,
+                                brainSlot = brainResolved,
+                                ttsSlot = ttsResolved,
+                                voiceId = s.selectedVoiceId,
+                                languageTag = langTag,
+                                systemPrompt = s.customInstructions.ifBlank {
+                                    com.example.core.SpeechSessionController.DEFAULT_SYSTEM_INSTRUCTION
+                                },
+                                onUserTranscript = { spoken ->
+                                    viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                        mirrorVoiceMessageToChat("user", spoken, toolName = "STT")
                                     }
-                                )
-                            } else false
-
-                            if (!liveStarted) {
-                                val sttProvider = voiceProv.copy(modelId = s.chatModelId.ifBlank { voiceProv.modelId })
-                                speechController.startApiVoiceListening(
-                                    provider = sttProvider,
-                                    apiKey = voiceKey,
-                                    languageTag = langTag,
-                                    useForegroundService = true
-                                ) { transcript ->
-                                    submitUserInput(transcript, sourceMode = "VOICE")
+                                },
+                                onAssistantReply = { replyText ->
+                                    viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                                        mirrorVoiceMessageToChat("assistant", replyText, toolName = "Streaming Voice")
+                                    }
                                 }
-                            }
+                            )
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun resolveLockedSlot(
+        slot: com.example.core.voice.LockedModelSlot,
+        type: com.example.core.voice.VoiceSlotType,
+        allProviders: List<ProviderProfileEntity>
+    ): com.example.core.voice.ResolvedModelSlot? {
+        if (!slot.isConfigured) return null
+        val prov = allProviders.firstOrNull { it.id == slot.providerId } ?: return null
+        val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias).orEmpty() else ""
+        return com.example.core.voice.ResolvedModelSlot(
+            slotType = type,
+            provider = prov,
+            modelId = slot.modelId.trim(),
+            apiKey = key.trim()
+        )
     }
 
     internal suspend fun mirrorVoiceMessageToChat(
@@ -544,17 +537,24 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     fun confirmPendingCall() {
         viewModelScope.launch(crashGuard) {
             val s = settings.value
-            val chosen = dao.getAllProvidersOnce().let { list ->
-                list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+            val allProviders = dao.getAllProvidersOnce()
+            val liveResolved = resolveLockedSlot(
+                s.liveVoiceSlot,
+                com.example.core.voice.VoiceSlotType.LIVE_VOICE,
+                allProviders
+            )
+            if (liveResolved == null) {
+                val err = com.example.core.voice.VoiceError.SlotNotConfigured(
+                    com.example.core.voice.VoiceSlotType.LIVE_VOICE.displayTitle
+                )
+                speechController.latchVoiceError(err)
+                showBanner(err.userMessage)
+                return@launch
             }
-            val apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-            val voiceProv = chosen?.let {
-                val lockedVoiceModel = s.liveVoiceModelId.ifBlank { s.voiceLiveModelId }.ifBlank { it.modelId }
-                it.copy(modelId = lockedVoiceModel)
-            }
+            val voiceProv = liveResolved.provider.copy(modelId = liveResolved.modelId)
             val outcome = callAssistantManager.confirmAndStartCall(
                 provider = voiceProv,
-                apiKey = apiKey,
+                apiKey = liveResolved.apiKey,
                 voiceId = s.selectedVoiceId
             )
             showBanner(outcome.message)
@@ -833,7 +833,12 @@ $transcriptBlock
     private suspend fun routeToAiProvider(threadId: String, userQuery: String, sourceMode: String) {
         val currentSettings = settings.value
         val allProviders = dao.getAllProvidersOnce()
-        val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
+        val lockedBrain = resolveLockedSlot(
+            currentSettings.aiBrainSlot,
+            com.example.core.voice.VoiceSlotType.AI_BRAIN,
+            allProviders
+        )
+        val chosen = lockedBrain?.provider ?: allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
         val citationHit = findKnowledgeCitation(userQuery)
 
         if (currentSettings.localOnly && chosen != null) {
@@ -872,8 +877,11 @@ $transcriptBlock
             return
         }
 
-        val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
-        val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        val effectiveChatProvider = chosen.copy(
+            modelId = lockedBrain?.modelId ?: currentSettings.chatModelId.ifBlank { chosen.modelId }
+        )
+        val apiKey = lockedBrain?.apiKey?.takeIf { it.isNotBlank() }
+            ?: if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val memoriesText = dao.getAllMemoriesOnce().take(12).joinToString("\n") { "- ${it.label}: ${it.value}" }
         val accessibilityEnabled = com.example.service.JarvisAccessibilityService.isEnabledInSettings(app)
         val installedAppsCount = runCatching { deviceController.discoverLaunchableApps().size }.getOrDefault(0)
@@ -1283,46 +1291,30 @@ Rules:
         )
 
         val s = settings.value
-        val skipRestTts = speechController.isLiveVoiceActive || speechController.isInRateLimitCooldown()
+        val skipRestTts = speechController.isLiveVoiceActive
         if (speakReply && !skipRestTts && s.voiceAssistantEnabled && (s.autoSpeak || sourceMode == "VOICE")) {
             val allProviders = dao.getAllProvidersOnce()
-            val resolvedProv = activeProvider ?: (allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull())
-            val resolvedKey = apiKey?.takeIf { it.isNotBlank() }
-                ?: resolvedProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-            val bridge = com.example.core.SpeechSessionController.resolveVoiceBridge(
-                activeProvider = resolvedProv,
-                activeApiKey = resolvedKey,
-                savedProviders = allProviders,
-                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null }
+            val ttsResolved = resolveLockedSlot(
+                s.ttsSlot,
+                com.example.core.voice.VoiceSlotType.TTS,
+                allProviders
             )
-            when (bridge) {
-                is com.example.core.VoiceBridgeResolution.Direct -> {
-                    val voiceProv = bridge.provider.copy(modelId = s.voiceLiveModelId.ifBlank { bridge.provider.modelId })
-                    speechController.speak(
-                        text = content.take(500),
-                        voiceId = s.selectedVoiceId,
-                        rate = s.speechRate,
-                        activeProvider = voiceProv,
-                        apiKey = bridge.apiKey
+            if (ttsResolved != null) {
+                speechController.speak(
+                    text = content.take(500),
+                    voiceId = s.selectedVoiceId,
+                    rate = s.speechRate,
+                    activeProvider = ttsResolved.provider.copy(modelId = ttsResolved.modelId),
+                    apiKey = ttsResolved.apiKey
+                )
+            } else if (sourceMode == "VOICE") {
+                speechController.latchVoiceError(
+                    com.example.core.voice.VoiceError.SlotNotConfigured(
+                        com.example.core.voice.VoiceSlotType.TTS.displayTitle
                     )
-                }
-                is com.example.core.VoiceBridgeResolution.Bridged -> {
-                    val bridgedModel = SettingsViewModel.resolveDirectVoiceModel(bridge.voiceProvider.protocol, s.voiceLiveModelId)
-                    speechController.speak(
-                        text = content.take(500),
-                        voiceId = s.selectedVoiceId,
-                        rate = s.speechRate,
-                        activeProvider = bridge.voiceProvider.copy(modelId = bridgedModel.ifBlank { bridge.voiceProvider.modelId }),
-                        apiKey = bridge.voiceApiKey
-                    )
-                }
-                is com.example.core.VoiceBridgeResolution.Unavailable -> {
-                    if (sourceMode == "VOICE") {
-                        speechController.latchFatalVoiceError(bridge.reason, showActionBanner = true)
-                    } else if (speechController.state.value != SessionVisualState.ERROR) {
-                        speechController.setState(SessionVisualState.IDLE)
-                    }
-                }
+                )
+            } else if (speechController.state.value != SessionVisualState.ERROR) {
+                speechController.setState(SessionVisualState.IDLE)
             }
         } else if (speechController.state.value != SessionVisualState.ERROR) {
             speechController.setState(SessionVisualState.IDLE)

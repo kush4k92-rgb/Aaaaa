@@ -389,6 +389,9 @@ fun JarvisNavGraph(
                 verifyProgress = verifyProgress,
                 onReVerifyAllModels = { settingsVm.reVerifyAllModels() },
                 onVerifyMediaSlot = { slot -> settingsVm.verifyMediaSlot(slot) },
+                onPipelineModeChange = { mode -> settingsVm.setVoicePipelineMode(mode) },
+                onSaveLockedSlot = { slotType, pid, mid -> settingsVm.saveLockedSlot(slotType, pid, mid) },
+                onFetchModelsForProvider = { prov -> settingsVm.discoverModelsForProvider(prov) },
                 onBack = { navController.popBackStack() }
             )
         }

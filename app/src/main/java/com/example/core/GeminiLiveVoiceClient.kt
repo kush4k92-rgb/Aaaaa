@@ -238,38 +238,16 @@ class GeminiLiveVoiceClient(
         }
 
         /**
-         * Fallback is strictly permitted ONLY at initial setup (before the locked model succeeds once).
-         * Once modelLockedForSession == true, we ALWAYS reconnect the exact same locked model.
+         * Strict Route A invariant: NEVER switch models automatically (even at initial setup).
+         * Always stay locked to the user's selected model and report timeout clearly.
          */
-        fun tryInitialSetupFallback(): Boolean {
-            if (modelLockedForSession.get() || setupCompleteReceived.get() || initialFallbackAttempted.get() || userStopped.get()) {
-                return false
-            }
-            if (cleanModel.equals(FALLBACK_GEMINI_LIVE_MODEL, ignoreCase = true)) return false
-            initialFallbackAttempted.set(true)
-            lockedModelId = FALLBACK_GEMINI_LIVE_MODEL
-            cancelSetupWatchdog()
-            releaseAudio()
-            runCatching { webSocket?.cancel() }
-            webSocket = null
-            onStateChanged("Connecting Live Audio...", false, false)
-            activeScope().launch {
-                delay(200L)
-                if (!userStopped.get() && running.get()) {
-                    lastConnectAction = { connectGeminiLive(lockedModelId, apiKey, voiceName, systemInstruction) }
-                    connectGeminiLive(lockedModelId, apiKey, voiceName, systemInstruction)
-                }
-            }
-            return true
-        }
+        fun tryInitialSetupFallback(): Boolean = false
 
         scheduleSetupWatchdog {
-            if (!tryInitialSetupFallback()) {
-                if (modelLockedForSession.get()) {
-                    scheduleSilentReconnect("Live Audio")
-                } else {
-                    emitLiveUnavailable("Live setup timed out")
-                }
+            if (modelLockedForSession.get()) {
+                scheduleSilentReconnect("Live Audio")
+            } else {
+                emitLiveUnavailable("Live setup timed out on locked model $cleanModel")
             }
         }
 

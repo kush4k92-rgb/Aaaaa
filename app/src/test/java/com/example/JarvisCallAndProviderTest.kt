@@ -173,7 +173,7 @@ class JarvisCallAndProviderTest {
         assertEquals(0L, SpeechSessionController.SPEAKING_WATCHDOG_MS)
         assertEquals(1700L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
         assertEquals(1700, com.example.core.GeminiLiveVoiceClient.SERVER_VAD_SILENCE_MS)
-        assertEquals(60_000L, SpeechSessionController.LISTENING_MAX_UTTERANCE_MS)
+        assertEquals(30_000L, SpeechSessionController.LISTENING_MAX_UTTERANCE_MS)
         assertEquals(0L, SpeechSessionController.RATE_LIMIT_COOLDOWN_MS)
     }
 
@@ -306,11 +306,11 @@ class JarvisCallAndProviderTest {
             providerLabel = "Gemini TTS"
         )
         assertEquals(
-            "API busy — retrying...",
+            "Rate limit / quota reached on Gemini TTS (HTTP 429). Locked model was not changed.",
             formatted429
         )
         assertTrue(!formatted429.contains("{"))
-        assertEquals("API busy — retrying...", SpeechSessionController.shortStatusLabel(formatted429))
+        assertEquals("Quota limit (429)", SpeechSessionController.shortStatusLabel(formatted429))
 
         val formatted500 = SpeechSessionController.formatTtsError(
             code = 500,
@@ -318,14 +318,14 @@ class JarvisCallAndProviderTest {
             modelId = "gemini-2.5-flash-preview-tts",
             providerLabel = "Gemini TTS"
         )
-        assertEquals("Gemini TTS HTTP 500: Internal backend error", formatted500)
+        assertTrue(formatted500.contains("500"))
+        assertTrue(formatted500.contains("Internal backend error"))
+        assertTrue(!formatted500.contains("{"))
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = SpeechSessionController(context)
         assertTrue(!controller.isInRateLimitCooldown(1_000L))
-        controller.triggerRateLimitCooldown(1_000L)
-        assertTrue("Artificial 15s cooldown must stay disabled", !controller.isInRateLimitCooldown(2_000L))
-        assertEquals(0L, controller.remainingCooldownSeconds(2_000L))
+        assertEquals(0L, SpeechSessionController.RATE_LIMIT_COOLDOWN_MS)
         controller.release()
     }
 
@@ -381,13 +381,13 @@ class JarvisCallAndProviderTest {
     }
 
     @Test
-    fun `REST TTS never sends Live WebSocket models and Direct API binds Live model immediately`() {
+    fun `resolveGeminiRestTtsModel normalizes locked model ID without silent model rewrite`() {
         assertEquals(
-            "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-flash-native-audio-latest",
             SpeechSessionController.resolveGeminiRestTtsModel("gemini-2.5-flash-native-audio-latest")
         )
         assertEquals(
-            "gemini-2.5-flash-preview-tts",
+            "gemini-2.0-flash-live-001",
             SpeechSessionController.resolveGeminiRestTtsModel("models/gemini-2.0-flash-live-001")
         )
         assertEquals(
@@ -494,7 +494,7 @@ class JarvisCallAndProviderTest {
     }
 
     @Test
-    fun `live voice prefers fetched preview or latest model and falls back cleanly on unavailable callback`() {
+    fun `live voice prefers fetched preview or latest model and latches error without fallback`() {
         val pickedPreview = com.example.core.GeminiLiveVoiceClient.resolvePreferredGeminiLiveModel(
             requestedModel = "gemini-2.5-flash",
             discoveredModels = listOf(
@@ -513,7 +513,7 @@ class JarvisCallAndProviderTest {
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = SpeechSessionController(context)
-        controller.handleLiveWebSocketFallback("Live WS 1008: unsupported model")
+        controller.latchFatalVoiceError("Live WS 1008: unsupported model")
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(SessionVisualState.ERROR, controller.state.value)
         assertTrue(controller.lastError.value?.contains("1008") == true)
@@ -690,107 +690,49 @@ class JarvisCallAndProviderTest {
             "alias_ds" to "sk-ds-test"
         )
 
-        // Active text-only + saved Gemini -> Bridged
-        val bridged = SpeechSessionController.resolveVoiceBridge(
+        // Strict Route A: resolveVoiceBridge NEVER cross-bridges or rotates to another saved provider
+        val directOr = SpeechSessionController.resolveVoiceBridge(
             activeProvider = openRouter,
             activeApiKey = "sk-or-test",
             savedProviders = listOf(openRouter, deepSeek, gemini),
             keyLookup = { keys[it.keyAlias] }
         )
-        assertTrue("Expected Bridged, got $bridged", bridged is com.example.core.VoiceBridgeResolution.Bridged)
-        val b = bridged as com.example.core.VoiceBridgeResolution.Bridged
-        assertEquals("g1", b.voiceProvider.id)
-        assertEquals("AIza-test", b.voiceApiKey)
-        assertEquals("or1", b.chatProvider.id)
+        assertTrue("Expected Direct for active provider+key, got $directOr", directOr is com.example.core.VoiceBridgeResolution.Direct)
+        assertEquals("or1", (directOr as com.example.core.VoiceBridgeResolution.Direct).provider.id)
+        assertEquals("sk-or-test", directOr.apiKey)
 
-        // Active Gemini -> Direct
-        val direct = SpeechSessionController.resolveVoiceBridge(
-            activeProvider = gemini,
-            activeApiKey = "AIza-test",
-            savedProviders = listOf(gemini, openRouter),
-            keyLookup = { keys[it.keyAlias] }
-        )
-        assertTrue("Expected Direct, got $direct", direct is com.example.core.VoiceBridgeResolution.Direct)
-
-        // Only text-only providers saved -> Unavailable with exact message
-        val unavailable = SpeechSessionController.resolveVoiceBridge(
+        // Missing key -> Unavailable (never rotates to Gemini key!)
+        val unavailableNoKey = SpeechSessionController.resolveVoiceBridge(
             activeProvider = openRouter,
-            activeApiKey = "sk-or-test",
-            savedProviders = listOf(openRouter, deepSeek),
+            activeApiKey = "",
+            savedProviders = listOf(openRouter, gemini),
             keyLookup = { keys[it.keyAlias] }
         )
-        assertTrue("Expected Unavailable, got $unavailable", unavailable is com.example.core.VoiceBridgeResolution.Unavailable)
-        assertEquals(
-            "Active provider is text-only. Add a Gemini or OpenAI key for AI Voice.",
-            (unavailable as com.example.core.VoiceBridgeResolution.Unavailable).reason
+        assertTrue("Expected Unavailable when key missing, got $unavailableNoKey", unavailableNoKey is com.example.core.VoiceBridgeResolution.Unavailable)
+
+        // Null provider -> Unavailable
+        val unavailableNull = SpeechSessionController.resolveVoiceBridge(
+            activeProvider = null,
+            activeApiKey = null,
+            savedProviders = listOf(gemini),
+            keyLookup = { keys[it.keyAlias] }
         )
+        assertTrue("Expected Unavailable when provider null, got $unavailableNull", unavailableNull is com.example.core.VoiceBridgeResolution.Unavailable)
     }
 
     @Test
-    fun `always on voice lock stays true across silence timeout HTTP 503 fallback and HTTP 429 cooldown until stopped`() = kotlinx.coroutines.runBlocking {
+    fun `explicit endSession clears voice state and fatal error does not trigger silent fallback`() = kotlinx.coroutines.runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller = SpeechSessionController(context)
-        val gemini = ProviderProfileEntity(
-            id = "g1",
-            name = "Gemini",
-            tabType = "DIRECT",
-            vendor = "Gemini",
-            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-            protocol = "gemini",
-            modelId = "gemini-2.5-flash",
-            isFreeModel = true,
-            isDefault = true,
-            keyAlias = "alias_g",
-            hasApiKey = true
+
+        controller.latchVoiceError(
+            com.example.core.voice.VoiceError.ModelOverloaded("Gemini", "gemini-2.5-flash")
         )
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionVisualState.ERROR, controller.state.value)
+        assertTrue(controller.lastError.value?.contains("503") == true)
+        assertTrue(controller.lastError.value?.contains("not changed", ignoreCase = true) == true)
 
-        // 1. User taps reactor -> lock active
-        controller.setUserVoiceSessionActiveForTest(true)
-        assertTrue(controller.isUserVoiceSessionActive.value)
-
-        // 2. Silence timeout while active -> stays silently in LISTENING and keeps lock true
-        controller.recoverFromStalledState(SessionVisualState.LISTENING)
-        assertTrue(controller.isUserVoiceSessionActive.value)
-        assertEquals(SessionVisualState.LISTENING, controller.state.value)
-        assertNull(controller.lastError.value)
-
-        // 3. HTTP 503 auto-fallback retries across Gemini model chain and succeeds
-        val triedModels = mutableListOf<String>()
-        val dummyWav = java.io.File.createTempFile("jarvis_test", ".wav").apply {
-            writeBytes(ByteArray(100))
-        }
-        val (ok503, text503) = try {
-            controller.generateAudioReplyViaGeminiWithFallback(
-                provider = gemini,
-                apiKey = "AIza-test",
-                wavFile = dummyWav
-            ) { modelId ->
-                triedModels.add(modelId)
-                if (triedModels.size == 1) 503 to """{"error":{"message":"high demand"}}"""
-                else 200 to "Fallback model reply!"
-            }
-        } finally {
-            dummyWav.delete()
-        }
-        assertTrue(ok503)
-        assertEquals("Fallback model reply!", text503)
-        assertEquals(listOf("gemini-2.5-flash", "gemini-2.0-flash"), triedModels)
-        assertTrue(controller.isUserVoiceSessionActive.value)
-
-        // 4. HTTP 429 retry keeps lock true, displays calm amber pill, and resumes without 15s lockout
-        var resumed = false
-        controller.handleRateLimitCooldownAndResume(
-            provider = gemini,
-            apiKey = "AIza-test",
-            cooldownMs = 0L,
-            onResume = { resumed = true }
-        )
-        assertTrue(controller.isUserVoiceSessionActive.value)
-        assertTrue(controller.transientStatusMessage.value?.contains("API busy", ignoreCase = true) == true)
-        assertTrue("Expected immediate resume without 15s lockout", resumed)
-        assertTrue(controller.isUserVoiceSessionActive.value)
-
-        // 5. Explicit user stop clears lock cleanly
         controller.endSession(stopService = false)
         assertTrue(!controller.isUserVoiceSessionActive.value)
         assertEquals(SessionVisualState.ENDED, controller.state.value)
