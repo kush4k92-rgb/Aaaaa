@@ -448,7 +448,7 @@ class AiProviderClient(
             .writeTimeout(10, TimeUnit.SECONDS)
             .build()
 
-        // 1. Verify Chat slot (top 6 free-first strictly text/chat candidates; never audio-only/image/video)
+        // 1. Verify Chat slot (strictly text/chat candidates; send ping maxOutputTokens=5 requiring HTTP 200)
         onProgress?.invoke("Verifying Chat / Vision model...")
         val safeFallbackChat = fallbackChatModel.takeIf { it.isNotBlank() && isChatCandidate(it) }
         val defaultGeminiChat = if (effectiveProtocol == "gemini") listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash") else emptyList()
@@ -458,10 +458,10 @@ class AiProviderClient(
             .distinct()
             .take(6)
         var chatResult = VerifiedSlotResult(
-            modelId = chatCandidates.firstOrNull().orEmpty(),
+            modelId = "",
             verified = false,
-            isFree = chatCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
-            detail = "No working chat model verified"
+            isFree = false,
+            detail = "No supported model on this API key"
         )
         for (cand in chatCandidates) {
             if (probeChatModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
@@ -471,16 +471,17 @@ class AiProviderClient(
             }
         }
 
-        // 2. Verify Voice/Live slot (top 4 voice-only candidates)
+        // 2. Verify Voice/Live slot (strictly audio/live/realtime/TTS candidates; never save unverified IDs)
         onProgress?.invoke("Verifying Voice / Live model...")
         val voiceCandidates = classified.voiceCandidates
             .filter { isVoiceCandidate(it) }
-            .take(4)
+            .distinct()
+            .take(5)
         var voiceResult = VerifiedSlotResult(
-            modelId = voiceCandidates.firstOrNull().orEmpty(),
+            modelId = "",
             verified = false,
-            isFree = voiceCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
-            detail = if (voiceCandidates.isEmpty()) "No voice model listed" else "Unverified"
+            isFree = false,
+            detail = "No supported model on this API key"
         )
         for (cand in voiceCandidates) {
             if (probeVoiceModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
@@ -490,34 +491,40 @@ class AiProviderClient(
             }
         }
 
-        // 3. Verify Image slot (real lightweight HTTP model-access probe; excludes text-only models)
+        // 3. Verify Image slot (real HTTP 200 capability probe; never save unverified IDs)
         onProgress?.invoke("Verifying Image model...")
-        val imageCandidates = classified.imageCandidates.filter { isImageCandidate(it) }.take(3)
+        val imageCandidates = classified.imageCandidates
+            .filter { isImageCandidate(it) }
+            .distinct()
+            .take(4)
         var imageResult = VerifiedSlotResult(
-            modelId = imageCandidates.firstOrNull().orEmpty(),
+            modelId = "",
             verified = false,
-            isFree = imageCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
-            detail = if (imageCandidates.isEmpty()) "No image model listed" else "Unverified"
+            isFree = false,
+            detail = "No supported model on this API key"
         )
         for (cand in imageCandidates) {
-            if (probeModelAccessMetadata(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
+            if (probeImageModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
                 val free = isFreeCandidate(cand, cleanBase)
                 imageResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
                 break
             }
         }
 
-        // 4. Verify Video slot (real lightweight HTTP model-access probe; excludes text-only models)
+        // 4. Verify Video slot (real HTTP 200 capability probe; never save unverified IDs)
         onProgress?.invoke("Verifying Video model...")
-        val videoCandidates = classified.videoCandidates.filter { isVideoCandidate(it) }.take(3)
+        val videoCandidates = classified.videoCandidates
+            .filter { isVideoCandidate(it) }
+            .distinct()
+            .take(4)
         var videoResult = VerifiedSlotResult(
-            modelId = videoCandidates.firstOrNull().orEmpty(),
+            modelId = "",
             verified = false,
-            isFree = videoCandidates.firstOrNull()?.let { isFreeCandidate(it, cleanBase) } == true,
-            detail = if (videoCandidates.isEmpty()) "No video model listed" else "Unverified"
+            isFree = false,
+            detail = "No supported model on this API key"
         )
         for (cand in videoCandidates) {
-            if (probeModelAccessMetadata(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
+            if (probeVideoModel(probeClient, cleanBase, effectiveProtocol, cand, cleanKey)) {
                 val free = isFreeCandidate(cand, cleanBase)
                 videoResult = VerifiedSlotResult(cand, true, free, if (free) "Verified Free" else "Verified")
                 break
@@ -527,8 +534,8 @@ class AiProviderClient(
         val summary = buildString {
             append("Chat: ${chatResult.modelId.ifBlank { "none" }} (${chatResult.detail})")
             append(" • Voice: ${voiceResult.modelId.ifBlank { "none" }} (${voiceResult.detail})")
-            if (imageResult.verified) append(" • Image: Verified")
-            if (videoResult.verified) append(" • Video: Verified")
+            append(" • Image: ${if (imageResult.verified) "Verified" else "Unavailable"}")
+            append(" • Video: ${if (videoResult.verified) "Verified" else "Unavailable"}")
             if (disc.ok) append(" • ${disc.models.size} models")
         }
         onProgress?.invoke(summary)
@@ -543,12 +550,36 @@ class AiProviderClient(
         )
     }
 
-    private fun probeModelAccessMetadata(
+    private fun probeImageModel(
         http: OkHttpClient,
         base: String,
         protocol: String,
         modelId: String,
         apiKey: String?
+    ): Boolean {
+        if (!isImageCandidate(modelId)) return false
+        return probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
+    }
+
+    private fun probeVideoModel(
+        http: OkHttpClient,
+        base: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?
+    ): Boolean {
+        if (!isVideoCandidate(modelId)) return false
+        return probeModelAccessMetadata(http, base, protocol, modelId, apiKey, requireNotEmbedOnly = true)
+    }
+
+    private fun probeModelAccessMetadata(
+        http: OkHttpClient,
+        base: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?,
+        requireNotEmbedOnly: Boolean = false,
+        requiredAnyGeminiMethod: Set<String>? = null
     ): Boolean = runCatching {
         val cleanModel = normalizeModelId(modelId, protocol)
         val cleanKey = apiKey.orEmpty().trim()
@@ -569,7 +600,33 @@ class AiProviderClient(
                 .get()
                 .build()
         }
-        http.newCall(req).execute().use { it.isSuccessful }
+        http.newCall(req).execute().use { resp ->
+            if (resp.code != 200) return@use false
+            if (protocol == "gemini" && (requireNotEmbedOnly || requiredAnyGeminiMethod != null)) {
+                val body = resp.body?.string().orEmpty()
+                if (body.isNotBlank()) {
+                    val methods = runCatching {
+                        val arr = JSONObject(body).optJSONArray("supportedGenerationMethods")
+                        buildSet {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    add(arr.optString(i).lowercase())
+                                }
+                            }
+                        }
+                    }.getOrDefault(emptySet())
+                    if (requireNotEmbedOnly && methods.isNotEmpty() && methods.all { it.contains("embed") }) {
+                        return@use false
+                    }
+                    if (requiredAnyGeminiMethod != null && methods.isNotEmpty() &&
+                        methods.none { m -> requiredAnyGeminiMethod.any { m.contains(it) } }
+                    ) {
+                        return@use false
+                    }
+                }
+            }
+            true
+        }
     }.getOrDefault(false)
 
     private fun probeChatModel(
@@ -583,16 +640,16 @@ class AiProviderClient(
         val req = when (protocol) {
             "gemini" -> {
                 val body = JSONObject()
-                    .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "OK")))))
-                    .put("generationConfig", JSONObject().put("maxOutputTokens", 4))
+                    .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "ping")))))
+                    .put("generationConfig", JSONObject().put("maxOutputTokens", 5))
                 Request.Builder().url("$base/models/$cleanModel:generateContent?key=${apiKey.orEmpty()}")
                     .post(body.toString().toRequestBody(jsonMedia)).build()
             }
             "anthropic" -> {
                 val body = JSONObject()
                     .put("model", cleanModel)
-                    .put("max_tokens", 4)
-                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "OK")))
+                    .put("max_tokens", 5)
+                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "ping")))
                 Request.Builder().url("$base/messages")
                     .addHeader("x-api-key", apiKey.orEmpty())
                     .addHeader("anthropic-version", "2023-06-01")
@@ -601,14 +658,14 @@ class AiProviderClient(
             else -> {
                 val body = JSONObject()
                     .put("model", cleanModel)
-                    .put("max_tokens", 4)
-                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "OK")))
+                    .put("max_tokens", 5)
+                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "ping")))
                 Request.Builder().url("$base/chat/completions")
                     .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
                     .post(body.toString().toRequestBody(jsonMedia)).build()
             }
         }
-        http.newCall(req).execute().use { it.isSuccessful }
+        http.newCall(req).execute().use { it.code == 200 }
     }.getOrDefault(false)
 
     private fun probeVoiceModel(
@@ -623,12 +680,15 @@ class AiProviderClient(
             "gemini" -> {
                 val lower = cleanModel.lowercase()
                 if (lower.contains("native-audio") || lower.contains("live")) {
-                    // Check model metadata endpoint (HTTP 200 confirms key has access without consuming live WS quota)
-                    val req = Request.Builder()
-                        .url("$base/models/$cleanModel?key=${apiKey.orEmpty()}")
-                        .get()
-                        .build()
-                    http.newCall(req).execute().use { it.isSuccessful }
+                    probeModelAccessMetadata(
+                        http = http,
+                        base = base,
+                        protocol = protocol,
+                        modelId = cleanModel,
+                        apiKey = apiKey,
+                        requireNotEmbedOnly = true,
+                        requiredAnyGeminiMethod = setOf("bidigeneratecontent", "generatecontent")
+                    )
                 } else {
                     val body = JSONObject()
                         .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "Hi")))))
@@ -646,16 +706,12 @@ class AiProviderClient(
                         )
                     val req = Request.Builder().url("$base/models/$cleanModel:generateContent?key=${apiKey.orEmpty()}")
                         .post(body.toString().toRequestBody(jsonMedia)).build()
-                    http.newCall(req).execute().use { it.isSuccessful }
+                    http.newCall(req).execute().use { it.code == 200 }
                 }
             }
             "openai_compat" -> {
                 if (cleanModel.lowercase().contains("realtime")) {
-                    val req = Request.Builder()
-                        .url("$base/models/$cleanModel")
-                        .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
-                        .get().build()
-                    http.newCall(req).execute().use { it.isSuccessful }
+                    probeModelAccessMetadata(http, base, protocol, cleanModel, apiKey)
                 } else {
                     val body = JSONObject()
                         .put("model", cleanModel)
@@ -664,7 +720,7 @@ class AiProviderClient(
                     val req = Request.Builder().url("$base/audio/speech")
                         .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
                         .post(body.toString().toRequestBody(jsonMedia)).build()
-                    http.newCall(req).execute().use { it.isSuccessful }
+                    http.newCall(req).execute().use { it.code == 200 }
                 }
             }
             else -> false
@@ -777,12 +833,14 @@ class AiProviderClient(
         userInput: String,
         accessibilityEnabled: Boolean,
         freeModelsOnly: Boolean,
-        localOnly: Boolean
+        localOnly: Boolean,
+        installedAppsSummary: String = "",
+        availableToolsSummary: String = ""
     ): JSONObject? {
         val sys = """
 You are a seasoned 25-year experienced multilingual human AI assistant classifying user commands for an Android agent.
 Understand Hindi, Devanagari, Hinglish, Bhojpuri, English, mixed grammar, pronouns ("uski", "wahan", "ye wala", "usko"), and speech typos ("torn on" -> "turn on", "wathapp" -> "WhatsApp", "downlod" -> "download", "per jao" -> "go to").
-Strip filler particles (ko, se, pe, par, per, mein, karke, kar do, karo, bhejo, bhej do, wala, जरा, को, करके).
+Strip filler particles (ko, se, pe, par, per, mein, karke, kar do, karo, bhejo, bhej do, wala, uski, uske, wahan, जरा, को, करके).
 Return ONLY one compact JSON object with NO markdown fences and NO extra text:
 1) Sending a message in an app:
    {"intent":"app_automation","app":"WhatsApp","goal":"send_message","contact":"Vinay","message":"hello"}
@@ -799,7 +857,9 @@ Return ONLY one compact JSON object with NO markdown fences and NO extra text:
    {"intent":"open_app","app":"YouTube"}
 7) Pure question, explanation, advice, or casual conversation:
    {"intent":"chat"}
-Live device state: accessibilityEnabled=$accessibilityEnabled.
+Live device state:
+- accessibilityEnabled=$accessibilityEnabled
+${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary]\n" else ""}${if (availableToolsSummary.isNotBlank()) "- availableTools=[$availableToolsSummary]\n" else ""}
 """.trimIndent()
         val res = chat(
             provider = provider,

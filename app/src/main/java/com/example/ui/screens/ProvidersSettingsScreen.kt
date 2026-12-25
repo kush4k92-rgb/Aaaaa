@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
@@ -125,6 +126,8 @@ fun ProvidersSettingsScreen(
         )
     }
     var apiKey by remember { mutableStateOf("") }
+    var editingProfileId by remember { mutableStateOf<String?>(null) }
+    var editingProfileHasKey by remember { mutableStateOf(false) }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var statusText by remember { mutableStateOf("") }
     var statusIsError by remember { mutableStateOf(false) }
@@ -144,7 +147,7 @@ fun ProvidersSettingsScreen(
         (fresh + persisted).distinct().sorted()
     }
     val chatOptions = remember(allKnownModels) {
-        allKnownModels.filter { isChatSlotModel(it) }.ifEmpty { allKnownModels }
+        allKnownModels.filter { isChatSlotModel(it) }
     }
     val voiceOptions = remember(allKnownModels) {
         allKnownModels.filter { isVoiceSlotModel(it) }
@@ -274,12 +277,35 @@ fun ProvidersSettingsScreen(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        "Add / Configure Provider",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.textPrimary,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (editingProfileId != null) "Edit Provider ($selectedVendor)" else "Add / Configure Provider",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (editingProfileId != null) {
+                            Text(
+                                text = "Cancel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable {
+                                        editingProfileId = null
+                                        editingProfileHasKey = false
+                                        apiKey = ""
+                                        statusText = ""
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
 
                     // Direct API / Custom API tabs with crisp cyan underline
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -385,12 +411,14 @@ fun ProvidersSettingsScreen(
                             onCancelDiscovery()
                             apiKey = it
                         },
-                        placeholder = if (formTab == 0) {
-                            if (defaultProvider?.hasApiKey == true && apiKey.isBlank()) {
-                                "API Key stored • paste to replace"
+                        placeholder = if ((editingProfileId != null && editingProfileHasKey) || (formTab == 0 && defaultProvider?.hasApiKey == true)) {
+                            if (apiKey.isBlank()) {
+                                "Saved key encrypted • type to replace"
                             } else {
                                 "API Key (encrypted locally)"
                             }
+                        } else if (formTab == 0) {
+                            "API Key (encrypted locally)"
                         } else {
                             "API Key (optional for local)"
                         },
@@ -564,8 +592,9 @@ fun ProvidersSettingsScreen(
                                 val effectiveProto = inferProtocol(baseUrl, protocol)
                                 val cleanModel = stripModelsPrefix(modelId)
                                 val effectiveVendor = if (formTab == 0) selectedVendor else "Custom"
+                                val wasEditing = editingProfileId != null
                                 onSaveProvider(
-                                    null,
+                                    editingProfileId,
                                     effectiveVendor,
                                     if (formTab == 0) "DIRECT" else "CUSTOM",
                                     effectiveVendor,
@@ -576,8 +605,10 @@ fun ProvidersSettingsScreen(
                                     apiKey,
                                     true
                                 )
-                                statusText = "Saving $effectiveVendor & verifying slots..."
+                                statusText = if (wasEditing) "Updating $effectiveVendor & verifying slots..." else "Saving $effectiveVendor & verifying slots..."
                                 statusIsError = false
+                                editingProfileId = null
+                                editingProfileHasKey = false
                                 apiKey = ""
                             },
                             shape = RoundedCornerShape(50),
@@ -592,7 +623,7 @@ fun ProvidersSettingsScreen(
                                 .testTag("provider_save_btn")
                         ) {
                             Text(
-                                "Save Provider",
+                                if (editingProfileId != null) "Update Provider" else "Save Provider",
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
@@ -763,7 +794,44 @@ fun ProvidersSettingsScreen(
                                 Box(
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
-                                        .clickable { onDeleteProvider(p) },
+                                        .testTag("edit_provider_btn_${p.id}")
+                                        .clickable {
+                                            onCancelDiscovery()
+                                            editingProfileId = p.id
+                                            editingProfileHasKey = p.hasApiKey
+                                            formTab = if (p.tabType == "CUSTOM") 1 else 0
+                                            selectedVendor = if (p.tabType == "DIRECT") p.vendor else selectedVendor
+                                            baseUrl = p.baseUrl
+                                            protocol = inferProtocol(p.baseUrl, p.protocol)
+                                            modelId = stripModelsPrefix(
+                                                settings.chatModelId.ifBlank { p.modelId }
+                                            )
+                                            apiKey = ""
+                                            lastAutoFetchKey = ""
+                                            statusText = "Editing ${p.vendor} — update fields & tap Update Provider."
+                                            statusIsError = false
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Edit,
+                                        contentDescription = "Edit provider",
+                                        tint = colors.accent.copy(alpha = 0.9f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("delete_provider_btn_${p.id}")
+                                        .clickable {
+                                            if (editingProfileId == p.id) {
+                                                editingProfileId = null
+                                                editingProfileHasKey = false
+                                                apiKey = ""
+                                            }
+                                            onDeleteProvider(p)
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
@@ -865,9 +933,15 @@ private fun CapabilitySlotDropdownRow(
 ) {
     val colors = JarvisTheme.colors
     var expanded by remember { mutableStateOf(false) }
-    val cleanCurrent = stripModelsPrefix(selectedModel).ifBlank { "Auto" }
-    val menuOptions = remember(options, cleanCurrent) {
-        (listOf(cleanCurrent) + options).filter { it.isNotBlank() && it != "Auto" }.distinct()
+    val rawClean = stripModelsPrefix(selectedModel)
+    val menuOptions = remember(options, rawClean, verified) {
+        val base = if (verified && rawClean.isNotBlank()) listOf(rawClean) + options else options
+        base.filter { it.isNotBlank() }.distinct()
+    }
+    val displayValue = when {
+        rawClean.isNotBlank() && (verified || menuOptions.contains(rawClean)) -> rawClean
+        menuOptions.isNotEmpty() -> "Select model"
+        else -> "No supported model on this API key"
     }
 
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -885,14 +959,32 @@ private fun CapabilitySlotDropdownRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "$slotLabel: $cleanCurrent",
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                color = colors.textPrimary,
+                text = "$slotLabel: $displayValue",
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
+                color = if (displayValue.startsWith("No supported")) colors.textSecondary else colors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            if (verified) {
+            if (verified && rawClean.isNotBlank()) {
+                if (isFree) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(colors.accent.copy(alpha = 0.16f))
+                            .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(50))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Free",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                            color = colors.accent,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .size(7.dp)
@@ -903,7 +995,7 @@ private fun CapabilitySlotDropdownRow(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(colors.success)
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = "Verified",
@@ -930,17 +1022,42 @@ private fun CapabilitySlotDropdownRow(
                 .heightIn(max = 300.dp)
         ) {
             menuOptions.forEach { opt ->
-                val isSelected = opt == cleanCurrent
+                val isSelected = opt == rawClean
+                val looksFree = opt.lowercase().let {
+                    it.contains(":free") || it.contains("flash") || it.contains("free")
+                }
                 DropdownMenuItem(
                     text = {
-                        Text(
-                            text = opt,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isSelected) colors.accent else colors.textPrimary,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = opt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isSelected) colors.accent else colors.textPrimary,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (looksFree) {
+                                Text(
+                                    text = "Free",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                    color = colors.accent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (isSelected && verified) {
+                                Text(
+                                    text = "Verified",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                    color = colors.success,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     },
                     onClick = {
                         expanded = false

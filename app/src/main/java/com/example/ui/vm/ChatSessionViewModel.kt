@@ -541,6 +541,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         val effectiveProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
         val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val accessibilityEnabled = com.example.service.JarvisAccessibilityService.isEnabledInSettings(app)
+        val installedAppsSummary = runCatching {
+            deviceController.discoverLaunchableApps().take(30).joinToString(", ") { it.label }
+        }.getOrDefault("")
+        val availableToolsSummary = toolRegistry.allSpecs().joinToString(", ") { it.id }
 
         val json = aiClient.extractIntentJson(
             provider = effectiveProvider,
@@ -548,7 +552,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             userInput = rawText,
             accessibilityEnabled = accessibilityEnabled,
             freeModelsOnly = currentSettings.freeModelsOnly,
-            localOnly = currentSettings.localOnly
+            localOnly = currentSettings.localOnly,
+            installedAppsSummary = installedAppsSummary,
+            availableToolsSummary = availableToolsSummary
         ) ?: return false
 
         val intentName = json.optString("intent").trim().lowercase()

@@ -344,7 +344,7 @@ class JarvisUpgradeRegressionTest {
 
     @Test
     fun `automation orchestrator allows up to 50 steps by default`() {
-        assertEquals(50, AppAutomationOrchestrator.DEFAULT_MAX_STEPS)
+        assertEquals(40, AppAutomationOrchestrator.DEFAULT_MAX_STEPS)
     }
 
     @Test

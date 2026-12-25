@@ -149,15 +149,17 @@ object MultilingualNlu {
     private val leadingFillers = setOf(
         "ko", "se", "pe", "par", "per", "mein", "me", "to", "on", "in",
         "karke", "kar", "do", "karo", "bhejo", "bhej", "wala", "wali", "wale",
+        "uski", "uske", "usko", "wahan", "yahan", "ye", "wo",
         "jara", "zara", "please", "pls", "bhai", "yaar", "ek", "and", "aur", "then",
-        "जरा", "को", "से", "पर", "पे", "में", "करके", "वाला", "वाली", "वाले", "ओपन", "खोलकर"
+        "जरा", "को", "से", "पर", "पे", "में", "करके", "वाला", "वाली", "वाले", "उसकी", "उसके", "वहाँ", "ओपन", "खोलकर"
     )
 
     private val trailingFillers = setOf(
         "ko", "se", "pe", "par", "per", "mein", "me",
         "karke", "kar", "do", "karo", "bhejo", "bhej", "bhejiye", "send", "wala", "wali", "wale",
+        "uski", "uske", "usko", "wahan", "yahan",
         "message", "massege", "massge", "mesage", "maseg", "msg", "text", "sms", "please", "pls", "jara", "zara",
-        "जरा", "को", "से", "पर", "पे", "में", "करके", "करो", "भेजो", "भेजिये", "कर", "दो", "मैसेज", "मेसेज", "संदेश", "वाला"
+        "जरा", "को", "से", "पर", "पे", "में", "करके", "करो", "भेजो", "भेजिये", "कर", "दो", "मैसेज", "मेसेज", "संदेश", "वाला", "उसकी", "उसके", "वहाँ"
     )
 
     private val sendMessageRegex = listOf(
@@ -179,7 +181,7 @@ object MultilingualNlu {
     )
 
     private val inAppNavActionRegex = Regex(
-        "\\b(profile|account|channel|settings|setting|history|library|subscription|subscriptions|playlist|notification|notifications|upload|comment|like|dislike|subscribe|share|download|downlod|dwnload|install|instoll|uninstall|scroll|back|tap|click|copy|paste|save|delete|edit|open|go to|jao|jaye|ja|uski|uske|wahan)\\b|(प्रोफाइल|अकाउंट|चैनल|सेटिंग|सेटिंग्स|हिस्ट्री|लाइब्रेरी|नोटिफिकेशन|डाउनलोड|इंस्टॉल|लाइक|कमेंट|सब्सक्राइब|शेयर|अपलोड|स्क्रॉल|बैक|जाओ|जाइए|उसकी|उसके)",
+        "\\b(profile|account|channel|settings|setting|history|library|subscription|subscriptions|playlist|notification|notifications|upload|comment|like|dislike|subscribe|share|download|downlod|dwnload|install|instoll|uninstall|scroll|back|tap|click|copy|paste|save|delete|edit|open|go to|jao|jaye|ja|dikhao|uski|uske|wahan)\\b|(प्रोफाइल|अकाउंट|चैनल|सेटिंग|सेटिंग्स|हिस्ट्री|लाइब्रेरी|नोटिफिकेशन|डाउनलोड|इंस्टॉल|लाइक|कमेंट|सब्सक्राइब|शेयर|अपलोड|स्क्रॉल|बैक|जाओ|जाइए|दिखाओ|उसकी|उसके|वहाँ)",
         RegexOption.IGNORE_CASE
     )
 

@@ -461,6 +461,6 @@ class AppAutomationOrchestrator(
     }
 
     companion object {
-        const val DEFAULT_MAX_STEPS = 50
+        const val DEFAULT_MAX_STEPS = 40
     }
 }

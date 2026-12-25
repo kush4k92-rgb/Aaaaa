@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.components.JarvisBottomBar
@@ -153,9 +154,22 @@ private fun JarvisRoot(
                 }
             }
         }
-        val navigateSingleTop: (String) -> Unit = { route ->
-            navController.navigate(route) {
+        val navigateToHome: () -> Unit = {
+            navController.navigate(JarvisRoutes.HOME) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    inclusive = false
+                    saveState = false
+                }
                 launchSingleTop = true
+            }
+        }
+        val navigateSingleTop: (String) -> Unit = { route ->
+            if (route == JarvisRoutes.HOME) {
+                navigateToHome()
+            } else {
+                navController.navigate(route) {
+                    launchSingleTop = true
+                }
             }
         }
 
@@ -186,10 +200,17 @@ private fun JarvisRoot(
                         JarvisBottomBar(
                             currentRoute = currentRoute,
                             onNavigate = { route ->
-                                navController.navigate(route) {
-                                    popUpTo(JarvisRoutes.HOME) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
+                                if (route == JarvisRoutes.HOME) {
+                                    navigateToHome()
+                                } else {
+                                    navController.navigate(route) {
+                                        popUpTo(navController.graph.findStartDestination().id) {
+                                            inclusive = false
+                                            saveState = true
+                                        }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
                                 }
                             }
                         )

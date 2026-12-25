@@ -287,18 +287,18 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         if (report.discoveredModels.isNotEmpty() || report.chat.verified || report.voice.verified || report.image.verified || report.video.verified) {
             settingsStore.update { cur ->
                 cur.copy(
-                    chatModelId = report.chat.modelId.ifBlank { cur.chatModelId.ifBlank { fallbackChatModel } },
-                    voiceLiveModelId = report.voice.modelId.ifBlank { cur.voiceLiveModelId },
-                    imageModelId = report.image.modelId.ifBlank { cur.imageModelId },
-                    videoModelId = report.video.modelId.ifBlank { cur.videoModelId },
+                    chatModelId = if (report.chat.verified) report.chat.modelId else "",
+                    voiceLiveModelId = if (report.voice.verified) report.voice.modelId else "",
+                    imageModelId = if (report.image.verified) report.image.modelId else "",
+                    videoModelId = if (report.video.verified) report.video.modelId else "",
                     chatModelVerified = report.chat.verified,
                     voiceModelVerified = report.voice.verified,
                     imageModelVerified = report.image.verified,
                     videoModelVerified = report.video.verified,
-                    chatModelFree = report.chat.isFree,
-                    voiceModelFree = report.voice.isFree,
-                    imageModelFree = report.image.isFree,
-                    videoModelFree = report.video.isFree,
+                    chatModelFree = report.chat.verified && report.chat.isFree,
+                    voiceModelFree = report.voice.verified && report.voice.isFree,
+                    imageModelFree = report.image.verified && report.image.isFree,
+                    videoModelFree = report.video.verified && report.video.isFree,
                     discoveredModelsCsv = if (report.discoveredModels.isNotEmpty()) {
                         report.discoveredModels.take(120).joinToString(",")
                     } else cur.discoveredModelsCsv,
@@ -322,11 +322,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 )
             )
         }
-        val boundVoiceModel = report.voice.modelId.ifBlank { settings.value.voiceLiveModelId }
         speechController.updateActiveVoiceConfig(
             provider = existing,
             apiKey = apiKey,
-            voiceModelId = boundVoiceModel,
+            voiceModelId = if (report.voice.verified) report.voice.modelId else "",
             verified = report.voice.verified
         )
     }

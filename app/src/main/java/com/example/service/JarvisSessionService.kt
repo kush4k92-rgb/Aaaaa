@@ -9,6 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -27,8 +30,12 @@ import com.example.R
 class JarvisSessionService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var currentTitle: String = "JARVIS 2.0 Active"
     private var currentFgsType: Int = 0
+    private val serviceFocusListener = AudioManager.OnAudioFocusChangeListener { _ ->
+        // Focus transitions are coordinated actively by SpeechSessionController
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,6 +71,9 @@ class JarvisSessionService : Service() {
                     }
                 }
                 acquireWakeLock()
+                if (action == ACTION_START_VOICE) {
+                    requestServiceAudioFocus()
+                }
                 val notification = buildNotification(currentTitle, body)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val fgsType = resolveSafeForegroundServiceType(action)
@@ -140,8 +150,50 @@ class JarvisSessionService : Service() {
         wakeLock = null
     }
 
+    private fun requestServiceAudioFocus() {
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (audioFocusRequest != null) return
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(serviceFocusListener)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    serviceFocusListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                )
+            }
+        }
+    }
+
+    private fun abandonServiceAudioFocus() {
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(serviceFocusListener)
+            }
+        }
+    }
+
     private fun stopActiveSessionAndSelf() {
         releaseWakeLock()
+        abandonServiceAudioFocus()
         runCatching {
             val app = application as JarvisApp
             app.speechController.endSession(stopService = false)
@@ -159,6 +211,7 @@ class JarvisSessionService : Service() {
 
     override fun onDestroy() {
         releaseWakeLock()
+        abandonServiceAudioFocus()
         super.onDestroy()
     }
 
