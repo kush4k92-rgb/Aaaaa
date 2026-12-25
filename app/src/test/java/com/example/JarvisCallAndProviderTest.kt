@@ -168,8 +168,8 @@ class JarvisCallAndProviderTest {
         assertEquals(1500L, com.example.data.prefs.ExecutionMode.SLOW.stepDelayMs)
         assertEquals(350L, com.example.data.prefs.ExecutionMode.FAST.stepDelayMs)
         assertEquals(550L, com.example.data.prefs.ExecutionMode.BACKGROUND.stepDelayMs)
-        assertEquals(8_000L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
-        assertEquals(1100L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
+        assertEquals(15_000L, SpeechSessionController.WATCHDOG_TIMEOUT_MS)
+        assertEquals(1000L, com.example.core.GeminiLiveVoiceClient.SILENCE_COMMIT_MS)
     }
 
     @Test
@@ -532,5 +532,172 @@ class JarvisCallAndProviderTest {
         assertEquals("Requires Billing", ai.mapMediaHttpError(403, """{"error":{"message":"Billing not enabled"}}"""))
         assertEquals("Model Not Found", ai.mapMediaHttpError(404, """{"error":{"message":"Not found"}}"""))
         assertEquals("Quota Exceeded (429)", ai.mapMediaHttpError(429, """{"error":{"message":"Quota exceeded"}}"""))
+    }
+
+    @Test
+    fun `speech controller watchdogs recover from stalled LISTENING THINKING and SPEAKING`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = SpeechSessionController(context)
+        controller.listeningWatchdogTimeoutMs = 120L
+        controller.watchdogTimeoutMs = 120L
+        controller.speakingWatchdogTimeoutMs = 120L
+        controller.liveConversationEnabled = false
+
+        controller.setState(SessionVisualState.LISTENING)
+        assertEquals(SessionVisualState.LISTENING, controller.state.value)
+        Thread.sleep(260L)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+        assertEquals(SpeechSessionController.NO_SPEECH_MESSAGE, controller.lastError.value)
+
+        controller.setState(SessionVisualState.THINKING)
+        assertEquals(SessionVisualState.THINKING, controller.state.value)
+        Thread.sleep(260L)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+        assertTrue(controller.lastError.value?.contains("timed out", ignoreCase = true) == true)
+
+        controller.setState(SessionVisualState.SPEAKING)
+        assertEquals(SessionVisualState.SPEAKING, controller.state.value)
+        Thread.sleep(260L)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionVisualState.IDLE, controller.state.value)
+
+        controller.release()
+    }
+
+    @Test
+    fun `openai compatible URL normalization removes duplicate v1 and chat completions suffixes`() {
+        val ai = com.example.core.AiProviderClient()
+        assertEquals(
+            "https://openrouter.ai/api/v1",
+            ai.normalizeBaseUrl("https://openrouter.ai/api/v1/chat/completions/")
+        )
+        assertEquals(
+            "https://api.together.xyz/v1",
+            ai.normalizeBaseUrl("https://api.together.xyz/v1/v1/chat/completions///")
+        )
+        assertEquals(
+            "https://api.mistral.ai/v1",
+            ai.normalizeBaseUrl("https://api.mistral.ai/v1/models/")
+        )
+        assertEquals(
+            "openai_compat",
+            ai.resolveProtocolForBaseUrl("https://api.together.xyz/v1", "gemini")
+        )
+        assertEquals(
+            "openai_compat",
+            ai.resolveProtocolForBaseUrl("https://api.mistral.ai/v1", "anthropic")
+        )
+        assertEquals(
+            "gemini",
+            ai.resolveProtocolForBaseUrl("https://generativelanguage.googleapis.com/v1beta", "openai_compat")
+        )
+
+        val req = ai.buildOpenAiRequest(
+            base = "https://proxy.example.com/v1/v1/chat/completions/",
+            model = "custom-model",
+            apiKey = "  sk-proxy-123  ",
+            systemPrompt = "You are JARVIS.",
+            history = listOf(
+                com.example.data.db.ChatMessageEntity(
+                    id = "m1",
+                    threadId = "t1",
+                    role = "user",
+                    content = "Hi"
+                )
+            ),
+            temperature = 0.5,
+            maxTokens = 256,
+            stream = false,
+            imageBase64 = null,
+            imageMimeType = "image/jpeg"
+        )
+        assertEquals("https://proxy.example.com/v1/chat/completions", req.url.toString())
+        assertEquals("Bearer sk-proxy-123", req.header("Authorization"))
+        assertTrue(req.header("Content-Type")?.contains("application/json") == true)
+    }
+
+    @Test
+    fun `cross provider voice bridge routes text only providers to saved gemini or openai and fails fast if none`() {
+        val openRouter = ProviderProfileEntity(
+            id = "or1",
+            name = "OpenRouter",
+            tabType = "DIRECT",
+            vendor = "OpenRouter",
+            baseUrl = "https://openrouter.ai/api/v1",
+            protocol = "openai_compat",
+            modelId = "meta-llama/llama-3.3-70b-instruct:free",
+            isFreeModel = true,
+            isDefault = true,
+            keyAlias = "alias_or",
+            hasApiKey = true
+        )
+        val gemini = ProviderProfileEntity(
+            id = "g1",
+            name = "Gemini",
+            tabType = "DIRECT",
+            vendor = "Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            protocol = "gemini",
+            modelId = "gemini-2.5-flash",
+            isFreeModel = true,
+            isDefault = false,
+            keyAlias = "alias_g",
+            hasApiKey = true
+        )
+        val deepSeek = ProviderProfileEntity(
+            id = "ds1",
+            name = "DeepSeek",
+            tabType = "DIRECT",
+            vendor = "DeepSeek",
+            baseUrl = "https://api.deepseek.com/v1",
+            protocol = "openai_compat",
+            modelId = "deepseek-chat",
+            isFreeModel = false,
+            isDefault = false,
+            keyAlias = "alias_ds",
+            hasApiKey = true
+        )
+        val keys = mapOf(
+            "alias_or" to "sk-or-test",
+            "alias_g" to "AIza-test",
+            "alias_ds" to "sk-ds-test"
+        )
+
+        // Active text-only + saved Gemini -> Bridged
+        val bridged = SpeechSessionController.resolveVoiceBridge(
+            activeProvider = openRouter,
+            activeApiKey = "sk-or-test",
+            savedProviders = listOf(openRouter, deepSeek, gemini),
+            keyLookup = { keys[it.keyAlias] }
+        )
+        assertTrue("Expected Bridged, got $bridged", bridged is com.example.core.VoiceBridgeResolution.Bridged)
+        val b = bridged as com.example.core.VoiceBridgeResolution.Bridged
+        assertEquals("g1", b.voiceProvider.id)
+        assertEquals("AIza-test", b.voiceApiKey)
+        assertEquals("or1", b.chatProvider.id)
+
+        // Active Gemini -> Direct
+        val direct = SpeechSessionController.resolveVoiceBridge(
+            activeProvider = gemini,
+            activeApiKey = "AIza-test",
+            savedProviders = listOf(gemini, openRouter),
+            keyLookup = { keys[it.keyAlias] }
+        )
+        assertTrue("Expected Direct, got $direct", direct is com.example.core.VoiceBridgeResolution.Direct)
+
+        // Only text-only providers saved -> Unavailable with exact message
+        val unavailable = SpeechSessionController.resolveVoiceBridge(
+            activeProvider = openRouter,
+            activeApiKey = "sk-or-test",
+            savedProviders = listOf(openRouter, deepSeek),
+            keyLookup = { keys[it.keyAlias] }
+        )
+        assertTrue("Expected Unavailable, got $unavailable", unavailable is com.example.core.VoiceBridgeResolution.Unavailable)
+        assertEquals(
+            "Active provider is text-only. Add a Gemini or OpenAI key for AI Voice.",
+            (unavailable as com.example.core.VoiceBridgeResolution.Unavailable).reason
+        )
     }
 }

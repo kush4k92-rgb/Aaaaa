@@ -193,7 +193,12 @@ class AiProviderClient(
                 lower.contains("api.x.ai") ||
                 lower.contains("api.deepseek.com") ||
                 lower.contains("openrouter.ai") ||
-                lower.contains("api.groq.com") -> "openai_compat"
+                lower.contains("api.groq.com") ||
+                lower.contains("api.together.xyz") ||
+                lower.contains("api.mistral.ai") ||
+                lower.contains("localhost") ||
+                lower.contains("127.0.0.1") ||
+                lower.contains("10.0.2.2") -> "openai_compat"
             else -> requestedProtocol.ifBlank { "openai_compat" }
         }
     }
@@ -1068,15 +1073,34 @@ class AiProviderClient(
     }
 
     internal fun normalizeBaseUrl(raw: String): String {
-        return raw.trim()
-            .trimEnd('/')
-            .removeSuffix("/chat/completions")
-            .removeSuffix("/messages")
-            .removeSuffix("/models")
-            .removeSuffix("/images/generations")
-            .removeSuffix("/audio/speech")
-            .removeSuffix("/audio/transcriptions")
-            .trimEnd('/')
+        var clean = raw.trim().trimEnd('/')
+        val suffixes = listOf(
+            "/chat/completions",
+            "/messages",
+            "/models",
+            "/images/generations",
+            "/audio/speech",
+            "/audio/transcriptions",
+            "/responses"
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            clean = clean.trimEnd('/')
+            for (suffix in suffixes) {
+                if (clean.endsWith(suffix, ignoreCase = true)) {
+                    clean = clean.dropLast(suffix.length).trimEnd('/')
+                    changed = true
+                }
+            }
+            if (clean.endsWith("/v1/v1", ignoreCase = true)) {
+                clean = clean.dropLast(3).trimEnd('/')
+                changed = true
+            }
+        }
+        // Collapse accidental duplicate /v1/v1 segments inside path
+        clean = clean.replace(Regex("/v1/v1(?=/|$)", RegexOption.IGNORE_CASE), "/v1")
+        return clean.trimEnd('/')
     }
 
     /**
@@ -1548,8 +1572,9 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             bodyJson.put("max_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
         }
         return Request.Builder()
-            .url("$base/chat/completions")
-            .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer $apiKey") }
+            .url("${normalizeBaseUrl(base)}/chat/completions")
+            .addHeader("Content-Type", "application/json")
+            .apply { if (!apiKey.isNullOrBlank()) addHeader("Authorization", "Bearer ${apiKey.trim()}") }
             .post(bodyJson.toString().toRequestBody(jsonMedia))
             .build()
     }

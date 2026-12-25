@@ -51,11 +51,14 @@ class JarvisApp : Application() {
             }.collect { (s, list) ->
                 val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
                 val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-                speechController.updateActiveVoiceConfig(
-                    provider = active,
-                    apiKey = key,
+                speechController.updateSavedProvidersForVoiceBridge(
+                    activeProvider = active,
+                    activeApiKey = key,
+                    allProviders = list,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
                     voiceModelId = s.voiceLiveModelId,
-                    verified = s.voiceModelVerified
+                    verified = s.voiceModelVerified,
+                    liveConversation = s.liveConversation
                 )
             }
         }

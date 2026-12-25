@@ -48,6 +48,7 @@ import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 data class VoiceOption(
@@ -57,6 +58,25 @@ data class VoiceOption(
     val gender: String, // "MALE" or "FEMALE"
     val isApiVoice: Boolean = true
 )
+
+/**
+ * Result of resolving which provider handles AI Voice I/O (STT/Live/TTS) vs Chat reasoning.
+ */
+sealed class VoiceBridgeResolution {
+    data class Direct(
+        val provider: ProviderProfileEntity,
+        val apiKey: String
+    ) : VoiceBridgeResolution()
+
+    data class Bridged(
+        val voiceProvider: ProviderProfileEntity,
+        val voiceApiKey: String,
+        val chatProvider: ProviderProfileEntity,
+        val chatApiKey: String
+    ) : VoiceBridgeResolution()
+
+    data class Unavailable(val reason: String) : VoiceBridgeResolution()
+}
 
 /**
  * 100% User AI API SpeechSessionController (ZERO Android system TextToSpeech / SpeechRecognizer).
@@ -147,6 +167,14 @@ class SpeechSessionController(private val context: Context) {
     private var liveVoiceClient: GeminiLiveVoiceClient? = null
     private var activeUserTranscriptListener: ((String) -> Unit)? = null
     internal var watchdogTimeoutMs: Long = WATCHDOG_TIMEOUT_MS
+    internal var listeningWatchdogTimeoutMs: Long = LISTENING_NO_SPEECH_TIMEOUT_MS
+    internal var speakingWatchdogTimeoutMs: Long = SPEAKING_WATCHDOG_MS
+    @Volatile
+    var liveConversationEnabled: Boolean = false
+    @Volatile
+    private var serviceScope: CoroutineScope? = null
+    private val effectiveScope: CoroutineScope
+        get() = serviceScope ?: scope
 
     val isLiveVoiceActive: Boolean
         get() = liveVoiceClient?.isActive == true
@@ -166,6 +194,10 @@ class SpeechSessionController(private val context: Context) {
     @Volatile
     private var configuredVoiceVerified: Boolean = false
     @Volatile
+    private var savedProvidersList: List<ProviderProfileEntity> = emptyList()
+    @Volatile
+    private var savedProviderKeyLookup: ((ProviderProfileEntity) -> String?)? = null
+    @Volatile
     private var discoveredGeminiModels: List<String> = emptyList()
     @Volatile
     private var lastFastAudioFallbackProvider: ProviderProfileEntity? = null
@@ -177,6 +209,7 @@ class SpeechSessionController(private val context: Context) {
     private var activeFastAudioResultListener: ((String) -> Unit)? = null
     @Volatile
     private var fastAudioTurnActive = false
+    private val wsFallbackUsedForSession = AtomicBoolean(false)
     private var fastAudioTurnJob: Job? = null
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
@@ -227,10 +260,35 @@ class SpeechSessionController(private val context: Context) {
         rateLimitedUntilMs = nowMs + RATE_LIMIT_COOLDOWN_MS
     }
 
+    fun attachServiceScope(scope: CoroutineScope?) {
+        serviceScope = scope
+    }
+
     /**
-     * Immediately binds the active verified voice model, provider profile, and API key so
-     * Voice-to-Voice and TTS never read stale/empty settings after Auto-Verify or app restart.
+     * Immediately binds the active verified voice model, provider profile, API key, saved provider list
+     * (for Cross-Provider Voice Bridge), and Live Conversation Loop toggle so Voice-to-Voice and TTS
+     * never read stale/empty settings after saving/editing a provider or app restart.
      */
+    fun updateSavedProvidersForVoiceBridge(
+        activeProvider: ProviderProfileEntity?,
+        activeApiKey: String?,
+        allProviders: List<ProviderProfileEntity>,
+        keyLookup: (ProviderProfileEntity) -> String?,
+        voiceModelId: String,
+        verified: Boolean,
+        liveConversation: Boolean
+    ) {
+        savedProvidersList = allProviders
+        savedProviderKeyLookup = keyLookup
+        liveConversationEnabled = liveConversation
+        updateActiveVoiceConfig(
+            provider = activeProvider,
+            apiKey = activeApiKey,
+            voiceModelId = voiceModelId,
+            verified = verified
+        )
+    }
+
     fun updateActiveVoiceConfig(
         provider: ProviderProfileEntity?,
         apiKey: String?,
@@ -246,10 +304,34 @@ class SpeechSessionController(private val context: Context) {
         configuredVoiceApiKey = apiKey?.trim()?.takeIf { it.isNotBlank() }
         configuredVoiceModelId = cleanModel
         configuredVoiceVerified = verified
-        _audioApiReady.value = verified || (provider != null && cleanModel.isNotBlank() && (!apiKey.isNullOrBlank() || isLoopback(provider.baseUrl)))
+        val bridgeReady = resolveActiveVoiceBridge() !is VoiceBridgeResolution.Unavailable
+        _audioApiReady.value = verified || bridgeReady || (provider != null && cleanModel.isNotBlank() && (!apiKey.isNullOrBlank() || isLoopback(provider.baseUrl)))
         if (verified && cleanModel.isNotBlank()) {
             _voiceFallbackBanner.value = null
         }
+    }
+
+    /**
+     * Resolves the voice provider using the Smart Cross-Provider Voice Bridge:
+     * - Active provider is Gemini or OpenAI -> Direct.
+     * - Active provider is Text-Only (OpenRouter, DeepSeek, Claude, custom proxy) -> Bridged to saved Gemini/OpenAI key.
+     * - No voice-capable key saved -> Unavailable with exact user-facing message.
+     */
+    fun resolveActiveVoiceBridge(
+        explicitActiveProvider: ProviderProfileEntity? = null,
+        explicitActiveKey: String? = null
+    ): VoiceBridgeResolution {
+        val activeProv = explicitActiveProvider ?: configuredVoiceProvider
+        val activeKey = explicitActiveKey?.trim()?.takeIf { it.isNotBlank() } ?: configuredVoiceApiKey
+        val lookup = savedProviderKeyLookup ?: { p ->
+            if (activeProv != null && p.id == activeProv.id) activeKey else null
+        }
+        return resolveVoiceBridge(
+            activeProvider = activeProv,
+            activeApiKey = activeKey,
+            savedProviders = savedProvidersList,
+            keyLookup = lookup
+        )
     }
 
     internal fun resolveEffectiveVoiceTarget(
@@ -283,9 +365,14 @@ class SpeechSessionController(private val context: Context) {
 
     private fun scheduleWatchdog(expectedState: SessionVisualState) {
         cancelWatchdog()
-        if (expectedState != SessionVisualState.TRANSCRIBING && expectedState != SessionVisualState.THINKING) return
-        val timeout = watchdogTimeoutMs.coerceAtLeast(100L)
-        watchdogJob = scope.launch {
+        val timeout = when (expectedState) {
+            SessionVisualState.LISTENING -> listeningWatchdogTimeoutMs.coerceAtLeast(100L)
+            SessionVisualState.TRANSCRIBING,
+            SessionVisualState.THINKING -> watchdogTimeoutMs.coerceAtLeast(100L)
+            SessionVisualState.SPEAKING -> speakingWatchdogTimeoutMs.coerceAtLeast(100L)
+            else -> return
+        }
+        watchdogJob = effectiveScope.launch {
             delay(timeout)
             mainHandler.post {
                 if (_state.value == expectedState) {
@@ -298,13 +385,52 @@ class SpeechSessionController(private val context: Context) {
     internal fun recoverFromStalledState(stalledState: SessionVisualState) {
         cancelWatchdog()
         stopPcmCaptureInternal()
+        if (stalledState == SessionVisualState.SPEAKING) {
+            stopAudioPlayback()
+        }
         _ttsProgress.value = null
         _audioLevel.value = 0f
-        val msg = "${stalledState.statusPill} timed out — tap reactor to retry."
-        _lastError.value = msg
-        showTransientStatus("${stalledState.statusPill} timed out")
-        _state.value = SessionVisualState.IDLE
-        notifyStatusIfRunning("Ready")
+        when (stalledState) {
+            SessionVisualState.LISTENING -> {
+                _lastError.value = NO_SPEECH_MESSAGE
+                showTransientStatus(NO_SPEECH_MESSAGE)
+                if (liveConversationEnabled && isLiveVoiceActive) {
+                    _state.value = SessionVisualState.LISTENING
+                    notifyStatusIfRunning("Listening...")
+                    scheduleWatchdog(SessionVisualState.LISTENING)
+                } else {
+                    liveVoiceClient?.stop()
+                    _state.value = SessionVisualState.IDLE
+                    notifyStatusIfRunning("Ready")
+                }
+            }
+            SessionVisualState.SPEAKING -> {
+                if (liveConversationEnabled) {
+                    _state.value = SessionVisualState.IDLE
+                    notifyStatusIfRunning("Ready")
+                    effectiveScope.launch {
+                        delay(ECHO_COOLDOWN_MS)
+                        mainHandler.post {
+                            if (liveConversationEnabled && _state.value == SessionVisualState.IDLE) {
+                                _state.value = SessionVisualState.LISTENING
+                                notifyStatusIfRunning("Listening...")
+                                scheduleWatchdog(SessionVisualState.LISTENING)
+                            }
+                        }
+                    }
+                } else {
+                    _state.value = SessionVisualState.IDLE
+                    notifyStatusIfRunning("Ready")
+                }
+            }
+            else -> {
+                val msg = "${stalledState.statusPill} timed out — tap reactor to retry."
+                _lastError.value = msg
+                showTransientStatus("${stalledState.statusPill} timed out")
+                _state.value = SessionVisualState.IDLE
+                notifyStatusIfRunning("Ready")
+            }
+        }
     }
 
     /**
@@ -462,6 +588,7 @@ class SpeechSessionController(private val context: Context) {
         activeFastAudioResultListener = onAssistantReply
 
         activeUserTranscriptListener = onUserTranscript
+        wsFallbackUsedForSession.set(false)
         fastAudioTurnJob?.cancel()
         fastAudioTurnJob = null
         fastAudioTurnActive = false
@@ -476,6 +603,24 @@ class SpeechSessionController(private val context: Context) {
         val client = liveVoiceClient ?: GeminiLiveVoiceClient(
             onStateChanged = { status, isSpeaking, isError ->
                 mainHandler.post {
+                    if (!isError && status.equals(NO_SPEECH_MESSAGE, ignoreCase = true)) {
+                        _lastError.value = NO_SPEECH_MESSAGE
+                        showTransientStatus(NO_SPEECH_MESSAGE)
+                        if (liveConversationEnabled) {
+                            _ttsProgress.value = "Listening..."
+                            _state.value = SessionVisualState.LISTENING
+                            scheduleWatchdog(SessionVisualState.LISTENING)
+                            notifyStatusIfRunning("Listening...")
+                        } else {
+                            liveVoiceClient?.stop()
+                            cancelWatchdog()
+                            _ttsProgress.value = null
+                            _audioLevel.value = 0f
+                            _state.value = SessionVisualState.IDLE
+                            notifyStatusIfRunning("Ready")
+                        }
+                        return@post
+                    }
                     _ttsProgress.value = status
                     val mapped = when {
                         isError -> SessionVisualState.ERROR
@@ -485,10 +630,11 @@ class SpeechSessionController(private val context: Context) {
                         else -> SessionVisualState.LISTENING
                     }
                     _state.value = mapped
-                    if (mapped == SessionVisualState.THINKING) {
-                        scheduleWatchdog(SessionVisualState.THINKING)
-                    } else {
-                        cancelWatchdog()
+                    when (mapped) {
+                        SessionVisualState.THINKING,
+                        SessionVisualState.LISTENING,
+                        SessionVisualState.SPEAKING -> scheduleWatchdog(mapped)
+                        else -> cancelWatchdog()
                     }
                     if (isError) {
                         val formatted = if (status.contains("429")) {
@@ -538,13 +684,18 @@ class SpeechSessionController(private val context: Context) {
     }
 
     /**
-     * Automatically falls back from Gemini Live WebSocket failure to a fast turn-based
-     * Direct API Audio Pipeline (PCM16 -> WAV -> inline_data audio/wav generateContent -> spoken reply).
+     * Automatically falls back ONCE per session from Gemini Live WebSocket failure to a fast
+     * turn-based Direct API Audio Pipeline (PCM16 -> WAV -> inline_data audio/wav -> spoken reply).
      */
     internal fun handleLiveWebSocketFallback(reason: String) {
         val fallbackProv = lastFastAudioFallbackProvider
         val fallbackKey = lastFastAudioFallbackKey
-        if (fallbackProv == null || fallbackKey.isNullOrBlank() || fallbackProv.protocol != "gemini") {
+        if (
+            fallbackProv == null ||
+            fallbackKey.isNullOrBlank() ||
+            fallbackProv.protocol != "gemini" ||
+            !wsFallbackUsedForSession.compareAndSet(false, true)
+        ) {
             latchFatalVoiceError("Live Voice unavailable: $reason", showActionBanner = true)
             return
         }
@@ -571,23 +722,25 @@ class SpeechSessionController(private val context: Context) {
         _ttsProgress.value = "Fast Audio Mode"
         showTransientStatus("Fast Audio Mode")
         _state.value = SessionVisualState.LISTENING
+        scheduleWatchdog(SessionVisualState.LISTENING)
         vadListeningActive = true
         notifyStatusIfRunning("Listening...")
 
-        fastAudioTurnJob = scope.launch {
+        fastAudioTurnJob = effectiveScope.launch {
             try {
                 val wavFile = recordPcmToWavWithVad(
-                    maxDurationMs = FAST_AUDIO_MAX_DURATION_MS,
+                    maxDurationMs = LISTENING_MAX_UTTERANCE_MS,
                     trailingSilenceMs = GeminiLiveVoiceClient.SILENCE_COMMIT_MS
                 )
                 vadListeningActive = false
                 if (wavFile == null) {
                     mainHandler.post {
+                        cancelWatchdog()
                         _audioLevel.value = 0f
                         _ttsProgress.value = null
                         _state.value = SessionVisualState.IDLE
-                        _lastError.value = "No speech detected. Tap reactor to retry."
-                        showTransientStatus("No speech detected")
+                        _lastError.value = NO_SPEECH_MESSAGE
+                        showTransientStatus(NO_SPEECH_MESSAGE)
                         notifyStatusIfRunning("Ready")
                     }
                     return@launch
@@ -599,7 +752,7 @@ class SpeechSessionController(private val context: Context) {
                     scheduleWatchdog(SessionVisualState.THINKING)
                     notifyStatusIfRunning("Thinking...")
                 }
-                val replyResult = withTimeoutOrNull(18_000L) {
+                val replyResult = withTimeoutOrNull(watchdogTimeoutMs) {
                     generateAudioReplyViaGemini(provider, apiKey, wavFile)
                 }
                 runCatching { wavFile.delete() }
@@ -622,6 +775,7 @@ class SpeechSessionController(private val context: Context) {
                     activeFastAudioResultListener?.invoke(replyText)
                     _ttsProgress.value = "Speaking..."
                     _state.value = SessionVisualState.SPEAKING
+                    scheduleWatchdog(SessionVisualState.SPEAKING)
                     notifyStatusIfRunning("Speaking...")
                 }
                 val geminiVoice = voiceId.removePrefix("api_").takeIf {
@@ -635,6 +789,7 @@ class SpeechSessionController(private val context: Context) {
                     text = replyText
                 )
                 mainHandler.post {
+                    cancelWatchdog()
                     _ttsProgress.value = null
                     if (ttsOk) {
                         _state.value = SessionVisualState.IDLE
@@ -645,6 +800,15 @@ class SpeechSessionController(private val context: Context) {
                         showTransientStatus(short)
                         _state.value = SessionVisualState.IDLE
                         notifyStatusIfRunning("Ready")
+                    }
+                }
+                if (ttsOk && liveConversationEnabled && !playbackCancelled) {
+                    delay(ECHO_COOLDOWN_MS)
+                    fastAudioTurnActive = false
+                    if (liveConversationEnabled && _state.value == SessionVisualState.IDLE) {
+                        mainHandler.post {
+                            startFastAudioTurnFallback(provider, apiKey, voiceId, reason)
+                        }
                     }
                 }
             } finally {
@@ -788,19 +952,24 @@ class SpeechSessionController(private val context: Context) {
         _voiceFallbackBanner.value = null
         _partialTranscript.value = ""
         _state.value = SessionVisualState.LISTENING
+        scheduleWatchdog(SessionVisualState.LISTENING)
         vadListeningActive = true
         notifyStatusIfRunning("Listening...")
 
-        recordJob = scope.launch {
-            val wavFile = recordPcmToWavWithVad(maxDurationMs = 25_000L, trailingSilenceMs = 1_050L)
+        recordJob = effectiveScope.launch {
+            val wavFile = recordPcmToWavWithVad(
+                maxDurationMs = LISTENING_MAX_UTTERANCE_MS,
+                trailingSilenceMs = GeminiLiveVoiceClient.SILENCE_COMMIT_MS
+            )
             vadListeningActive = false
             if (wavFile == null) {
                 mainHandler.post {
+                    cancelWatchdog()
                     _audioLevel.value = 0f
                     if (_state.value == SessionVisualState.LISTENING) {
                         _state.value = SessionVisualState.IDLE
-                        _lastError.value = "No speech detected. Tap reactor to speak."
-                        showTransientStatus("No speech detected")
+                        _lastError.value = NO_SPEECH_MESSAGE
+                        showTransientStatus(NO_SPEECH_MESSAGE)
                     }
                     notifyStatusIfRunning("Ready")
                 }
@@ -970,7 +1139,7 @@ class SpeechSessionController(private val context: Context) {
                     if (heardSpeech && (now - lastVoiceAt) >= trailingSilenceMs) {
                         break
                     }
-                    if (!heardSpeech && (now - startedAt) >= 8_000L) {
+                    if (!heardSpeech && (now - startedAt) >= LISTENING_NO_SPEECH_TIMEOUT_MS) {
                         break
                     }
                     if ((now - startedAt) >= maxDurationMs) {
@@ -1673,12 +1842,64 @@ class SpeechSessionController(private val context: Context) {
 
     companion object {
         const val SAMPLE_RATE_IN = 16000
-        const val WATCHDOG_TIMEOUT_MS = 8_000L
+        const val WATCHDOG_TIMEOUT_MS = 15_000L
+        const val LISTENING_NO_SPEECH_TIMEOUT_MS = 10_000L
+        const val LISTENING_MAX_UTTERANCE_MS = 12_000L
+        const val SPEAKING_WATCHDOG_MS = 35_000L
+        const val ECHO_COOLDOWN_MS = 200L
         const val FAST_AUDIO_MAX_DURATION_MS = 12_000L
         const val RATE_LIMIT_COOLDOWN_MS = 30_000L
         const val TRANSIENT_STATUS_DURATION_MS = 3_000L
+        const val NO_SPEECH_MESSAGE = "Didn't hear anything"
+        const val TEXT_ONLY_NO_VOICE_BRIDGE_MESSAGE = "Active provider is text-only. Add a Gemini or OpenAI key for AI Voice."
         const val RATE_LIMIT_429_MESSAGE = "API Free Quota Reached (429). Wait 60s or switch API key / model."
         const val DEFAULT_GEMINI_REST_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+
+        fun isVoiceCapableProvider(provider: ProviderProfileEntity, apiKey: String?): Boolean {
+            val cleanKey = apiKey?.trim().orEmpty()
+            val url = provider.baseUrl.lowercase(Locale.ROOT)
+            val isLoopbackUrl = url.contains("localhost") || url.contains("127.0.0.1") || url.contains("10.0.2.2")
+            if (cleanKey.isEmpty() && !isLoopbackUrl) return false
+            val proto = provider.protocol.lowercase(Locale.ROOT)
+            return when {
+                proto == "gemini" || url.contains("generativelanguage.googleapis.com") -> true
+                proto == "openai_compat" && url.contains("api.openai.com") -> true
+                else -> false
+            }
+        }
+
+        fun resolveVoiceBridge(
+            activeProvider: ProviderProfileEntity?,
+            activeApiKey: String?,
+            savedProviders: List<ProviderProfileEntity>,
+            keyLookup: (ProviderProfileEntity) -> String?
+        ): VoiceBridgeResolution {
+            if (activeProvider != null && isVoiceCapableProvider(activeProvider, activeApiKey)) {
+                return VoiceBridgeResolution.Direct(
+                    provider = activeProvider,
+                    apiKey = activeApiKey?.trim().orEmpty()
+                )
+            }
+            val bridgedCandidate = savedProviders.firstNotNullOfOrNull { p ->
+                val k = keyLookup(p)?.trim().orEmpty()
+                if (isVoiceCapableProvider(p, k)) p to k else null
+            }
+            if (activeProvider != null && bridgedCandidate != null) {
+                return VoiceBridgeResolution.Bridged(
+                    voiceProvider = bridgedCandidate.first,
+                    voiceApiKey = bridgedCandidate.second,
+                    chatProvider = activeProvider,
+                    chatApiKey = activeApiKey?.trim().orEmpty()
+                )
+            }
+            if (activeProvider == null && bridgedCandidate != null) {
+                return VoiceBridgeResolution.Direct(
+                    provider = bridgedCandidate.first,
+                    apiKey = bridgedCandidate.second
+                )
+            }
+            return VoiceBridgeResolution.Unavailable(TEXT_ONLY_NO_VOICE_BRIDGE_MESSAGE)
+        }
 
         fun isLiveVoiceModel(modelId: String): Boolean {
             val l = modelId.lowercase(Locale.ROOT)

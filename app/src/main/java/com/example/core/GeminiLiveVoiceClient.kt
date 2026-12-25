@@ -96,6 +96,8 @@ class GeminiLiveVoiceClient(
         running.set(false)
         cancelSetupWatchdog()
         cancelThinkingWatchdog()
+        reconnectJob?.cancel()
+        reconnectJob = null
         runCatching { webSocket?.cancel() }
         webSocket = null
         releaseAudio()
@@ -127,7 +129,7 @@ class GeminiLiveVoiceClient(
             delay(THINKING_WATCHDOG_MS)
             if (running.get() && awaitingResponse.get()) {
                 awaitingResponse.set(false)
-                onStateChanged("Listening...", false, false)
+                emitLiveUnavailable("Live reply timed out")
             }
         }
     }
@@ -204,6 +206,11 @@ class GeminiLiveVoiceClient(
                             ).toString()
                         )
                     }
+                },
+                onNoSpeech = {
+                    if (!awaitingResponse.get()) {
+                        onStateChanged("Didn't hear anything", false, false)
+                    }
                 }
             )
             onStateChanged("Listening...", false, false)
@@ -219,7 +226,7 @@ class GeminiLiveVoiceClient(
             webSocket = null
             onStateChanged("Switching Live Voice...", false, false)
             scope.launch {
-                delay(200L)
+                delay(150L)
                 if (!userStopped.get() && running.get()) {
                     lastConnectAction = { connectGeminiLive(FALLBACK_GEMINI_LIVE_MODEL, apiKey, voiceName, systemInstruction) }
                     connectGeminiLive(FALLBACK_GEMINI_LIVE_MODEL, apiKey, voiceName, systemInstruction)
@@ -525,7 +532,8 @@ class GeminiLiveVoiceClient(
     @SuppressLint("MissingPermission")
     private fun startMicStreaming(
         onPcmChunk: (ByteArray) -> Unit,
-        onEndOfSpeech: () -> Unit
+        onEndOfSpeech: () -> Unit,
+        onNoSpeech: (() -> Unit)? = null
     ) {
         val sampleRate = 16000
         val minBuf = AudioRecord.getMinBufferSize(
@@ -565,6 +573,7 @@ class GeminiLiveVoiceClient(
             var speechActive = false
             var speechStartedAtMs = 0L
             var lastSpeechAtMs = 0L
+            var listeningArmedAtMs = System.currentTimeMillis()
 
             while (isActive && running.get()) {
                 val read = record.read(buffer, 0, buffer.size)
@@ -583,9 +592,18 @@ class GeminiLiveVoiceClient(
                             onStateChanged("Listening...", false, false)
                         }
                         lastSpeechAtMs = now
-                    } else if (shouldCommitEndOfTurn(speechActive, speechStartedAtMs, lastSpeechAtMs, now)) {
-                        speechActive = false
-                        onEndOfSpeech()
+                    }
+                    if (speechActive) {
+                        val reachedSilence = shouldCommitEndOfTurn(speechActive, speechStartedAtMs, lastSpeechAtMs, now)
+                        val reachedMaxUtterance = (now - speechStartedAtMs) >= MAX_UTTERANCE_MS
+                        if (reachedSilence || reachedMaxUtterance) {
+                            speechActive = false
+                            listeningArmedAtMs = now
+                            onEndOfSpeech()
+                        }
+                    } else if (!awaitingResponse.get() && (now - listeningArmedAtMs) >= NO_SPEECH_TIMEOUT_MS) {
+                        listeningArmedAtMs = now
+                        onNoSpeech?.invoke()
                     }
                 }
             }
@@ -688,14 +706,16 @@ class GeminiLiveVoiceClient(
     }
 
     companion object {
-        private const val MAX_RETRIES = 2
+        private const val MAX_RETRIES = 1
         const val PREVIEW_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
         const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
         const val FALLBACK_GEMINI_LIVE_MODEL = "gemini-2.0-flash-live-001"
         const val SPEECH_RMS_THRESHOLD = 0.08f
-        const val SILENCE_COMMIT_MS = 1100L
+        const val SILENCE_COMMIT_MS = 1000L
+        const val MAX_UTTERANCE_MS = 12_000L
+        const val NO_SPEECH_TIMEOUT_MS = 10_000L
         const val MIN_SPEECH_MS = 250L
-        const val THINKING_WATCHDOG_MS = 8_000L
+        const val THINKING_WATCHDOG_MS = 15_000L
         const val SETUP_COMPLETE_TIMEOUT_MS = 6_000L
 
         internal fun resolvePreferredGeminiLiveModel(

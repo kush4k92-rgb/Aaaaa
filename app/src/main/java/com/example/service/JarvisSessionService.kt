@@ -20,12 +20,22 @@ import androidx.core.content.ContextCompat
 import com.example.JarvisApp
 import com.example.MainActivity
 import com.example.R
+import com.example.core.SpeechSessionController
+import com.example.ui.components.SessionVisualState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 /**
  * Android ForegroundService for continuous background Voice-to-Voice, multi-step App Automation,
  * and explicitly consented MediaProjection sessions (Android 12-15+ compliant).
  * - Holds a bounded PARTIAL_WAKE_LOCK during active sessions (cleanly released on Stop/Destroy).
- * - Displays live notification status ("Listening...", "Speaking...", "Automating...") with 1-tap STOP.
+ * - Runs/syncs active Voice-to-Voice state inside this ForegroundService scope.
+ * - Displays live notification status ("Listening...", "Thinking...", "Speaking...", "Stopped") with 1-tap STOP.
  */
 class JarvisSessionService : Service() {
 
@@ -33,6 +43,8 @@ class JarvisSessionService : Service() {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var currentTitle: String = "JARVIS 2.0 Active"
     private var currentFgsType: Int = 0
+    private var serviceScope: CoroutineScope? = null
+    private var statusSyncJob: Job? = null
     private val serviceFocusListener = AudioManager.OnAudioFocusChangeListener { _ ->
         // Focus transitions are coordinated actively by SpeechSessionController
     }
@@ -73,6 +85,7 @@ class JarvisSessionService : Service() {
                 acquireWakeLock()
                 if (action == ACTION_START_VOICE) {
                     requestServiceAudioFocus()
+                    startVoiceServiceSync()
                 }
                 val notification = buildNotification(currentTitle, body)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -100,6 +113,52 @@ class JarvisSessionService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun startVoiceServiceSync() {
+        val activeScope = serviceScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO).also {
+            serviceScope = it
+        }
+        val app = application as? JarvisApp ?: return
+        app.speechController.attachServiceScope(activeScope)
+        statusSyncJob?.cancel()
+        statusSyncJob = activeScope.launch {
+            combine(app.speechController.state, app.speechController.lastError) { st, err ->
+                st to err
+            }.collect { (st, err) ->
+                val text = when (st) {
+                    SessionVisualState.LISTENING -> "Listening..."
+                    SessionVisualState.TRANSCRIBING,
+                    SessionVisualState.UNDERSTANDING,
+                    SessionVisualState.THINKING -> "Thinking..."
+                    SessionVisualState.SPEAKING -> "Speaking..."
+                    SessionVisualState.EXECUTING -> "Working..."
+                    SessionVisualState.PAUSED -> "Paused"
+                    SessionVisualState.INTERRUPTED -> "Interrupted"
+                    SessionVisualState.ENDED -> "Stopped"
+                    SessionVisualState.ERROR -> {
+                        val short = SpeechSessionController.shortStatusLabel(err.orEmpty().ifBlank { "Voice error" })
+                        "Error: $short"
+                    }
+                    SessionVisualState.IDLE -> "Ready"
+                }
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, text))
+                }
+            }
+        }
+    }
+
+    private fun stopVoiceServiceSync() {
+        statusSyncJob?.cancel()
+        statusSyncJob = null
+        runCatching {
+            val app = application as? JarvisApp
+            app?.speechController?.attachServiceScope(null)
+        }
+        serviceScope?.cancel()
+        serviceScope = null
     }
 
     private fun resolveSafeForegroundServiceType(action: String?): Int {
@@ -192,6 +251,11 @@ class JarvisSessionService : Service() {
     }
 
     private fun stopActiveSessionAndSelf() {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, "Stopped"))
+        }
+        stopVoiceServiceSync()
         releaseWakeLock()
         abandonServiceAudioFocus()
         runCatching {
@@ -210,6 +274,7 @@ class JarvisSessionService : Service() {
     }
 
     override fun onDestroy() {
+        stopVoiceServiceSync()
         releaseWakeLock()
         abandonServiceAudioFocus()
         super.onDestroy()

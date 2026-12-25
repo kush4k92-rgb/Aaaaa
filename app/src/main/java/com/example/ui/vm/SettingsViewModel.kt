@@ -113,11 +113,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
                 } ?: s.voiceLiveModelId
                 val directReady = active != null && (!key.isNullOrBlank() || active.baseUrl.contains("localhost") || active.baseUrl.contains("127.0.0.1"))
-                speechController.updateActiveVoiceConfig(
-                    provider = active,
-                    apiKey = key,
+                speechController.updateSavedProvidersForVoiceBridge(
+                    activeProvider = active,
+                    activeApiKey = key,
+                    allProviders = list,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
                     voiceModelId = directVoiceModel,
-                    verified = directReady || s.voiceModelVerified
+                    verified = directReady || s.voiceModelVerified,
+                    liveConversation = s.liveConversation
                 )
             }
         }
@@ -211,11 +214,21 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
                 )
             }
-            speechController.updateActiveVoiceConfig(
-                provider = savedEntity,
-                apiKey = effectiveKey.ifBlank { null },
+            val refreshedList = dao.getAllProvidersOnce()
+            val refreshedActive = refreshedList.firstOrNull { it.isDefault } ?: savedEntity
+            val refreshedActiveKey = if (refreshedActive.id == savedEntity.id) {
+                effectiveKey.ifBlank { null }
+            } else {
+                if (refreshedActive.keyAlias.isNotBlank()) vault.readSecret(refreshedActive.keyAlias) else null
+            }
+            speechController.updateSavedProvidersForVoiceBridge(
+                activeProvider = refreshedActive,
+                activeApiKey = refreshedActiveKey,
+                allProviders = refreshedList,
+                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
                 voiceModelId = directVoiceModel,
-                verified = effectiveKey.isNotBlank() && directVoiceModel.isNotBlank()
+                verified = !refreshedActiveKey.isNullOrBlank() && directVoiceModel.isNotBlank(),
+                liveConversation = settings.value.liveConversation
             )
             // Direct API mode: Chat, Vision & Voice work immediately with NO blocking verification probes.
             _settingsToast.value = if (matchedExisting != null) {
@@ -484,14 +497,37 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setDefaultProvider(id: String) {
-        viewModelScope.launch(crashGuard) { dao.setDefaultProvider(id) }
+        viewModelScope.launch(crashGuard) {
+            dao.setDefaultProvider(id)
+            syncVoiceBridgeNow()
+        }
     }
 
     fun deleteProvider(provider: ProviderProfileEntity) {
         viewModelScope.launch(crashGuard) {
             vault.removeSecret(provider.keyAlias)
             dao.deleteProvider(provider.id)
+            syncVoiceBridgeNow()
         }
+    }
+
+    private suspend fun syncVoiceBridgeNow() {
+        val list = dao.getAllProvidersOnce()
+        val s = settings.value
+        val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+        val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+        val directVoiceModel = active?.let {
+            resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
+        } ?: s.voiceLiveModelId
+        speechController.updateSavedProvidersForVoiceBridge(
+            activeProvider = active,
+            activeApiKey = key,
+            allProviders = list,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            voiceModelId = directVoiceModel,
+            verified = s.voiceModelVerified || (!key.isNullOrBlank() && directVoiceModel.isNotBlank()),
+            liveConversation = s.liveConversation
+        )
     }
 
     fun disableLocalOnly() {
@@ -552,16 +588,39 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun previewVoice(voice: VoiceOption) {
         val s = settings.value
-        val activeProv = providers.value.firstOrNull { it.isDefault } ?: providers.value.firstOrNull()
-        val effectiveProv = activeProv?.copy(modelId = s.voiceLiveModelId.ifBlank { activeProv.modelId })
-        val key = activeProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-        speechController.speak(
-            text = "JARVIS 2.0 voice check. System ready.",
-            voiceId = voice.id,
-            rate = s.speechRate,
-            activeProvider = effectiveProv,
-            apiKey = key
+        val allProviders = providers.value
+        val activeProv = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
+        val activeKey = activeProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+        val bridge = com.example.core.SpeechSessionController.resolveVoiceBridge(
+            activeProvider = activeProv,
+            activeApiKey = activeKey,
+            savedProviders = allProviders,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null }
         )
+        when (bridge) {
+            is com.example.core.VoiceBridgeResolution.Direct -> {
+                speechController.speak(
+                    text = "JARVIS 2.0 voice check. System ready.",
+                    voiceId = voice.id,
+                    rate = s.speechRate,
+                    activeProvider = bridge.provider.copy(modelId = s.voiceLiveModelId.ifBlank { bridge.provider.modelId }),
+                    apiKey = bridge.apiKey
+                )
+            }
+            is com.example.core.VoiceBridgeResolution.Bridged -> {
+                val bridgedVoiceModel = resolveDirectVoiceModel(bridge.voiceProvider.protocol, s.voiceLiveModelId)
+                speechController.speak(
+                    text = "JARVIS 2.0 voice check. System ready.",
+                    voiceId = voice.id,
+                    rate = s.speechRate,
+                    activeProvider = bridge.voiceProvider.copy(modelId = bridgedVoiceModel.ifBlank { bridge.voiceProvider.modelId }),
+                    apiKey = bridge.voiceApiKey
+                )
+            }
+            is com.example.core.VoiceBridgeResolution.Unavailable -> {
+                speechController.latchFatalVoiceError(bridge.reason, showActionBanner = true)
+            }
+        }
     }
 
     fun stopVoicePreview() {
