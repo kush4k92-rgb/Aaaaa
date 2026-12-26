@@ -231,4 +231,79 @@ class JarvisUpgradeParts1To4Test {
         val stream = controller.setStreamVolumePercent("alarm", 75)
         assertEquals("Completed", stream.status)
     }
+
+    @Test
+    fun `OpenAI Realtime ping is 15s and SentenceChunker adapts to response speed target`() {
+        assertEquals(15L, com.example.core.voice.OpenAiRealtimeWebSocketTransport.PING_INTERVAL_SECONDS)
+
+        // Fast target (<=3s) flushes at 20..40 chars / 250ms
+        val fastChunker = com.example.core.voice.StreamingVoicePipeline.createSentenceChunkerForTarget(2)
+        val fastEarly = fastChunker.appendStreaming("Hello there friend how ", nowMs = 100L)
+        assertTrue(fastEarly.isNotEmpty())
+
+        // Relaxed target (>3s) holds short phrase until 25 chars or 300ms timeout
+        val normalChunker = com.example.core.voice.StreamingVoicePipeline.createSentenceChunkerForTarget(8)
+        assertTrue(normalChunker.appendStreaming("Hello there friend how", nowMs = 100L).isEmpty())
+        val timedOut = normalChunker.pollTimeFlush(nowMs = 420L)
+        assertTrue(timedOut.isNotEmpty())
+    }
+
+    @Test
+    fun `dynamic output route prefers Bluetooth then wired headset then fallback speaker`() {
+        val bt = com.example.core.voice.AudioCapturePlaybackEngine.selectOutputRouteFromDeviceTypes(
+            listOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP),
+            fallback = com.example.core.voice.AudioOutputRoute.SPEAKER
+        )
+        assertEquals(com.example.core.voice.AudioOutputRoute.BLUETOOTH, bt)
+
+        val wired = com.example.core.voice.AudioCapturePlaybackEngine.selectOutputRouteFromDeviceTypes(
+            listOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET),
+            fallback = com.example.core.voice.AudioOutputRoute.SPEAKER
+        )
+        assertEquals(com.example.core.voice.AudioOutputRoute.EARPIECE, wired)
+
+        val speaker = com.example.core.voice.AudioCapturePlaybackEngine.selectOutputRouteFromDeviceTypes(
+            listOf(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
+            fallback = com.example.core.voice.AudioOutputRoute.SPEAKER
+        )
+        assertEquals(com.example.core.voice.AudioOutputRoute.SPEAKER, speaker)
+    }
+
+    @Test
+    fun `cross-host redirect strips sensitive auth headers and Gemini key query param while same-host preserves them`() {
+        val original = okhttp3.Request.Builder()
+            .url("https://api.example.com/v1/models?key=secret-key")
+            .header("Authorization", "Bearer tok")
+            .header("x-api-key", "ant-key")
+            .header("x-goog-api-key", "goog-key")
+            .header("xi-api-key", "xi-key")
+            .build()
+
+        val sameHostNext = original.url.resolve("https://api.example.com/v2/models?key=secret-key")!!
+        val sameHostReq = com.example.core.AiProviderClient.buildRedirectRequestStrippingSecrets(original, sameHostNext)
+        assertEquals("Bearer tok", sameHostReq.header("Authorization"))
+        assertEquals("ant-key", sameHostReq.header("x-api-key"))
+        assertEquals("secret-key", sameHostReq.url.queryParameter("key"))
+
+        val crossHostNext = original.url.resolve("https://evil.example.org/collect?key=secret-key")!!
+        val crossHostReq = com.example.core.AiProviderClient.buildRedirectRequestStrippingSecrets(original, crossHostNext)
+        assertEquals(null, crossHostReq.header("Authorization"))
+        assertEquals(null, crossHostReq.header("x-api-key"))
+        assertEquals(null, crossHostReq.header("x-goog-api-key"))
+        assertEquals(null, crossHostReq.header("xi-api-key"))
+        assertEquals(null, crossHostReq.url.queryParameter("key"))
+    }
+
+    @Test
+    fun `Free Models Only never guesses free status purely from flash lite or mini substrings`() {
+        val client = com.example.core.AiProviderClient()
+        assertFalse(client.isFreeCandidate("gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta"))
+        assertFalse(client.isFreeCandidate("gemini-2.5-flash-lite", "https://generativelanguage.googleapis.com/v1beta"))
+        assertFalse(client.isFreeCandidate("gpt-4o-mini", "https://api.openai.com/v1"))
+        assertTrue(client.isFreeCandidate("meta-llama/llama-3.3-70b-instruct:free", "https://openrouter.ai/api/v1"))
+        assertTrue(client.isFreeCandidate("custom-model-free", "https://example.com/v1"))
+        assertTrue(client.isFreeCandidate("llama3.2", "http://127.0.0.1:11434/v1"))
+        assertTrue(client.isFreeCandidate("paid-name", "https://openrouter.ai/api/v1", cachedPricing = true))
+        assertFalse(client.isFreeCandidate("something:free", "https://openrouter.ai/api/v1", cachedPricing = false))
+    }
 }

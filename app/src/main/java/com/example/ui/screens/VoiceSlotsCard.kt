@@ -552,11 +552,19 @@ private fun LockedSlotPickerSheet(
             }
 
             if (slotType == VoiceSlotType.LIVE_VOICE || slotType == VoiceSlotType.TTS) {
+                val activeProto = providers.firstOrNull { it.id == selectedProviderId }?.protocol.orEmpty().lowercase()
+                val voiceHint = when (activeProto) {
+                    "gemini" -> "e.g., Kore, Charon, Aoede"
+                    "openai_compat" -> "e.g., alloy, ash, sage, nova"
+                    "elevenlabs" -> "ElevenLabs voice_id"
+                    "deepgram" -> "e.g., aura-asteria-en"
+                    else -> "Provider voice ID"
+                }
                 OutlinedTextField(
                     value = selectedVoiceId,
                     onValueChange = { selectedVoiceId = it },
                     label = { Text("Voice ID (optional)") },
-                    placeholder = { Text("e.g., Kore, nova, ElevenLabs voice_id") },
+                    placeholder = { Text(voiceHint) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("slot_picker_voice_id_input")
                 )

@@ -174,9 +174,9 @@ class AiProviderRouterTest {
     }
 
     @Test
-    fun `gemini flash counts as free tier under Free Models Only`() {
+    fun `gemini flash without pricing metadata is blocked under Free Models Only unless explicitly marked free`() {
         val client = AiProviderClient()
-        val geminiFlash = ProviderProfileEntity(
+        val geminiFlashUnknownCost = ProviderProfileEntity(
             id = "p_gem",
             name = "Gemini",
             tabType = "DIRECT",
@@ -186,6 +186,8 @@ class AiProviderRouterTest {
             modelId = "gemini-2.5-flash",
             isFreeModel = false
         )
-        assertNull(client.validateRoutingPolicy(geminiFlash, freeModelsOnly = true, localOnly = false))
+        assertNotNull(client.validateRoutingPolicy(geminiFlashUnknownCost, freeModelsOnly = true, localOnly = false))
+        val explicitFree = geminiFlashUnknownCost.copy(isFreeModel = true)
+        assertNull(client.validateRoutingPolicy(explicitFree, freeModelsOnly = true, localOnly = false))
     }
 }

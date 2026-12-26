@@ -709,7 +709,7 @@ class StreamingVoicePipeline(
         expectedTurnGen: Long = turnGenerationId.get(),
         onSentenceDispatched: ((String) -> Unit)? = null
     ): VoiceError? {
-        val chunker = SentenceChunker()
+        val chunker = createSentenceChunkerForTarget(effectiveSpeedTargetSec())
         val queue = Channel<String>(Channel.UNLIMITED)
         sentenceChannel = queue
         var fatalError: VoiceError? = null
@@ -1322,6 +1322,23 @@ class StreamingVoicePipeline(
                 putInt(pcm.size)
             }.array()
             return header + pcm
+        }
+        internal fun createSentenceChunkerForTarget(targetSec: Int): SentenceChunker {
+            return if (targetSec.coerceIn(1, 15) <= 3) {
+                SentenceChunker(
+                    minClauseChars = 12,
+                    firstPhraseMinChars = 20,
+                    firstPhraseMaxChars = 40,
+                    firstFlushTimeoutMs = 250L
+                )
+            } else {
+                SentenceChunker(
+                    minClauseChars = 12,
+                    firstPhraseMinChars = 25,
+                    firstPhraseMaxChars = 40,
+                    firstFlushTimeoutMs = 300L
+                )
+            }
         }
     }
 }

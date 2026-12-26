@@ -108,7 +108,6 @@ class VoiceLatencyTracker(
         firstAudibleNano = now
         turnCompleted = true
 
-        val sttEnd = if (sttFinalNano > 0L) sttFinalNano else speechEndNano
         val aiStart = if (sttFinalNano > 0L) sttFinalNano else speechEndNano
         val ttsStart = when {
             aiFirstTokenNano > 0L -> aiFirstTokenNano

@@ -191,13 +191,18 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                         }
                     }
                 }
-                val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
-                val directVoiceModel = active?.let {
-                    resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
+                val bridgeProv = activeVoiceProv ?: active
+                val key = bridgeProv?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+                val directVoiceModel = bridgeProv?.let {
+                    if (it.id == s.liveVoiceSlot.providerId && s.liveVoiceSlot.modelId.isNotBlank()) {
+                        s.liveVoiceSlot.modelId
+                    } else {
+                        resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
+                    }
                 } ?: s.voiceLiveModelId
-                val directReady = active != null && (!key.isNullOrBlank() || active.baseUrl.contains("localhost") || active.baseUrl.contains("127.0.0.1"))
+                val directReady = bridgeProv != null && (!key.isNullOrBlank() || bridgeProv.baseUrl.contains("localhost") || bridgeProv.baseUrl.contains("127.0.0.1"))
                 speechController.updateSavedProvidersForVoiceBridge(
-                    activeProvider = active,
+                    activeProvider = bridgeProv,
                     activeApiKey = key,
                     allProviders = list,
                     keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },

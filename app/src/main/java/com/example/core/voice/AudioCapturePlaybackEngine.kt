@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -15,6 +17,8 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,16 +103,39 @@ class AudioCapturePlaybackEngine(
     private val isCapturing = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
     private val isMuted = AtomicBoolean(false)
+    private val deviceCallbackRegistered = AtomicBoolean(false)
+    @Volatile
+    private var preferredFallbackRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER
+    @Volatile
+    private var currentRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER
+    @Volatile
+    private var routeChangeListener: ((AudioOutputRoute) -> Unit)? = null
+    @Volatile
+    private var latestPlaybackStateListener: ((Boolean) -> Unit)? = null
+
+    private val audioDeviceCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                refreshDynamicOutputRoute()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                refreshDynamicOutputRoute()
+            }
+        }
+    } else null
 
     private data class PlaybackItem(
         val pcm16: ByteArray,
         val sampleRateHz: Int,
-        val onFirstAudible: (() -> Unit)?
+        val onFirstAudible: (() -> Unit)?,
+        val onPlaybackStateChanged: ((Boolean) -> Unit)?
     )
 
     val capturing: Boolean get() = isCapturing.get()
     val playing: Boolean get() = isPlaying.get()
     val muted: Boolean get() = isMuted.get()
+    val activeOutputRoute: AudioOutputRoute get() = currentRoute
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)
@@ -118,7 +145,42 @@ class AudioCapturePlaybackEngine(
         focusLossHandler = listener
     }
 
-    fun applyOutputRoute(route: AudioOutputRoute) {
+    fun setOnRouteChanged(listener: ((AudioOutputRoute) -> Unit)?) {
+        routeChangeListener = listener
+    }
+
+    fun registerDynamicRouting() {
+        val cb = audioDeviceCallback ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && deviceCallbackRegistered.compareAndSet(false, true)) {
+            runCatching {
+                audioManager.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper()))
+            }
+        }
+    }
+
+    fun unregisterDynamicRouting() {
+        val cb = audioDeviceCallback ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && deviceCallbackRegistered.compareAndSet(true, false)) {
+            runCatching {
+                audioManager.unregisterAudioDeviceCallback(cb)
+            }
+        }
+    }
+
+    fun refreshDynamicOutputRoute(): AudioOutputRoute {
+        val resolved = resolveConnectedRoute(audioManager, preferredFallbackRoute)
+        if (resolved != currentRoute) {
+            applyOutputRoute(resolved, updateFallback = false)
+            routeChangeListener?.invoke(resolved)
+        }
+        return resolved
+    }
+
+    fun applyOutputRoute(route: AudioOutputRoute, updateFallback: Boolean = true) {
+        if (updateFallback && route != AudioOutputRoute.BLUETOOTH) {
+            preferredFallbackRoute = route
+        }
+        currentRoute = route
         runCatching {
             when (route) {
                 AudioOutputRoute.SPEAKER -> {
@@ -430,22 +492,31 @@ class AudioCapturePlaybackEngine(
         val (cleanPcm, effectiveRate) = normalizeAudioChunk(pcm16, sampleRateHz)
         if (cleanPcm.isEmpty()) return
 
+        if (onPlaybackStateChanged != null) {
+            latestPlaybackStateListener = onPlaybackStateChanged
+        }
+        registerDynamicRouting()
+
         synchronized(playbackLock) {
             if (playbackJob?.isActive != true) {
                 val myPlaySeq = playbackSessionSeq.incrementAndGet()
                 val queue = Channel<PlaybackItem>(Channel.UNLIMITED)
                 playbackQueue = queue
                 playbackJob = scope.launch(Dispatchers.IO) {
+                    var activeItemListener: ((Boolean) -> Unit)? = onPlaybackStateChanged
                     try {
                         for (item in queue) {
                             if (!isActive || playbackSessionSeq.get() != myPlaySeq) break
                             val burstAtStart = playbackBurstSeq.get()
+                            if (item.onPlaybackStateChanged != null) {
+                                activeItemListener = item.onPlaybackStateChanged
+                            }
                             val track = synchronized(playbackLock) {
                                 ensureTrackLocked(item.sampleRateHz)
                             } ?: continue
                             val startingNewBurst = !isPlaying.getAndSet(true)
                             if (startingNewBurst) {
-                                onPlaybackStateChanged?.invoke(true)
+                                (activeItemListener ?: latestPlaybackStateListener)?.invoke(true)
                             }
                             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                                 runCatching { track.play() }
@@ -505,18 +576,18 @@ class AudioCapturePlaybackEngine(
                                     delay(15L)
                                 }
                                 if (queue.isEmpty && playbackBurstSeq.get() == burstAtStart && isPlaying.getAndSet(false)) {
-                                    onPlaybackStateChanged?.invoke(false)
+                                    (activeItemListener ?: latestPlaybackStateListener)?.invoke(false)
                                 }
                             }
                         }
                     } finally {
                         if (playbackSessionSeq.get() == myPlaySeq && isPlaying.getAndSet(false)) {
-                            onPlaybackStateChanged?.invoke(false)
+                            (activeItemListener ?: latestPlaybackStateListener)?.invoke(false)
                         }
                     }
                 }
             }
-            playbackQueue.trySend(PlaybackItem(cleanPcm, effectiveRate, onFirstAudible))
+            playbackQueue.trySend(PlaybackItem(cleanPcm, effectiveRate, onFirstAudible, onPlaybackStateChanged))
         }
     }
 
@@ -562,10 +633,13 @@ class AudioCapturePlaybackEngine(
     }
 
     fun releaseAll() {
+        unregisterDynamicRouting()
         stopCapture()
         releasePlayback()
         abandonAudioFocus()
         focusLossHandler = null
+        routeChangeListener = null
+        latestPlaybackStateListener = null
     }
 
     private fun ensureTrackLocked(sampleRateHz: Int): AudioTrack? {
@@ -613,6 +687,42 @@ class AudioCapturePlaybackEngine(
     companion object {
         const val ZERO_PCM_PEAK_THRESHOLD = 4
         const val SILENT_MIC_TIMEOUT_MS = 2500L
+
+        internal fun selectOutputRouteFromDeviceTypes(
+            outputDeviceTypes: Collection<Int>,
+            fallback: AudioOutputRoute = AudioOutputRoute.SPEAKER
+        ): AudioOutputRoute {
+            val hasBluetooth = outputDeviceTypes.any { type ->
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+                        type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                        ))
+            }
+            if (hasBluetooth) return AudioOutputRoute.BLUETOOTH
+            val hasWiredHeadset = outputDeviceTypes.any { type ->
+                type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (
+                        type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                            type == AudioDeviceInfo.TYPE_USB_DEVICE
+                        ))
+            }
+            if (hasWiredHeadset) return AudioOutputRoute.EARPIECE
+            return fallback
+        }
+
+        private fun resolveConnectedRoute(
+            audioManager: AudioManager,
+            fallback: AudioOutputRoute
+        ): AudioOutputRoute {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return fallback
+            val types = runCatching {
+                audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+            }.getOrDefault(emptyList())
+            return selectOutputRouteFromDeviceTypes(types, fallback)
+        }
 
         fun computePeakAbs(pcm16: ByteArray, length: Int = pcm16.size): Int {
             var peak = 0

@@ -352,11 +352,12 @@ class OpenAiRealtimeWebSocketTransport(
 
     companion object {
         const val SESSION_TIMEOUT_MS = 12_000L
+        const val PING_INTERVAL_SECONDS = 15L
 
         fun defaultWebSocketClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
+            .pingInterval(PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
             .build()
 
         internal fun buildRealtimeUrl(baseUrl: String, modelId: String): String {

@@ -485,23 +485,53 @@ class JarvisAccessibilityService : AccessibilityService() {
         return performClickWithFallback(target)
     }
 
+    private fun orderedWindowRoots(): List<AccessibilityNodeInfo> {
+        val visibleWindows = runCatching { windows.orEmpty() }.getOrDefault(emptyList())
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        if (visibleWindows.isNotEmpty()) {
+            val ordered = visibleWindows.sortedWith(
+                compareByDescending<AccessibilityWindowInfo> { it.isFocused || it.isActive }
+                    .thenBy { windowTypePriority(it.type) }
+                    .thenByDescending { it.layer }
+            )
+            for (win in ordered) {
+                val winRoot = runCatching { win.root }.getOrNull() ?: continue
+                val winPkg = winRoot.packageName?.toString().orEmpty()
+                if (winPkg == packageName && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                roots.add(winRoot)
+            }
+        }
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { roots.add(it) }
+        }
+        return roots
+    }
+
     private fun findNodeByQuery(query: String): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+        val roots = orderedWindowRoots()
+        if (roots.isEmpty()) return null
         val needle = query.trim().lowercase()
         if (needle.isEmpty()) return null
-        val exact = findFirstNode(root) { node ->
-            val t = node.text?.toString()?.trim()?.lowercase().orEmpty()
-            val d = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-            val h = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString()?.trim()?.lowercase().orEmpty() else ""
-            t == needle || d == needle || h == needle
+        for (root in roots) {
+            val exact = findFirstNode(root) { node ->
+                val t = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                val d = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                val h = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString()?.trim()?.lowercase().orEmpty() else ""
+                t == needle || d == needle || h == needle
+            }
+            if (exact != null) return exact
         }
-        return exact ?: findFirstNode(root) { node ->
-            val t = node.text?.toString()?.lowercase().orEmpty()
-            val d = node.contentDescription?.toString()?.lowercase().orEmpty()
-            val id = node.viewIdResourceName?.lowercase().orEmpty()
-            val h = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString()?.lowercase().orEmpty() else ""
-            t.contains(needle) || d.contains(needle) || h.contains(needle) || id.endsWith(needle)
+        for (root in roots) {
+            val partial = findFirstNode(root) { node ->
+                val t = node.text?.toString()?.lowercase().orEmpty()
+                val d = node.contentDescription?.toString()?.lowercase().orEmpty()
+                val id = node.viewIdResourceName?.lowercase().orEmpty()
+                val h = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString()?.lowercase().orEmpty() else ""
+                t.contains(needle) || d.contains(needle) || h.contains(needle) || id.endsWith(needle)
+            }
+            if (partial != null) return partial
         }
+        return null
     }
 
     fun captureVisibleItemTitles(maxItems: Int = 10): List<String> {
@@ -583,24 +613,27 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun typeText(text: String, targetHint: String? = null): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val roots = orderedWindowRoots()
+        if (roots.isEmpty()) return false
         val hintLower = targetHint?.trim()?.lowercase().orEmpty()
         val inputNode = if (hintLower.isNotEmpty()) {
-            findFirstNode(root) { node ->
-                val hintMatch = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    node.hintText?.toString()?.lowercase()?.contains(hintLower) == true
-                } else false
-                node.isEditable && (
-                    node.text?.toString()?.lowercase()?.contains(hintLower) == true ||
-                        node.contentDescription?.toString()?.lowercase()?.contains(hintLower) == true ||
-                        hintMatch ||
-                        node.viewIdResourceName?.lowercase()?.contains(hintLower) == true
-                    )
-            } ?: findFirstNode(root) { it.isEditable && it.isFocused }
-                ?: findFirstNode(root) { it.isEditable }
+            roots.firstNotNullOfOrNull { root ->
+                findFirstNode(root) { node ->
+                    val hintMatch = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        node.hintText?.toString()?.lowercase()?.contains(hintLower) == true
+                    } else false
+                    node.isEditable && (
+                        node.text?.toString()?.lowercase()?.contains(hintLower) == true ||
+                            node.contentDescription?.toString()?.lowercase()?.contains(hintLower) == true ||
+                            hintMatch ||
+                            node.viewIdResourceName?.lowercase()?.contains(hintLower) == true
+                        )
+                }
+            } ?: roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable && it.isFocused } }
+                ?: roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable } }
         } else {
-            findFirstNode(root) { it.isEditable && it.isFocused }
-                ?: findFirstNode(root) { it.isEditable }
+            roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable && it.isFocused } }
+                ?: roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable } }
         } ?: return false
 
         return setTextWithClipboardFallback(inputNode, text)
@@ -707,8 +740,9 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun copyFocusedText(): String? {
-        val root = rootInActiveWindow ?: return null
-        val focused = findFirstNode(root) { it.isFocused } ?: return null
+        val focused = orderedWindowRoots().firstNotNullOfOrNull { root ->
+            findFirstNode(root) { it.isFocused }
+        } ?: return null
         val copied = focused.text?.toString()?.takeIf { it.isNotBlank() }
         if (copied != null) {
             runCatching {
@@ -720,17 +754,17 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun pasteIntoFocused(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val target = findFirstNode(root) { it.isEditable && it.isFocused }
-            ?: findFirstNode(root) { it.isEditable }
+        val roots = orderedWindowRoots()
+        val target = roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable && it.isFocused } }
+            ?: roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable } }
             ?: return false
         return runCatching { target.performAction(AccessibilityNodeInfo.ACTION_PASTE) }.getOrDefault(false)
     }
 
     fun pressEnter(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val target = findFirstNode(root) { it.isEditable && it.isFocused }
-            ?: findFirstNode(root) { it.isEditable }
+        val roots = orderedWindowRoots()
+        val target = roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable && it.isFocused } }
+            ?: roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isEditable } }
         if (target != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val ok = runCatching {
                 target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -744,21 +778,20 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun scroll2D(direction: String): Boolean {
         val dir = direction.trim().lowercase()
-        val root = rootInActiveWindow
-        if (root != null) {
-            val scrollable = findFirstNode(root) { it.isScrollable }
-            if (scrollable != null) {
-                if (dir == "left" || dir == "right") {
-                    // Horizontal gesture works reliably across both ViewPager/HorizontalScrollView & Compose LazyRow
-                    if (swipeByDirection(dir)) return true
-                }
-                val action = when (dir) {
-                    "up", "back", "previous", "backward", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                    else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                }
-                val ok = runCatching { scrollable.performAction(action) }.getOrDefault(false)
-                if (ok) return true
+        val scrollable = orderedWindowRoots().firstNotNullOfOrNull { root ->
+            findFirstNode(root) { it.isScrollable }
+        }
+        if (scrollable != null) {
+            if (dir == "left" || dir == "right") {
+                // Horizontal gesture works reliably across both ViewPager/HorizontalScrollView & Compose LazyRow
+                if (swipeByDirection(dir)) return true
             }
+            val action = when (dir) {
+                "up", "back", "previous", "backward", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            }
+            val ok = runCatching { scrollable.performAction(action) }.getOrDefault(false)
+            if (ok) return true
         }
         return swipeDirection(dir)
     }
@@ -852,7 +885,8 @@ class JarvisAccessibilityService : AccessibilityService() {
             "While using the app", "Allow", "Not now", "Skip", "Later",
             "Close", "No thanks", "Cancel", "Dismiss", "Got it", "Accept"
         )
-        val root = rootInActiveWindow ?: return null
+        val roots = orderedWindowRoots()
+        if (roots.isEmpty()) return null
         val nodes = captureScreenNodes(maxNodes = 60)
         val hasDialogCue = nodes.size <= 26 || nodes.any {
             val t = it.text.lowercase()
@@ -861,10 +895,12 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
         if (!hasDialogCue) return null
         for (label in candidates) {
-            val hit = findFirstNode(root) { n ->
-                val t = n.text?.toString()?.trim().orEmpty()
-                val d = n.contentDescription?.toString()?.trim().orEmpty()
-                t.equals(label, ignoreCase = true) || d.equals(label, ignoreCase = true)
+            val hit = roots.firstNotNullOfOrNull { root ->
+                findFirstNode(root) { n ->
+                    val t = n.text?.toString()?.trim().orEmpty()
+                    val d = n.contentDescription?.toString()?.trim().orEmpty()
+                    t.equals(label, ignoreCase = true) || d.equals(label, ignoreCase = true)
+                }
             }
             if (hit != null && performClickWithFallback(hit)) {
                 return label
@@ -883,8 +919,9 @@ class JarvisAccessibilityService : AccessibilityService() {
             val nodes = captureScreenNodes(maxNodes = 15)
             if (nodes.isEmpty()) return true
         }
-        val root = rootInActiveWindow ?: return pkg.isNotBlank() && sensitivePkg.any { pkg.contains(it) }
-        val passwordNode = findFirstNode(root) { it.isPassword }
+        val roots = orderedWindowRoots()
+        if (roots.isEmpty()) return pkg.isNotBlank() && sensitivePkg.any { pkg.contains(it) }
+        val passwordNode = roots.firstNotNullOfOrNull { root -> findFirstNode(root) { it.isPassword } }
         return passwordNode != null && (pkg.contains("pay") || pkg.contains("bank") || pkg.contains("upi"))
     }
 

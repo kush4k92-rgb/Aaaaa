@@ -129,12 +129,7 @@ internal data class ProbeOutcome(
  *   and real multimodal base64 image payloads for Gemini, OpenAI-compatible, and Anthropic APIs.
  */
 class AiProviderClient(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .readTimeout(PROVIDER_TEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .writeTimeout(PROVIDER_TEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .callTimeout(PROVIDER_TEST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = defaultSafeHttpClient()
 ) {
     private data class CachedVerifyEntry(
         val timestampMs: Long,
@@ -206,15 +201,9 @@ class AiProviderClient(
 
     private fun isKnownFreeModel(provider: ProviderProfileEntity): Boolean {
         val id = provider.modelId.lowercase()
-        val isGeminiFreeTier = provider.protocol == "gemini" &&
-            (id.contains("flash") || id.contains("lite")) &&
-            !id.contains("image") &&
-            !id.contains("imagen") &&
-            !id.contains("veo")
         return provider.isFreeModel ||
             id.contains(":free") ||
             id.endsWith("-free") ||
-            isGeminiFreeTier ||
             isLoopbackBaseUrl(provider.baseUrl)
     }
 
@@ -439,10 +428,6 @@ class AiProviderClient(
         val id = modelId.lowercase()
         return id.contains(":free") ||
             id.endsWith("-free") ||
-            id.contains("gemini-2.5-flash") ||
-            id.contains("gemini-2.0-flash") ||
-            id.contains("gemini-1.5-flash") ||
-            id.contains("flash-lite") ||
             isLoopbackBaseUrl(baseUrl)
     }
 
@@ -1983,6 +1968,49 @@ Formatting rules (adapt cleanly to the user's question):
 - Code: fenced code blocks with language tags.
 - Always complete your answer fully without stopping mid-sentence.
 """
+
+        fun defaultSafeHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(PROVIDER_TEST_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(PROVIDER_TEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(PROVIDER_TEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .callTimeout(PROVIDER_TEST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .addInterceptor { chain ->
+                var req = chain.request()
+                var resp = chain.proceed(req)
+                var hops = 0
+                while (resp.isRedirect && hops < 5) {
+                    val location = resp.header("Location") ?: break
+                    val nextUrl = req.url.resolve(location) ?: break
+                    val nextReq = buildRedirectRequestStrippingSecrets(req, nextUrl)
+                    resp.close()
+                    req = nextReq
+                    resp = chain.proceed(req)
+                    hops++
+                }
+                resp
+            }
+            .build()
+
+        internal fun buildRedirectRequestStrippingSecrets(
+            original: Request,
+            nextUrl: okhttp3.HttpUrl
+        ): Request {
+            val crossHost = !original.url.host.equals(nextUrl.host, ignoreCase = true)
+            val safeUrl = if (crossHost && nextUrl.queryParameter("key") != null) {
+                nextUrl.newBuilder().removeAllQueryParameters("key").build()
+            } else {
+                nextUrl
+            }
+            val builder = original.newBuilder().url(safeUrl)
+            if (crossHost) {
+                builder.removeHeader("Authorization")
+                builder.removeHeader("x-api-key")
+                builder.removeHeader("x-goog-api-key")
+                builder.removeHeader("xi-api-key")
+            }
+            return builder.build()
+        }
 
         fun normalizeModelIdStatic(raw: String, protocol: String = "gemini"): String {
             var clean = raw.trim().trimStart('/')

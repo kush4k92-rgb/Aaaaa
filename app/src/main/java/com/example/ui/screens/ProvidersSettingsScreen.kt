@@ -835,7 +835,7 @@ fun ProvidersSettingsScreen(
                     baseUrl,
                     effectiveProto,
                     cleanModel,
-                    cleanModel.contains("flash", ignoreCase = true) || cleanModel.contains(":free", ignoreCase = true),
+                    cleanModel.contains(":free", ignoreCase = true) || cleanModel.endsWith("-free", ignoreCase = true),
                     apiKey,
                     providers.isEmpty() || isCurrentPrimary
                 )
