@@ -425,6 +425,87 @@ fun VoiceSettingsScreen(
                 }
             }
 
+            // Card 2b: Response Speed Target (1s–15s safe tuning slider)
+            JarvisCard(modifier = Modifier.fillMaxWidth().testTag("response_speed_card")) {
+                val targetSec = settings.responseTimeLimitSec.coerceIn(1, 15)
+                var sliderSec by remember(targetSec) { mutableIntStateOf(targetSec) }
+                val badgeText = remember(sliderSec) {
+                    when (sliderSec) {
+                        in 1..2 -> "${sliderSec}s • Instant"
+                        in 3..5 -> "${sliderSec}s • Fast"
+                        in 6..10 -> "${sliderSec}s • Balanced"
+                        else -> "${sliderSec}s • Detailed"
+                    }
+                }
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Response Time Target",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(colors.accent.copy(alpha = 0.16f))
+                                .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .testTag("response_speed_badge")
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accent,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Slider(
+                        value = sliderSec.toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = kotlin.math.round(raw).toInt().coerceIn(1, 15)
+                            if (snapped != sliderSec) {
+                                sliderSec = snapped
+                            }
+                        },
+                        onValueChangeFinished = {
+                            onUpdate { it.copy(responseTimeLimitSec = sliderSec.coerceIn(1, 15)) }
+                        },
+                        valueRange = 1f..15f,
+                        steps = 13,
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accent,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = colors.border,
+                            activeTickColor = colors.background.copy(alpha = 0.45f),
+                            inactiveTickColor = colors.textSecondary.copy(alpha = 0.25f)
+                        ),
+                        modifier = Modifier.testTag("response_speed_slider")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        listOf("1s", "5s", "10s", "15s").forEach { label ->
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
             // Card 3: AI Voices (Slim single-line rows + circular cyan Play/Stop button)
             JarvisCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -657,17 +738,20 @@ fun VoiceSettingsScreen(
 }
 
 private fun formatConciseVoiceLabel(raw: String): String {
-    val withoutPrefix = raw
-        .substringAfter("•", missingDelimiterValue = raw)
-        .trim()
-    val parenStart = withoutPrefix.indexOf('(')
-    val parenEnd = withoutPrefix.indexOf(')')
+    val clean = raw.trim()
+    val withoutVendorPrefix = if (clean.startsWith("Gemini Voice", true) || clean.startsWith("Provider Voice", true)) {
+        clean.substringAfter("•", missingDelimiterValue = clean).trim()
+    } else {
+        clean
+    }
+    val parenStart = withoutVendorPrefix.indexOf('(')
+    val parenEnd = withoutVendorPrefix.indexOf(')')
     return if (parenStart > 0 && parenEnd > parenStart) {
-        val name = withoutPrefix.substring(0, parenStart).trim()
-        val tone = withoutPrefix.substring(parenStart + 1, parenEnd).trim()
+        val name = withoutVendorPrefix.substring(0, parenStart).trim()
+        val tone = withoutVendorPrefix.substring(parenStart + 1, parenEnd).trim()
         "$name • $tone"
     } else {
-        withoutPrefix
+        withoutVendorPrefix
     }
 }
 

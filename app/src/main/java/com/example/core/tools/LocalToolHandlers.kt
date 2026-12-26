@@ -129,19 +129,23 @@ object LocalToolHandlers {
                 id = "device.volume",
                 name = "Device Volume",
                 category = "Device",
-                description = "Adjusts or inspects Android media volume via AudioManager.",
+                description = "Adjusts or inspects Android media, ring, alarm, or call volume via AudioManager.",
                 effect = ToolEffect.LOCAL_MUTATION,
-                params = listOf(ToolParamSpec("action", "string", true, "up, down, mute, or 0..100"))
+                params = listOf(
+                    ToolParamSpec("action", "string", true, "up, down, mute, or 0..100"),
+                    ToolParamSpec("stream", "string", false, "media, ring, alarm, or call")
+                )
             )
             override suspend fun execute(args: Map<String, String>): ToolResult {
                 val action = args["action"].orEmpty().trim().lowercase()
+                val stream = args["stream"].orEmpty().ifBlank { "media" }
                 val pct = action.removeSuffix("%").toIntOrNull()
                 val outcome = when {
-                    pct != null -> deviceController.setMediaVolumePercent(pct)
-                    action == "up" -> deviceController.adjustVolume(VolumeDirection.UP)
-                    action == "down" -> deviceController.adjustVolume(VolumeDirection.DOWN)
-                    action == "mute" -> deviceController.adjustVolume(VolumeDirection.MUTE)
-                    else -> return ToolResult(spec.id, true, ExecutionStatus.COMPLETED, "Current media volume: ${deviceController.getMediaVolumePercent()}%")
+                    pct != null -> deviceController.setStreamVolumePercent(stream, pct)
+                    action == "up" -> deviceController.adjustStreamVolume(stream, VolumeDirection.UP)
+                    action == "down" -> deviceController.adjustStreamVolume(stream, VolumeDirection.DOWN)
+                    action == "mute" -> deviceController.adjustStreamVolume(stream, VolumeDirection.MUTE)
+                    else -> return ToolResult(spec.id, true, ExecutionStatus.COMPLETED, "Current $stream volume: ${deviceController.getStreamVolumePercent(stream)}%")
                 }
                 return ToolResult(
                     spec.id,
@@ -242,9 +246,9 @@ object LocalToolHandlers {
                 id = "device.settings_panel",
                 name = "System Settings Panel",
                 category = "Device",
-                description = "Hands off to Android Wi-Fi, Bluetooth, DND, Display, or Sound settings panels.",
+                description = "Hands off to Android Wi-Fi, Data, Hotspot, Bluetooth, DND, Battery, Location, Display, or Sound settings panels.",
                 effect = ToolEffect.EXTERNAL_HANDOFF,
-                params = listOf(ToolParamSpec("target", "string", true, "wifi, bluetooth, dnd, display, sound"))
+                params = listOf(ToolParamSpec("target", "string", true, "wifi, data, hotspot, airplane, battery, location, bluetooth, dnd, display, sound"))
             )
             override suspend fun execute(args: Map<String, String>): ToolResult {
                 val target = args["target"].orEmpty().ifBlank { "all" }
@@ -328,15 +332,15 @@ object LocalToolHandlers {
                 id = "ui.scroll",
                 name = "Scroll Screen",
                 category = "Automation",
-                description = "Scrolls the active scrollable container up or down.",
+                description = "Scrolls the active scrollable container up, down, left, or right.",
                 effect = ToolEffect.DEVICE_DISPATCH,
-                params = listOf(ToolParamSpec("direction", "string", false, "up or down"))
+                params = listOf(ToolParamSpec("direction", "string", false, "up, down, left, or right"))
             )
             override suspend fun execute(args: Map<String, String>): ToolResult {
                 val a11y = com.example.service.JarvisAccessibilityService.instance
                     ?: return ToolResult(spec.id, false, ExecutionStatus.BLOCKED, "Accessibility Service is disabled.")
                 val dir = args["direction"].orEmpty().ifBlank { "down" }
-                val ok = a11y.scroll(dir)
+                val ok = a11y.scroll2D(dir)
                 return ToolResult(spec.id, ok, if (ok) ExecutionStatus.COMPLETED else ExecutionStatus.ERROR, if (ok) "Scrolled $dir." else "No scrollable view found.")
             }
         },
@@ -345,9 +349,9 @@ object LocalToolHandlers {
                 id = "ui.global_action",
                 name = "Global Navigation Action",
                 category = "Automation",
-                description = "Triggers Back, Home, Recents, Notifications, or Quick Settings via AccessibilityService.",
+                description = "Triggers Back, Home, Recents, Notifications, Quick Settings, Screenshot, or Split Screen via AccessibilityService.",
                 effect = ToolEffect.DEVICE_DISPATCH,
-                params = listOf(ToolParamSpec("action", "string", true, "back, home, recents, notifications, quick_settings"))
+                params = listOf(ToolParamSpec("action", "string", true, "back, home, recents, notifications, quick_settings, screenshot, split_screen"))
             )
             override suspend fun execute(args: Map<String, String>): ToolResult {
                 val a11y = com.example.service.JarvisAccessibilityService.instance

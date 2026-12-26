@@ -152,7 +152,13 @@ class NativeSpeechToSpeechPipeline(
                                         speechEndDetectionMs = vad.lastCommitSilenceMs
                                     )
                                     activeLatencyTurnId = turnId
-                                    scheduleSlowResponseHint(scope, mySessionGen, turnGenerationId.get(), config.providerLabel)
+                                    scheduleSlowResponseHint(
+                                        scope = scope,
+                                        expectedSessionGen = mySessionGen,
+                                        expectedTurnGen = turnGenerationId.get(),
+                                        providerLabel = config.providerLabel,
+                                        targetSec = config.responseTimeLimitSec
+                                    )
                                 }
                             }
                             if (micErr != null) {
@@ -257,9 +263,30 @@ class NativeSpeechToSpeechPipeline(
                         slowResponseHintJob?.cancel()
                         onStageHint(null)
                         activeLatencyTurnId = 0L
+                        val expectedGen = turnGenerationId.get()
                         if (audioEngine?.playing != true) {
                             assistantSpeaking.set(false)
                             onStateChanged(VoiceSessionState.LISTENING)
+                        } else {
+                            // Ensure Turn 2 capture unlocks even if the final audio drain callback races TurnComplete
+                            scope.launch(Dispatchers.IO) {
+                                val start = System.currentTimeMillis()
+                                while (active.get() &&
+                                    sessionGenerationId.get() == mySessionGen &&
+                                    turnGenerationId.get() == expectedGen &&
+                                    audioEngine.playing &&
+                                    (System.currentTimeMillis() - start) < 3_500L
+                                ) {
+                                    delay(30L)
+                                }
+                                if (active.get() &&
+                                    sessionGenerationId.get() == mySessionGen &&
+                                    turnGenerationId.get() == expectedGen &&
+                                    assistantSpeaking.getAndSet(false)
+                                ) {
+                                    onStateChanged(VoiceSessionState.LISTENING)
+                                }
+                            }
                         }
                     }
                     is TransportEvent.Error -> {
@@ -287,17 +314,19 @@ class NativeSpeechToSpeechPipeline(
         scope: CoroutineScope,
         expectedSessionGen: Long,
         expectedTurnGen: Long,
-        providerLabel: String
+        @Suppress("UNUSED_PARAMETER") providerLabel: String,
+        targetSec: Int = 3
     ) {
         slowResponseHintJob?.cancel()
+        val hintDelayMs = targetSec.coerceIn(1, 15) * 1000L
         slowResponseHintJob = scope.launch(Dispatchers.IO) {
-            delay(5_000L)
+            delay(hintDelayMs)
             if (active.get() &&
                 sessionGenerationId.get() == expectedSessionGen &&
                 turnGenerationId.get() == expectedTurnGen &&
                 !assistantSpeaking.get()
             ) {
-                onStageHint("Waiting on $providerLabel (Live Voice)...")
+                onStageHint("Generating...")
             }
         }
     }

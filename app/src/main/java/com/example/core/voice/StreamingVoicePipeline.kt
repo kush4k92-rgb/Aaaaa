@@ -39,9 +39,9 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class SentenceChunker(
     private val minClauseChars: Int = 12,
-    private val firstPhraseMinChars: Int = 25,
-    private val firstPhraseMaxChars: Int = 50,
-    private val firstFlushTimeoutMs: Long = 300L
+    private val firstPhraseMinChars: Int = 20,
+    private val firstPhraseMaxChars: Int = 40,
+    private val firstFlushTimeoutMs: Long = 250L
 ) {
     private val buffer = StringBuilder()
     private var firstTokenAtMs: Long = 0L
@@ -216,7 +216,8 @@ class StreamingVoicePipeline(
     private val historyProvider: () -> List<Pair<String, String>> = { emptyList() },
     private val fastToolActionHandler: (suspend (NluIntent) -> String?)? = null,
     private val brainOverride: (suspend (userText: String, onToken: (String) -> Unit) -> SlotResult<String>)? = null,
-    private val ttsDispatcherOverride: (suspend (sentence: String, slot: ResolvedModelSlot) -> SlotResult<SynthesizedAudio>)? = null
+    private val ttsDispatcherOverride: (suspend (sentence: String, slot: ResolvedModelSlot) -> SlotResult<SynthesizedAudio>)? = null,
+    private val responseTimeLimitSecProvider: () -> Int = { 3 }
 ) {
     private sealed interface CapturedTurnInput {
         data class WavTurn(val wavBytes: ByteArray, val endpointDelayMs: Long, val turnId: Long) : CapturedTurnInput
@@ -246,12 +247,29 @@ class StreamingVoicePipeline(
     private var activeSttSlot: ResolvedModelSlot? = null
     private var activeBrainSlot: ResolvedModelSlot? = null
     private var activeTtsSlot: ResolvedModelSlot? = null
-    private var activeVoiceName: String = ""
-    private var activeLanguageTag: String = ""
-    private var activeSystemPrompt: String = ""
+    @Volatile private var activeVoiceName: String = ""
+    @Volatile private var activeLanguageTag: String = ""
+    @Volatile private var activeSystemPrompt: String = ""
+    @Volatile private var runtimeSpeedTargetSec: Int? = null
 
     val isActive: Boolean get() = active.get()
     internal val currentTurnGeneration: Long get() = turnGenerationId.get()
+
+    fun applyResponseSpeedTarget(targetSec: Int) {
+        val clamped = targetSec.coerceIn(1, 15)
+        runtimeSpeedTargetSec = clamped
+        vad.applyResponseSpeedTarget(clamped)
+    }
+
+    private fun effectiveSpeedTargetSec(): Int =
+        (runtimeSpeedTargetSec ?: responseTimeLimitSecProvider()).coerceIn(1, 15)
+
+    private fun clientWithSafeTimeout(userText: String = ""): OkHttpClient {
+        val targetSec = effectiveSpeedTargetSec()
+        val isLongStory = com.example.core.voice.adapters.isLongStoryOrDetailedQuery(userText)
+        val timeoutMs = if (isLongStory) maxOf(targetSec * 1000L, 45_000L) else maxOf(targetSec, 6) * 1000L
+        return httpClient.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
+    }
 
     fun start(
         sttSlot: ResolvedModelSlot,
@@ -594,7 +612,18 @@ class StreamingVoicePipeline(
                     stop()
                     return@launch
                 }
-                if (active.get() && !isSpeaking.get()) {
+                if (active.get() && turnGenerationId.get() == thisTurnGen) {
+                    // Guard Turn 2: wait briefly for final PCM drain if still playing, then always return to LISTENING
+                    val waitStart = System.currentTimeMillis()
+                    while (active.get() &&
+                        sessionGenerationId.get() == mySessionGen &&
+                        turnGenerationId.get() == thisTurnGen &&
+                        audioEngine.playing &&
+                        (System.currentTimeMillis() - waitStart) < 4_000L
+                    ) {
+                        delay(30L)
+                    }
+                    isSpeaking.set(false)
                     onStateChanged(VoiceSessionState.LISTENING)
                 }
             }
@@ -651,13 +680,14 @@ class StreamingVoicePipeline(
         scope: CoroutineScope,
         expectedSessionGen: Long,
         expectedTurnGen: Long,
-        stageLabel: String
+        @Suppress("UNUSED_PARAMETER") stageLabel: String
     ) {
         slowHintJob?.cancel()
+        val hintDelayMs = effectiveSpeedTargetSec() * 1000L
         slowHintJob = scope.launch(Dispatchers.IO) {
-            delay(5_000L)
+            delay(hintDelayMs)
             if (active.get() && sessionGenerationId.get() == expectedSessionGen && turnGenerationId.get() == expectedTurnGen) {
-                onStageHint("Waiting on $stageLabel...")
+                onStageHint("Generating...")
             }
         }
     }
@@ -866,7 +896,7 @@ class StreamingVoicePipeline(
             is SlotResult.Success -> reqRes.value
         }
 
-        val call = httpClient.newCall(req)
+        val call = clientWithSafeTimeout(sentence).newCall(req)
         inflightCalls.add(call)
         try {
             call.execute().use { r ->
@@ -1078,7 +1108,7 @@ class StreamingVoicePipeline(
             is SlotResult.Success -> reqRes.value
         }
 
-        val call = httpClient.newCall(req)
+        val call = clientWithSafeTimeout().newCall(req)
         inflightCalls.add(call)
         try {
             call.execute().use { r ->
@@ -1119,14 +1149,22 @@ class StreamingVoicePipeline(
         onToken: (String) -> Unit
     ): SlotResult<String> = withContext(Dispatchers.IO) {
         val adapter = VoiceProviderAdapterRegistry.resolve(slot.provider)
+        val targetSec = effectiveSpeedTargetSec()
+        val isLongStory = com.example.core.voice.adapters.isLongStoryOrDetailedQuery(userText)
+        val effectivePrompt = if (!isLongStory && targetSec <= 5) {
+            val budgetWords = if (targetSec <= 2) 15 else 30
+            "$systemPrompt\n[Speed target ${targetSec}s: Reply naturally in <= $budgetWords words unless asked for details.]"
+        } else {
+            systemPrompt
+        }
         val reqRes = adapter.buildChatStreamRequest(
             baseUrl = slot.provider.baseUrl,
             modelId = slot.modelId,
             apiKey = slot.apiKey,
-            systemPrompt = systemPrompt,
+            systemPrompt = effectivePrompt,
             userText = userText,
             history = history,
-            maxTokens = 2048,
+            maxTokens = if (!isLongStory && targetSec <= 2) 256 else 2048,
             preferLowLatency = true
         )
         val req = when (reqRes) {
@@ -1134,7 +1172,7 @@ class StreamingVoicePipeline(
             is SlotResult.Success -> reqRes.value
         }
 
-        val call = httpClient.newCall(req)
+        val call = clientWithSafeTimeout(userText).newCall(req)
         inflightCalls.add(call)
         try {
             call.execute().use { r ->
@@ -1225,7 +1263,7 @@ class StreamingVoicePipeline(
             is SlotResult.Success -> reqRes.value
         }
 
-        val call = httpClient.newCall(req)
+        val call = clientWithSafeTimeout(text).newCall(req)
         inflightCalls.add(call)
         try {
             call.execute().use { r ->

@@ -165,6 +165,32 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+                val activeVoiceProv = list.firstOrNull { it.id == s.liveVoiceSlot.providerId && it.isEnabled }
+                    ?: list.firstOrNull { it.id == s.ttsSlot.providerId && it.isEnabled }
+                    ?: active
+                speechController.setResponseTimeLimitSec(s.responseTimeLimitSec)
+                speechController.syncAvailableVoicesForProvider(activeVoiceProv)
+                if (activeVoiceProv != null && s.selectedVoiceId.isNotBlank()) {
+                    val migratedVoice = com.example.core.voice.VoiceSanitizer.migrateVoiceForProtocol(
+                        protocol = activeVoiceProv.protocol,
+                        rawVoice = s.selectedVoiceId,
+                        forRealtime = false,
+                        fallbackModel = s.ttsSlot.modelId.ifBlank { activeVoiceProv.modelId }
+                    )
+                    if (!migratedVoice.equals(s.selectedVoiceId.removePrefix("api_").trim(), ignoreCase = false) ||
+                        s.selectedVoiceId.startsWith("api_")
+                    ) {
+                        val migratedGender = speechController.availableVoices.value
+                            .firstOrNull { it.id.equals(migratedVoice, ignoreCase = true) }
+                            ?.gender ?: s.voiceGender
+                        settingsStore.update { cur ->
+                            cur.copy(
+                                selectedVoiceId = migratedVoice,
+                                voiceGender = migratedGender
+                            ).withVoiceIdForProvider(activeVoiceProv.id, migratedVoice)
+                        }
+                    }
+                }
                 val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
                 val directVoiceModel = active?.let {
                     resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
@@ -187,8 +213,49 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun updateSettings(block: (JarvisSettings) -> JarvisSettings) {
         viewModelScope.launch(crashGuard) {
+            val prev = settings.value
             settingsStore.update(block)
             val updated = settings.value
+            if (updated.responseTimeLimitSec != prev.responseTimeLimitSec) {
+                speechController.setResponseTimeLimitSec(updated.responseTimeLimitSec)
+            }
+            if (updated.selectedVoiceId != prev.selectedVoiceId && updated.selectedVoiceId.isNotBlank()) {
+                val activeList = dao.getAllProvidersOnce()
+                val liveProv = activeList.firstOrNull { it.id == updated.liveVoiceSlot.providerId }
+                    ?: activeList.firstOrNull { it.isDefault }
+                val ttsProv = activeList.firstOrNull { it.id == updated.ttsSlot.providerId }
+                    ?: activeList.firstOrNull { it.isDefault }
+                val newSelected = updated.selectedVoiceId.trim()
+                settingsStore.update { cur ->
+                    var next = cur
+                    if (liveProv != null) {
+                        val migratedLive = com.example.core.voice.VoiceSanitizer.migrateVoiceForProtocol(
+                            liveProv.protocol, newSelected, forRealtime = true, fallbackModel = cur.liveVoiceSlot.modelId
+                        )
+                        next = next.withVoiceIdForProvider(liveProv.id, migratedLive)
+                        if (cur.liveVoiceSlot.isConfigured) {
+                            next = next.withLockedSlot(
+                                com.example.core.voice.VoiceSlotType.LIVE_VOICE,
+                                cur.liveVoiceSlot.copy(voiceId = migratedLive)
+                            )
+                        }
+                    }
+                    if (ttsProv != null) {
+                        val migratedTts = com.example.core.voice.VoiceSanitizer.migrateVoiceForProtocol(
+                            ttsProv.protocol, newSelected, forRealtime = false, fallbackModel = cur.ttsSlot.modelId
+                        )
+                        next = next.withVoiceIdForProvider(ttsProv.id, migratedTts)
+                        if (cur.ttsSlot.isConfigured) {
+                            next = next.withLockedSlot(
+                                com.example.core.voice.VoiceSlotType.TTS,
+                                cur.ttsSlot.copy(voiceId = migratedTts)
+                            )
+                        }
+                    }
+                    next
+                }
+                speechController.onSelectedVoiceChanged(newSelected)
+            }
             BackupWorker.schedulePeriodic(app, updated.autoBackupEnabled)
         }
     }
@@ -1059,12 +1126,27 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val apiKey = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias) else null
+        val speechLang = com.example.data.prefs.SpeechLanguage.fromName(s.speechLanguage)
+        val deviceLang = java.util.Locale.getDefault().language.lowercase()
+        val isIndic = speechLang == com.example.data.prefs.SpeechLanguage.HINDI ||
+            speechLang == com.example.data.prefs.SpeechLanguage.HINGLISH ||
+            speechLang == com.example.data.prefs.SpeechLanguage.BHOJPURI ||
+            speechLang == com.example.data.prefs.SpeechLanguage.MARATHI ||
+            (speechLang == com.example.data.prefs.SpeechLanguage.AUTO && (deviceLang == "hi" || deviceLang == "mr"))
+        val sampleText = if (isIndic) {
+            "नमस्ते, मैं जार्विस 2.0 हूँ। मेरी आवाज़ और गति तैयार है।"
+        } else {
+            "Hello, I am JARVIS 2.0. My voice and speed are ready."
+        }
+        val langTag = speechLang.localeTag.ifBlank { if (isIndic) "hi-IN" else "en-US" }
         speechController.speak(
-            text = "JARVIS 2.0 voice check. System ready.",
+            text = sampleText,
             voiceId = voice.id,
             rate = s.speechRate,
             activeProvider = prov.copy(modelId = ttsSlot.modelId),
-            apiKey = apiKey
+            apiKey = apiKey,
+            languageTag = langTag,
+            usePreviewCache = true
         )
     }
 

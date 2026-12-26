@@ -16,6 +16,14 @@ sealed class NluIntent {
     data class ToggleTorch(val enable: Boolean) : NluIntent()
     data class AdjustVolume(val direction: VolumeDirection) : NluIntent()
     data class SetVolumePercent(val percent: Int) : NluIntent()
+    data class SetStreamVolume(val stream: String, val direction: VolumeDirection? = null, val percent: Int? = null) : NluIntent()
+    data class SetRingerMode(val mode: String) : NluIntent()
+    data class ToggleSpeakerphone(val enable: Boolean) : NluIntent()
+    data class SetAlarm(val hour: Int, val minute: Int, val label: String = "") : NluIntent()
+    data class SetTimer(val seconds: Int, val label: String = "") : NluIntent()
+    data class DeviceStatusQuery(val target: String) : NluIntent()
+    data class NotificationControl(val action: String, val target: String = "", val replyText: String = "") : NluIntent()
+    data class AccessibilityControl(val action: String) : NluIntent()
     data class OpenSystemSetting(val target: String) : NluIntent()
     data class MediaControl(val action: MediaAction) : NluIntent()
     data class GlobalNav(val action: GlobalNavAction) : NluIntent()
@@ -421,6 +429,9 @@ object MultilingualNlu {
             }
         }
 
+        // 3b. Explicit local device telemetry queries (battery %, free storage, network connectivity)
+        parseDeviceStatusQuery(lower)?.let { return it }
+
         // 4. Question check (questions like "kya youtube kholu?" or "should I open youtube?" do not auto-launch)
         if (questionPatterns.any { it.containsMatchIn(text) } && !looksLikePureMath(text)) {
             return NluIntent.QuestionOnly(text, detectLanguage(text))
@@ -451,6 +462,16 @@ object MultilingualNlu {
             return NluIntent.GlobalNav(nav)
         }
 
+        // 5d. Accessibility Screenshot & Split-Screen
+        parseAccessibilityControl(lower)?.let { return it }
+
+        // 5e. Notifications Read / Clear / Reply
+        parseNotificationControl(text, lower)?.let { return it }
+
+        // 5f. Alarm & Timer intents
+        parseAlarmIntent(lower)?.let { return it }
+        parseTimerIntent(lower)?.let { return it }
+
         // 6. Flashlight / Torch
         if (lower.contains("torch on") || lower.contains("flashlight on") || lower.contains("light chalu") || lower.contains("flash on") || lower.contains("torch chalu")) {
             return NluIntent.ToggleTorch(true)
@@ -459,7 +480,12 @@ object MultilingualNlu {
             return NluIntent.ToggleTorch(false)
         }
 
-        // 7. Volume controls (explicit percent first, then relative adjustments)
+        // 6b. Ringer Mode & Speakerphone
+        parseRingerMode(lower)?.let { return it }
+        parseSpeakerphone(lower)?.let { return it }
+
+        // 7. Stream-Specific Volume Controls (alarm/ring/call) then default media volume
+        parseStreamVolume(lower)?.let { return it }
         Regex("(?:volume|awaz|sound)\\s*(?:to|ko|at)?\\s*(\\d{1,3})\\s*(?:%|percent|प्रतिशत)", RegexOption.IGNORE_CASE)
             .find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
                 return NluIntent.SetVolumePercent(pct.coerceIn(0, 100))
@@ -477,6 +503,11 @@ object MultilingualNlu {
         // 8. System Settings Panels
         when {
             lower.contains("wifi setting") || lower.contains("open wifi") || lower.contains("wifi kholo") -> return NluIntent.OpenSystemSetting("wifi")
+            lower.contains("mobile data setting") || lower.contains("data setting") || lower.contains("internet setting") -> return NluIntent.OpenSystemSetting("data")
+            lower.contains("hotspot setting") || lower.contains("open hotspot") || lower.contains("hotspot kholo") -> return NluIntent.OpenSystemSetting("hotspot")
+            lower.contains("airplane mode") || lower.contains("flight mode") -> return NluIntent.OpenSystemSetting("airplane")
+            lower.contains("battery setting") || lower.contains("battery saver") -> return NluIntent.OpenSystemSetting("battery")
+            lower.contains("location setting") || lower.contains("gps setting") -> return NluIntent.OpenSystemSetting("location")
             lower.contains("bluetooth setting") || lower.contains("open bluetooth") || lower.contains("bluetooth kholo") -> return NluIntent.OpenSystemSetting("bluetooth")
             lower.contains("dnd setting") || lower.contains("do not disturb") -> return NluIntent.OpenSystemSetting("dnd")
             lower.contains("display setting") || lower.contains("brightness setting") -> return NluIntent.OpenSystemSetting("display")
@@ -794,6 +825,131 @@ object MultilingualNlu {
             if (q.isNotBlank()) return q
         }
         return null
+    }
+
+    private fun parseDeviceStatusQuery(lower: String): NluIntent.DeviceStatusQuery? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        return when {
+            Regex("\\b(battery\\s+(?:percentage|percent|level|status|kitni|kitna)|check\\s+battery|battery\\s+kitni\\s+hai)\\b").containsMatchIn(clean) ->
+                NluIntent.DeviceStatusQuery("battery")
+            Regex("\\b(check\\s+storage|free\\s+storage|storage\\s+(?:kitna|kitni|baki|bacha|status)|free\\s+ram)\\b").containsMatchIn(clean) ->
+                NluIntent.DeviceStatusQuery("storage")
+            Regex("\\b(wifi\\s+connected\\s+hai|check\\s+wifi|network\\s+status|internet\\s+connected\\s+hai)\\b").containsMatchIn(clean) ->
+                NluIntent.DeviceStatusQuery("network")
+            else -> null
+        }
+    }
+
+    private fun parseAccessibilityControl(lower: String): NluIntent.AccessibilityControl? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        return when {
+            clean in setOf("screenshot", "take screenshot", "take a screenshot", "screenshot lo", "screenshot le lo", "स्क्रीनशॉट लो") ->
+                NluIntent.AccessibilityControl("screenshot")
+            clean in setOf("split screen", "toggle split screen", "split screen kholo", "split screen on") ->
+                NluIntent.AccessibilityControl("split_screen")
+            else -> null
+        }
+    }
+
+    private fun parseNotificationControl(rawText: String, lower: String): NluIntent.NotificationControl? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        if (clean.contains("read notification") || clean.contains("notifications padho") ||
+            clean.contains("notification padho") || clean.contains("check notifications")
+        ) {
+            return NluIntent.NotificationControl("read")
+        }
+        if (clean.contains("clear notification") || clean.contains("clear all notifications") ||
+            clean.contains("dismiss notifications") || clean.contains("notification hatao") ||
+            clean.contains("notifications saaf karo")
+        ) {
+            return NluIntent.NotificationControl("clear")
+        }
+        val replyMatch = Regex(
+            "^reply\\s+(?:to\\s+(.+?)\\s+)?(?:notification\\s+)?(?:saying|with|:)\\s*(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(rawText.trim())
+        if (replyMatch != null) {
+            val target = replyMatch.groupValues[1].trim()
+            val reply = replyMatch.groupValues[2].trim()
+            if (reply.isNotEmpty()) {
+                return NluIntent.NotificationControl("reply", target = target, replyText = reply)
+            }
+        }
+        return null
+    }
+
+    private fun parseRingerMode(lower: String): NluIntent.SetRingerMode? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        return when {
+            clean.contains("silent mode") || clean.contains("phone silent") || clean.contains("mute ringer") || clean == "silent karo" ->
+                NluIntent.SetRingerMode("silent")
+            clean.contains("vibrate mode") || clean.contains("phone vibrate") || clean.contains("vibration mode") ->
+                NluIntent.SetRingerMode("vibrate")
+            clean.contains("normal ring") || clean.contains("ring mode") || clean.contains("ringer on") || clean.contains("unmute ringer") ->
+                NluIntent.SetRingerMode("normal")
+            else -> null
+        }
+    }
+
+    private fun parseSpeakerphone(lower: String): NluIntent.ToggleSpeakerphone? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        return when {
+            clean.contains("speakerphone on") || clean.contains("speaker on") || clean.contains("speaker chalu") ->
+                NluIntent.ToggleSpeakerphone(true)
+            clean.contains("speakerphone off") || clean.contains("speaker off") || clean.contains("speaker band") ->
+                NluIntent.ToggleSpeakerphone(false)
+            else -> null
+        }
+    }
+
+    private fun parseStreamVolume(lower: String): NluIntent.SetStreamVolume? {
+        val stream = when {
+            lower.contains("alarm volume") || lower.contains("alarm ki awaz") -> "alarm"
+            lower.contains("ring volume") || lower.contains("ringtone volume") || lower.contains("ringer volume") -> "ring"
+            lower.contains("call volume") -> "call"
+            else -> return null
+        }
+        val pct = Regex("(\\d{1,3})\\s*(?:%|percent)?").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (pct != null && (lower.contains("%") || lower.contains("percent") || lower.contains("to ") || lower.contains("at "))) {
+            return NluIntent.SetStreamVolume(stream, percent = pct.coerceIn(0, 100))
+        }
+        val dir = when {
+            lower.contains("up") || lower.contains("badhao") || lower.contains("increase") -> VolumeDirection.UP
+            lower.contains("down") || lower.contains("kam") || lower.contains("decrease") -> VolumeDirection.DOWN
+            lower.contains("mute") || lower.contains("band") -> VolumeDirection.MUTE
+            else -> null
+        }
+        return dir?.let { NluIntent.SetStreamVolume(stream, direction = it) }
+    }
+
+    private fun parseAlarmIntent(lower: String): NluIntent.SetAlarm? {
+        if (!lower.contains("alarm") && !lower.contains("अलार्म")) return null
+        val match = Regex("(?:for|at|par|pe)?\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm|baje|बजे)?", RegexOption.IGNORE_CASE).find(lower)
+            ?: return null
+        var hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
+        val amPm = match.groupValues[3].lowercase(Locale.ROOT)
+        if (amPm == "pm" && hour in 1..11) hour += 12
+        else if (amPm == "am" && hour == 12) hour = 0
+        else if ((amPm == "baje" || amPm.isEmpty()) && (lower.contains("sham") || lower.contains("raat") || lower.contains("evening"))) {
+            if (hour in 1..11) hour += 12
+        }
+        if (hour !in 0..23) return null
+        return NluIntent.SetAlarm(hour, minute)
+    }
+
+    private fun parseTimerIntent(lower: String): NluIntent.SetTimer? {
+        if (!lower.contains("timer") && !lower.contains("टाइमर")) return null
+        val match = Regex("(\\d+)\\s*(sec|second|seconds|min|minute|minutes|hr|hour|hours|घंटा|मिनट|सेकंड)", RegexOption.IGNORE_CASE).find(lower)
+            ?: return null
+        val value = match.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: return null
+        val unit = match.groupValues[2].lowercase(Locale.ROOT)
+        val seconds = when {
+            unit.startsWith("hr") || unit.startsWith("hour") || unit.contains("घंटा") -> value * 3600
+            unit.startsWith("min") || unit.contains("मिनट") -> value * 60
+            else -> value
+        }
+        return NluIntent.SetTimer(seconds)
     }
 
     private fun looksLikePureMath(text: String): Boolean {

@@ -447,7 +447,7 @@ class MasterPrdCascadeAndHardeningTest {
         // Cross-vendor voice IDs must sanitize cleanly rather than triggering WS 1007
         assertEquals("Kore", VoiceSanitizer.sanitizeForProtocol("gemini", "nova"))
         assertEquals("Aoede", VoiceSanitizer.sanitizeForProtocol("gemini", "aoede"))
-        assertEquals("nova", VoiceSanitizer.sanitizeForProtocol("openai_compat", "Kore", forRealtime = true))
+        assertEquals("alloy", VoiceSanitizer.sanitizeForProtocol("openai_compat", "Kore", forRealtime = true))
         assertEquals("21m00Tcm4TlvDq8ikWAM", VoiceSanitizer.sanitizeForProtocol("elevenlabs", "alloy"))
         assertEquals("EXAVITQu4vr4xnSDxMaL", VoiceSanitizer.sanitizeForProtocol("elevenlabs", "EXAVITQu4vr4xnSDxMaL"))
         assertEquals("aura-asteria-en", VoiceSanitizer.sanitizeForProtocol("deepgram", "Kore"))

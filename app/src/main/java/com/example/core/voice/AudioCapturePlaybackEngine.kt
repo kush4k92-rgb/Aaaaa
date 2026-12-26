@@ -453,6 +453,8 @@ class AudioCapturePlaybackEngine(
                             val bytes = item.pcm16
                             var offset = 0
                             var firedFirst = false
+                            val burstStartHead = (runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L))
+                            var burstFramesWritten = 0L
                             while (offset < bytes.size && isActive && isPlaying.get() &&
                                 playbackSessionSeq.get() == myPlaySeq &&
                                 playbackBurstSeq.get() == burstAtStart
@@ -461,7 +463,9 @@ class AudioCapturePlaybackEngine(
                                     track.write(bytes, offset, bytes.size - offset, AudioTrack.WRITE_BLOCKING)
                                 }.getOrDefault(-1)
                                 if (written <= 0) break
-                                totalFramesWritten.addAndGet((written / 2).toLong())
+                                val writtenFrames = (written / 2).toLong()
+                                totalFramesWritten.addAndGet(writtenFrames)
+                                burstFramesWritten += writtenFrames
                                 if (!firedFirst) {
                                     firedFirst = true
                                     item.onFirstAudible?.invoke()
@@ -469,20 +473,33 @@ class AudioCapturePlaybackEngine(
                                 offset += written
                             }
 
-                            // Wait for AudioTrack hardware head to actually finish draining before signalling idle
+                            // Wait for AudioTrack hardware head to finish draining this burst before signalling idle
                             if (queue.isEmpty && isPlaying.get() && playbackSessionSeq.get() == myPlaySeq && playbackBurstSeq.get() == burstAtStart) {
-                                val targetFrames = totalFramesWritten.get()
-                                val startHead = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
-                                val remainingFrames = (targetFrames - startHead).coerceAtLeast(0L)
-                                val maxWaitMs = ((remainingFrames * 1000L) / item.sampleRateHz.coerceAtLeast(8000)) + 320L
+                                val maxWaitMs = ((burstFramesWritten * 1000L) / item.sampleRateHz.coerceAtLeast(8000)) + 260L
                                 val waitStartMs = System.currentTimeMillis()
+                                var lastDeltaHead = -1L
+                                var stalledSinceMs = waitStartMs
                                 while (isActive && queue.isEmpty && isPlaying.get() &&
                                     playbackSessionSeq.get() == myPlaySeq &&
                                     playbackBurstSeq.get() == burstAtStart
                                 ) {
-                                    val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                                    val elapsed = System.currentTimeMillis() - waitStartMs
-                                    if (PlaybackDrainTracker.isDrained(targetFrames, head, elapsed, maxWaitMs)) {
+                                    val nowMs = System.currentTimeMillis()
+                                    val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+                                    val deltaHead = if (head >= burstStartHead) (head - burstStartHead) else head
+                                    if (deltaHead != lastDeltaHead) {
+                                        lastDeltaHead = deltaHead
+                                        stalledSinceMs = nowMs
+                                    }
+                                    val elapsed = nowMs - waitStartMs
+                                    val stalledMs = nowMs - stalledSinceMs
+                                    if (PlaybackDrainTracker.isBurstDrained(
+                                            burstWrittenFrames = burstFramesWritten,
+                                            burstDeltaHeadFrames = deltaHead,
+                                            elapsedWaitMs = elapsed,
+                                            maxWaitMs = maxWaitMs,
+                                            stalledForMs = stalledMs
+                                        )
+                                    ) {
                                         break
                                     }
                                     delay(15L)
@@ -713,6 +730,20 @@ class AudioCapturePlaybackEngine(
             ): Boolean {
                 if (writtenFrames <= 0L) return true
                 if (playbackHeadFrames >= writtenFrames) return true
+                return elapsedWaitMs >= maxWaitMs
+            }
+
+            fun isBurstDrained(
+                burstWrittenFrames: Long,
+                burstDeltaHeadFrames: Long,
+                elapsedWaitMs: Long,
+                maxWaitMs: Long,
+                stalledForMs: Long = 0L,
+                stallThresholdMs: Long = 220L
+            ): Boolean {
+                if (burstWrittenFrames <= 0L) return true
+                if (burstDeltaHeadFrames >= burstWrittenFrames) return true
+                if (stalledForMs >= stallThresholdMs && elapsedWaitMs >= stallThresholdMs) return true
                 return elapsedWaitMs >= maxWaitMs
             }
         }

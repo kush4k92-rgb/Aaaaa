@@ -83,6 +83,7 @@ data class JarvisSettings(
     val selectedVoiceId: String = "",
     val speechRate: Float = 1.0f,
     val speechPitch: Float = 1.0f,
+    val responseTimeLimitSec: Int = 3,
 
     // 3. AI Providers / Router & Dedicated Model Capability Slots
     val routerMode: String = "AUTO",
@@ -144,6 +145,21 @@ data class JarvisSettings(
     val activeThreadId: String = "default_thread"
 ) {
     val localOnlyMode: Boolean get() = localOnly
+
+    fun safeNetworkTimeoutMs(isLongStory: Boolean = false): Long {
+        val clamped = responseTimeLimitSec.coerceIn(1, 15)
+        return if (isLongStory) maxOf(clamped * 1000L, 45_000L) else maxOf(clamped, 6) * 1000L
+    }
+
+    fun responseSpeedBadge(): String {
+        val sec = responseTimeLimitSec.coerceIn(1, 15)
+        return when (sec) {
+            in 1..2 -> "${sec}s • Instant"
+            in 3..5 -> "${sec}s • Fast"
+            in 6..10 -> "${sec}s • Balanced"
+            else -> "${sec}s • Detailed"
+        }
+    }
 
     fun slotFor(type: VoiceSlotType): LockedModelSlot = when (type) {
         VoiceSlotType.LIVE_VOICE -> liveVoiceSlot
@@ -281,6 +297,7 @@ class SettingsDataStore(private val context: Context) {
         val SELECTED_VOICE_ID = stringPreferencesKey("selected_voice_id")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
+        val RESPONSE_TIME_LIMIT_SEC = intPreferencesKey("response_time_limit_sec")
 
         val ROUTER_MODE = stringPreferencesKey("router_mode")
         val FREE_MODELS_ONLY = booleanPreferencesKey("free_models_only")
@@ -367,6 +384,7 @@ class SettingsDataStore(private val context: Context) {
         selectedVoiceId = p[Keys.SELECTED_VOICE_ID] ?: "",
         speechRate = p[Keys.SPEECH_RATE] ?: 1.0f,
         speechPitch = p[Keys.SPEECH_PITCH] ?: 1.0f,
+        responseTimeLimitSec = (p[Keys.RESPONSE_TIME_LIMIT_SEC] ?: 3).coerceIn(1, 15),
         routerMode = p[Keys.ROUTER_MODE] ?: "AUTO",
         freeModelsOnly = p[Keys.FREE_MODELS_ONLY] ?: false,
         localOnly = p[Keys.LOCAL_ONLY] ?: false,
@@ -460,6 +478,7 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.SELECTED_VOICE_ID] = updated.selectedVoiceId
             p[Keys.SPEECH_RATE] = updated.speechRate
             p[Keys.SPEECH_PITCH] = updated.speechPitch
+            p[Keys.RESPONSE_TIME_LIMIT_SEC] = updated.responseTimeLimitSec.coerceIn(1, 15)
             p[Keys.ROUTER_MODE] = updated.routerMode
             p[Keys.FREE_MODELS_ONLY] = updated.freeModelsOnly
             p[Keys.LOCAL_ONLY] = updated.localOnly
@@ -547,7 +566,8 @@ class SettingsDataStore(private val context: Context) {
             voiceGender = "FEMALE",
             selectedVoiceId = "",
             speechRate = 1.0f,
-            speechPitch = 1.0f
+            speechPitch = 1.0f,
+            responseTimeLimitSec = 3
         )
     }
 

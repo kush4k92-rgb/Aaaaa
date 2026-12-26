@@ -28,17 +28,21 @@ private val WAV_MEDIA = "audio/wav".toMediaType()
 internal fun sanitizeBase(raw: String, fallback: String): String =
     raw.trim().trimEnd('/').ifBlank { fallback }
 
-internal fun isComplexReasoningQuery(userText: String): Boolean {
+internal fun isLongStoryOrDetailedQuery(userText: String): Boolean {
     val l = userText.trim().lowercase()
     if (l.isEmpty()) return false
     val markers = listOf(
-        "step by step", "step-by-step", "deep analysis", "analyze deeply",
-        "detailed explanation", "write complete code", "full architecture",
-        "prove that", "mathematical proof", "compare in detail",
-        "vistaar se", "detail me", "detail mein", "poora code"
+        "kahani sunao", "kahani", "story", "detail mein", "detail me",
+        "pura batao", "poora batao", "step by step", "step-by-step",
+        "deep analysis", "analyze deeply", "detailed explanation",
+        "write complete code", "full architecture", "prove that",
+        "mathematical proof", "compare in detail", "vistaar se", "poora code"
     )
     return l.length > 260 || markers.any { l.contains(it) }
 }
+
+internal fun isComplexReasoningQuery(userText: String): Boolean =
+    isLongStoryOrDetailedQuery(userText)
 
 internal fun openAiChatBody(
     modelId: String,
@@ -234,11 +238,20 @@ class GeminiVoiceAdapter : VoiceProviderAdapter {
         sttSampleRateHz = 16000,
         ttsSampleRateHz = 24000,
         defaultVoices = listOf(
-            ProviderVoicePreset("Kore", "Kore (Clear)", "FEMALE"),
-            ProviderVoicePreset("Aoede", "Aoede (Expressive)", "FEMALE"),
-            ProviderVoicePreset("Puck", "Puck (Crisp)", "MALE"),
-            ProviderVoicePreset("Charon", "Charon (Deep)", "MALE"),
-            ProviderVoicePreset("Fenrir", "Fenrir (Bold)", "MALE")
+            // Male (6)
+            ProviderVoicePreset("Charon", "Charon • Deep & Calm", "MALE"),
+            ProviderVoicePreset("Fenrir", "Fenrir • Bold & Energetic", "MALE"),
+            ProviderVoicePreset("Puck", "Puck • Crisp & Youthful", "MALE"),
+            ProviderVoicePreset("Orus", "Orus • Firm & Clear", "MALE"),
+            ProviderVoicePreset("Algenib", "Algenib • Mature & Deep", "MALE"),
+            ProviderVoicePreset("Enceladus", "Enceladus • Soft & Calm", "MALE"),
+            // Female (6)
+            ProviderVoicePreset("Kore", "Kore • Warm & Clear", "FEMALE"),
+            ProviderVoicePreset("Aoede", "Aoede • Breezy & Melodic", "FEMALE"),
+            ProviderVoicePreset("Leda", "Leda • Bright & Youthful", "FEMALE"),
+            ProviderVoicePreset("Zephyr", "Zephyr • Smooth & Gentle", "FEMALE"),
+            ProviderVoicePreset("Autonoe", "Autonoe • Friendly & Natural", "FEMALE"),
+            ProviderVoicePreset("Callirrhoe", "Callirrhoe • Calm & Soft", "FEMALE")
         )
     )
 
@@ -467,11 +480,17 @@ open class OpenAiVoiceAdapter(
         sttSampleRateHz = 16000,
         ttsSampleRateHz = 24000,
         defaultVoices = listOf(
-            ProviderVoicePreset("nova", "Nova (Warm)", "FEMALE"),
-            ProviderVoicePreset("alloy", "Alloy (Neutral)", "FEMALE"),
-            ProviderVoicePreset("shimmer", "Shimmer (Soft)", "FEMALE"),
-            ProviderVoicePreset("onyx", "Onyx (Deep)", "MALE"),
-            ProviderVoicePreset("echo", "Echo (Clear)", "MALE")
+            // Male (4)
+            ProviderVoicePreset("onyx", "Onyx • Deep & Authoritative", "MALE"),
+            ProviderVoicePreset("echo", "Echo • Clear & Crisp", "MALE"),
+            ProviderVoicePreset("ash", "Ash • Bold & Direct", "MALE"),
+            ProviderVoicePreset("verse", "Verse • Dynamic & Expressive", "MALE"),
+            // Female (5)
+            ProviderVoicePreset("nova", "Nova • Warm & Balanced", "FEMALE"),
+            ProviderVoicePreset("alloy", "Alloy • Neutral & Clear", "FEMALE"),
+            ProviderVoicePreset("shimmer", "Shimmer • Soft & Gentle", "FEMALE"),
+            ProviderVoicePreset("coral", "Coral • Bright & Friendly", "FEMALE"),
+            ProviderVoicePreset("sage", "Sage • Calm & Thoughtful", "FEMALE")
         )
     ),
     private val extraHeaders: Map<String, String> = emptyMap()

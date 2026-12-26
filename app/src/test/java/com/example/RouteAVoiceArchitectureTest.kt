@@ -276,21 +276,21 @@ class RouteAVoiceArchitectureTest {
     }
 
     @Test
-    fun `streaming sentence chunker flushes first phrase within 25 to 50 chars or 300ms without clipping long replies`() {
+    fun `streaming sentence chunker flushes first phrase within 20 to 40 chars or 250ms without clipping long replies`() {
         val chunker = SentenceChunker()
-        // 1) Phrase >= 25..50 chars at word boundary flushes even before punctuation arrives
+        // 1) Phrase >= 20..40 chars at word boundary flushes even before punctuation arrives
         val early = chunker.appendStreaming(
             "Here is the complete explanation about quantum ",
             nowMs = 1000L
         )
         assertEquals(1, early.size)
-        assertTrue("First phrase must be in 25..50 chars, was ${early[0].length}", early[0].length in 25..50)
+        assertTrue("First phrase must be in 20..40 chars, was ${early[0].length}", early[0].length in 20..40)
 
-        // 2) Short leading phrase flushes on 300ms timer poll
+        // 2) Short leading phrase flushes on 250ms timer poll
         val timerChunker = SentenceChunker()
-        assertTrue(timerChunker.appendStreaming("Haan bilkul suno yaar", nowMs = 100L).isEmpty())
-        assertTrue(timerChunker.pollTimeFlush(nowMs = 350L).isEmpty())
-        val timedOut = timerChunker.pollTimeFlush(nowMs = 420L)
+        assertTrue(timerChunker.appendStreaming("Haan bilkul suno", nowMs = 100L).isEmpty())
+        assertTrue(timerChunker.pollTimeFlush(nowMs = 300L).isEmpty())
+        val timedOut = timerChunker.pollTimeFlush(nowMs = 370L)
         assertEquals(1, timedOut.size)
         assertTrue(timedOut[0].startsWith("Haan"))
 

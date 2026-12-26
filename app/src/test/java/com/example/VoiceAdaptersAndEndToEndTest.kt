@@ -544,26 +544,26 @@ class VoiceAdaptersAndEndToEndTest {
             fastVad.processFrame(0.005f, 620L, isAssistantSpeaking = false, partialTranscriptHint = "haan")
         )
 
-        // 2) Normal sentence commits ~680ms after last speech
+        // 2) Normal sentence commits ~580ms after last speech
         val normalVad = VoiceActivityDetector()
         assertEquals(listOf(VadSignal.SpeechStart), normalVad.processFrame(0.22f, 0L, isAssistantSpeaking = false))
         assertTrue(normalVad.processFrame(0.22f, 400L, isAssistantSpeaking = false).isEmpty())
-        assertTrue(normalVad.processFrame(0.005f, 980L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now").isEmpty())
+        assertTrue(normalVad.processFrame(0.005f, 900L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now").isEmpty())
         assertEquals(
             listOf(VadSignal.SpeechEnd),
-            normalVad.processFrame(0.005f, 1100L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now")
+            normalVad.processFrame(0.005f, 1000L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now")
         )
 
-        // 3) Hesitation / trailing conjunction ("haan toh aur") extends tail to 1450ms
+        // 3) Hesitation / trailing conjunction ("haan toh aur") extends tail to 1150ms
         val hesitantVad = VoiceActivityDetector()
         hesitantVad.processFrame(0.22f, 0L, isAssistantSpeaking = false)
         hesitantVad.processFrame(0.22f, 400L, isAssistantSpeaking = false)
         assertTrue(
-            hesitantVad.processFrame(0.005f, 1600L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur").isEmpty()
+            hesitantVad.processFrame(0.005f, 1450L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur").isEmpty()
         )
         assertEquals(
             listOf(VadSignal.SpeechEnd),
-            hesitantVad.processFrame(0.005f, 1900L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur")
+            hesitantVad.processFrame(0.005f, 1600L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur")
         )
 
         // 4) Circular 350ms PreRollPcmBuffer retains exact newest 11,200 bytes in chronological order

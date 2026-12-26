@@ -512,20 +512,48 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
             "phone_control" -> {
                 val action = args["action"].orEmpty().trim().lowercase()
                 val value = args["value"].orEmpty().trim()
+                val stream = args["stream"].orEmpty().trim().ifBlank { "media" }
                 val target = args["target"].orEmpty().trim()
                 val message = args["message"].orEmpty().trim()
                 val outcomeText = when (action) {
                     "torch_on" -> deviceController.setTorch(true).message
                     "torch_off" -> deviceController.setTorch(false).message
-                    "volume_up" -> deviceController.adjustVolume(VolumeDirection.UP).message
-                    "volume_down" -> deviceController.adjustVolume(VolumeDirection.DOWN).message
-                    "volume_mute" -> deviceController.adjustVolume(VolumeDirection.MUTE).message
-                    "volume_set" -> deviceController.setMediaVolumePercent(value.toIntOrNull() ?: 50).message
+                    "volume_up" -> deviceController.adjustStreamVolume(stream, VolumeDirection.UP).message
+                    "volume_down" -> deviceController.adjustStreamVolume(stream, VolumeDirection.DOWN).message
+                    "volume_mute" -> deviceController.adjustStreamVolume(stream, VolumeDirection.MUTE).message
+                    "volume_set" -> deviceController.setStreamVolumePercent(stream, value.toIntOrNull() ?: 50).message
+                    "ringer_mode" -> deviceController.setRingerMode(value.ifBlank { target }.ifBlank { "normal" }).message
+                    "speakerphone_on" -> deviceController.setSpeakerphoneOn(true).message
+                    "speakerphone_off" -> deviceController.setSpeakerphoneOn(false).message
                     "brightness_set" -> deviceController.setScreenBrightnessPercent(value.toIntOrNull() ?: 60).message
                     "auto_rotate_on" -> deviceController.setAutoRotate(true).message
                     "auto_rotate_off" -> deviceController.setAutoRotate(false).message
                     "dnd_on" -> deviceController.setDndMode(true).message
                     "dnd_off" -> deviceController.setDndMode(false).message
+                    "set_alarm" -> {
+                        val parts = value.split(":", ".").mapNotNull { it.trim().toIntOrNull() }
+                        val hr = parts.getOrNull(0) ?: 7
+                        val min = parts.getOrNull(1) ?: 0
+                        deviceController.setAlarm(hr, min, target).message
+                    }
+                    "set_timer" -> {
+                        val sec = value.toIntOrNull() ?: 60
+                        deviceController.setTimer(sec, target).message
+                    }
+                    "screenshot" -> {
+                        val ok = com.example.service.JarvisAccessibilityService.instance?.takeScreenshotAction() == true
+                        if (ok) "Screenshot captured." else "Accessibility Service required to capture screenshot."
+                    }
+                    "split_screen" -> {
+                        val ok = com.example.service.JarvisAccessibilityService.instance?.toggleSplitScreen() == true
+                        if (ok) "Toggled split screen." else "Accessibility Service required for split screen."
+                    }
+                    "battery_status" -> deviceController.getBatteryStatusSummary().message
+                    "storage_status" -> deviceController.getStorageSummary().message
+                    "network_status" -> deviceController.getNetworkStatusSummary().message
+                    "read_notifications" -> deviceController.readNotificationsSummary().message
+                    "clear_notifications" -> deviceController.dismissAllNotifications().message
+                    "reply_notification" -> deviceController.replyToLatestNotification(target.ifBlank { null }, message.ifBlank { value }).message
                     "open_settings" -> deviceController.openSystemSettings(value.ifBlank { target }).message
                     "read_sms" -> deviceController.readRecentSms().message
                     "send_sms" -> deviceController.sendSms(target, message).message
@@ -726,6 +754,14 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 toolRegistry.execute(PlanStep("sv_vol", "device.volume", mapOf("action" to action))).summary
             }
             is NluIntent.SetVolumePercent,
+            is NluIntent.SetStreamVolume,
+            is NluIntent.SetRingerMode,
+            is NluIntent.ToggleSpeakerphone,
+            is NluIntent.SetAlarm,
+            is NluIntent.SetTimer,
+            is NluIntent.DeviceStatusQuery,
+            is NluIntent.NotificationControl,
+            is NluIntent.AccessibilityControl,
             is NluIntent.MediaControl,
             is NluIntent.GlobalNav,
             is NluIntent.InAppSearch,
@@ -1037,6 +1073,14 @@ $transcriptBlock
                         emitAssistantMessage(activeId, res.summary, sourceMode, "device.volume", res.status.label)
                     }
                     is NluIntent.SetVolumePercent,
+                    is NluIntent.SetStreamVolume,
+                    is NluIntent.SetRingerMode,
+                    is NluIntent.ToggleSpeakerphone,
+                    is NluIntent.SetAlarm,
+                    is NluIntent.SetTimer,
+                    is NluIntent.DeviceStatusQuery,
+                    is NluIntent.NotificationControl,
+                    is NluIntent.AccessibilityControl,
                     is NluIntent.MediaControl,
                     is NluIntent.GlobalNav,
                     is NluIntent.InAppSearch,
@@ -1402,31 +1446,49 @@ $transcriptBlock
         }
 
         val plannerSys = """
-You are an Android UI Automation Agent controlling the foreground screen step-by-step.
-Each element in the screen JSON can have: "i" (index), "cls" (widget class), "text", "desc" (contentDescription), "id" (viewIdResourceName), "click", "edit", "scroll", "b" (bounds), and "pb" (clickable parent bounds).
+You are an Android UI Automation Agent controlling the foreground screen step-by-step across ANY installed app or browser (L1 -> L2 -> L3 -> LN).
+Each element in the screen JSON can have: "i" (index), "cls" (widget class), "text", "desc" (contentDescription), "hint", "state", "id" (viewIdResourceName), "click", "longClick", "edit", "scroll", "checked", "win" ("APP"/"SYSTEM"/"IME"), "b" (bounds), and "pb" (clickable parent bounds).
 Top-right profile avatars, gear/Settings icons, and menu buttons often have empty "text" — match them via "desc", "id", or "pb" coordinates!
 Return ONLY ONE compact JSON object per step (no markdown fences):
 - {"action":"click","index":3,"text":"Install","label":"Tapping Install..."}
-- {"action":"type","index":2,"text":"Free Fire India","label":"Typing search..."}
-- {"action":"scroll","direction":"down","label":"Scrolling down..."}
-- {"action":"swipe","direction":"up","label":"Swiping up..."} (directions: up, down, left, right)
+- {"action":"long_press","index":4,"text":"Message","label":"Long pressing..."}
+- {"action":"double_tap","index":4,"label":"Double tapping..."}
+- {"action":"vision_tap","index":4,"nx":0.5,"ny":0.5,"label":"Visual tap..."}
+- {"action":"type","index":2,"text":"Free Fire India","submit":true,"label":"Typing search..."}
+- {"action":"toggle_verify","index":6,"text":"Dark theme","desired":true,"label":"Toggling setting..."}
+- {"action":"scroll_2d","direction":"down","label":"Scrolling..."} (directions: up, down, left, right)
+- {"action":"swipe","direction":"up","label":"Swiping up..."}
+- {"action":"drag","x1":500,"y1":1200,"x2":500,"y2":500,"label":"Dragging..."}
 - {"action":"scroll_until_found","text":"Play Protect","direction":"down","label":"Scrolling to Play Protect..."}
-- {"action":"press_enter","label":"Submitting search..."}
+- {"action":"dismiss_popup","label":"Dismissing popup..."}
+- {"action":"press_enter","label":"Submitting..."}
 - {"action":"press_back","label":"Going back..."}
 - {"action":"press_home","label":"Going home..."}
 - {"action":"copy_text","label":"Copying text..."}
 - {"action":"paste_text","label":"Pasting text..."}
+- {"action":"screenshot","label":"Capturing screenshot..."}
+- {"action":"split_screen","label":"Toggling split screen..."}
 - {"action":"wait","ms":1000,"label":"Waiting for screen..."}
 - {"action":"ask_user_confirm","reason":"Confirm before sending/paying/deleting","index":5,"text":"Send"}
 - {"action":"need_external_tool","suggestion":"https://... or concise tool advice"}
 - {"action":"done","summary":"Clear outcome summary"}
 Rules:
 - Use exact element index "i" from the provided screen JSON whenever available.
-- Always press_enter after typing into a search bar if results haven't loaded yet.
-- Use scroll_until_found for settings/menu items that may be below the fold (e.g., "Play Protect", "Privacy", "About").
+- Use {"action":"type","index":...,"text":"...","submit":true} for search bars.
+- Use scroll_until_found for settings/menu items that may be below the fold (up to 10 swipes).
+- Use toggle_verify when enabling/disabling switches or checkboxes so state transition is verified.
+- If a branch hits a dead-end or shows "backtrack_after_dead_end" in PREVIOUS STEPS, use press_back or choose an alternate navigation tab.
 - If autoSend=false, ALWAYS return ask_user_confirm before tapping Send, Pay, Buy, or Delete.
-- Never repeat the exact same failed action more than twice; scroll/swipe or try a different node.
+- Never repeat the exact same failed action more than twice; scroll/swipe, dismiss_popup, or backtrack.
 """.trimIndent()
+
+        val hasVisionPlan = app.cascadeRouter.buildSequentialPlan(
+            capability = com.example.core.CapabilityType.VISION,
+            providers = allProviders,
+            settings = currentSettings,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) }
+        ).isNotEmpty()
 
         val execMode = ExecutionMode.fromName(currentSettings.executionMode)
         val res = automationOrchestrator.runGoalFlow(
@@ -1435,7 +1497,43 @@ Rules:
             autoSend = currentSettings.autoSendMessages,
             showOverlay = currentSettings.floatingOverlayEnabled,
             executionMode = execMode,
-            maxSteps = com.example.core.AppAutomationOrchestrator.DEFAULT_MAX_STEPS
+            maxSteps = com.example.core.AppAutomationOrchestrator.DEFAULT_MAX_STEPS,
+            planVisionAction = if (!hasVisionPlan) null else { effGoal, annotatedB64, screenJson, history ->
+                val visionPrompt = buildString {
+                    append("GOAL: ").append(effGoal).append("\n")
+                    append("Accessibility tree is sparse (likely WebView/Canvas/icon UI). Numbered cyan boxes [index] are drawn on the screenshot.\n")
+                    if (history.isNotEmpty()) {
+                        append("PREVIOUS STEPS:\n").append(history.takeLast(6).joinToString("\n")).append("\n")
+                    }
+                    append("SPARSE ELEMENTS:\n").append(screenJson.take(2500))
+                }
+                val visionCascade = app.cascadeRouter.executeSequential(
+                    capability = com.example.core.CapabilityType.VISION,
+                    providers = allProviders,
+                    settings = currentSettings,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                    discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) }
+                ) { target ->
+                    val stepRes = aiClient.chat(
+                        provider = target.provider,
+                        apiKey = target.apiKey,
+                        systemPrompt = plannerSys,
+                        history = listOf(ChatMessageEntity("agent_v", "agent_v", "user", visionPrompt)),
+                        routerMode = RouterMode.FAST,
+                        freeModelsOnly = currentSettings.freeModelsOnly,
+                        localOnly = currentSettings.localOnly,
+                        maxTokensOverride = 512,
+                        temperatureOverride = 0.1,
+                        imageBase64 = annotatedB64,
+                        imageMimeType = "image/jpeg",
+                        includeFormatInstruction = false
+                    )
+                    val parsed = if (stepRes.ok) aiClient.parseFirstJsonObject(stepRes.text) else null
+                    if (parsed != null) com.example.core.StepOutcome(ok = true, value = parsed)
+                    else com.example.core.StepOutcome(ok = false, httpCode = stepRes.httpStatus, errorMessage = stepRes.error)
+                }
+                visionCascade.value
+            }
         ) { effGoal, screenJson, history ->
             val userPrompt = buildString {
                 append("GOAL: ").append(effGoal).append("\n")

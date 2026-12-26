@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Locked strictly to `config.modelId`, `config.voiceName`, and `config.apiKey`.
  * - Supports `clientContent` typed text messages inside an active live voice session.
  * - Supports `sessionResumption` handles when provided by the server.
- * - Sends keep-alive WebSocket pings every 20 seconds.
+ * - Sends keep-alive WebSocket pings every 15 seconds.
  */
 class GeminiLiveWebSocketTransport(
     private val okHttpClient: OkHttpClient = defaultWebSocketClient()
@@ -383,7 +383,7 @@ class GeminiLiveWebSocketTransport(
 
     companion object {
         const val SETUP_TIMEOUT_MS = 12_000L
-        const val PING_INTERVAL_SECONDS = 20L
+        const val PING_INTERVAL_SECONDS = 15L
 
         fun defaultWebSocketClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -439,7 +439,10 @@ class GeminiLiveWebSocketTransport(
                                 "voiceConfig",
                                 JSONObject().put(
                                     "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", VoiceSanitizer.sanitizeGeminiVoice(config.voiceName))
+                                    JSONObject().put(
+                                        "voiceName",
+                                        VoiceSanitizer.migrateVoiceForProtocol("gemini", config.voiceName, forRealtime = true)
+                                    )
                                 )
                             )
                         )

@@ -129,6 +129,7 @@ class AppAutomationOrchestrator(
         showOverlay: Boolean,
         executionMode: ExecutionMode = ExecutionMode.FAST,
         maxSteps: Int = DEFAULT_MAX_STEPS,
+        planVisionAction: (suspend (goal: String, annotatedImageBase64: String, screenJson: String, history: List<String>) -> JSONObject?)? = null,
         planNextAction: suspend (goal: String, screenJson: String, history: List<String>) -> JSONObject?
     ): AutomationResult {
         val myToken = runToken.incrementAndGet()
@@ -195,6 +196,8 @@ class AppAutomationOrchestrator(
 
         val history = mutableListOf<String>()
         val recentSignatures = mutableListOf<String>()
+        val backtrackStack = ArrayDeque<String>()
+        var consecutiveDeadEnds = 0
         var lastCopiedText = ""
         val effectiveGoal = if (autoSend) "$cleanGoal (autoSend=true)" else "$cleanGoal (autoSend=false: ask_user_confirm before sending messages, payments, or deleting)"
 
@@ -217,16 +220,30 @@ class AppAutomationOrchestrator(
                 return AutomationResult(ok = true, status = "PendingConfirm", summary = reason)
             }
 
-            // Detect repeated identical screens -> auto-dismiss blocking popup or try alternative scroll
+            // Detect repeated identical screens -> auto-dismiss popup, scroll, or automatic BACK backtrack
             val screenSig = computeScreenSignature(screenJson)
             val isStuckLoop = isLoopRepeated(recentSignatures, screenSig)
             recentSignatures.add(screenSig)
-            if (isStuckLoop) {
-                val dismissed = a11y.dismissBlockingPopup()
+            if (!isStuckLoop) {
+                consecutiveDeadEnds = 0
+                if (backtrackStack.lastOrNull() != screenSig) {
+                    backtrackStack.addLast(screenSig)
+                    if (backtrackStack.size > 16) backtrackStack.removeFirst()
+                }
+            } else {
+                consecutiveDeadEnds++
+                val dismissed = a11y.dismissRoutinePopup()
                 if (dismissed != null) {
                     history.add("Step $step: auto_dismiss_popup(\"$dismissed\") -> ok")
                     report("Step $step/$maxSteps: Dismissed popup \"$dismissed\"")
                     delay(200)
+                    continue
+                } else if (consecutiveDeadEnds >= 2) {
+                    val popped = a11y.performGlobal("back")
+                    history.add("Step $step: backtrack_after_dead_end(press_back=$popped) — explore alternate path or different tab")
+                    report("Step $step/$maxSteps: Backtracking from dead-end...")
+                    consecutiveDeadEnds = 0
+                    delay(260)
                     continue
                 } else {
                     history.add("Step $step: LOOP_WARNING - screen repeated identically; try scrolling, pressing back, or a different element index.")
@@ -235,7 +252,17 @@ class AppAutomationOrchestrator(
                 }
             }
 
-            val plan = planNextAction(effectiveGoal, screenJson, history)
+            // Set-of-Mark Vision fallback when Accessibility nodes are sparse (e.g. WebView / Canvas / game UI)
+            val sparseUi = isSparseAccessibilityTree(screenJson)
+            val visionPlan = if (sparseUi && planVisionAction != null) {
+                val annotated = a11y.captureAnnotatedScreenshotForVision()
+                if (!annotated.isNullOrBlank()) {
+                    report("Step $step/$maxSteps: Using visual UI detection...")
+                    planVisionAction(effectiveGoal, annotated, screenJson, history)
+                } else null
+            } else null
+
+            val plan = visionPlan ?: planNextAction(effectiveGoal, screenJson, history)
                 ?: return finishOverlayAndReturn(
                     canOverlay,
                     AutomationResult(
@@ -289,23 +316,88 @@ class AppAutomationOrchestrator(
                     )
                 }
                 "click" -> {
+                    val beforeHash = a11y.computeScreenFingerprintHash()
                     val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
                     val txt = plan.optString("text").trim()
-                    val clicked = (idx >= 0 && a11y.clickByIndex(idx)) || (txt.isNotEmpty() && a11y.clickByText(txt))
-                    history.add("Step $step: click(index=$idx, text=$txt) -> ${if (clicked) "ok" else "failed"}")
+                    var clicked = (idx >= 0 && a11y.clickByIndex(idx)) || (txt.isNotEmpty() && a11y.clickByText(txt))
                     delay(stepDelayMs)
+                    val afterHash = a11y.computeScreenFingerprintHash()
+                    var delta = beforeHash != afterHash
+                    // Delta verification fallback: if UI didn't change and node had bounds, retry gesture tap at bounds center
+                    if (!delta && idx >= 0) {
+                        val rect = a11y.boundsForIndex(idx)
+                        if (rect != null && rect.width() > 0 && rect.height() > 0) {
+                            val coordOk = a11y.tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
+                            if (coordOk) {
+                                clicked = true
+                                delay(stepDelayMs)
+                                delta = a11y.computeScreenFingerprintHash() != beforeHash
+                            }
+                        }
+                    }
+                    history.add("Step $step: click(index=$idx, text=$txt) -> ${if (clicked) "ok" else "failed"} (uiChanged=$delta)")
+                }
+                "long_press" -> {
+                    val beforeHash = a11y.computeScreenFingerprintHash()
+                    val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
+                    val txt = plan.optString("text").trim()
+                    val ok = (idx >= 0 && a11y.longPressByIndex(idx)) || (txt.isNotEmpty() && a11y.longPressByText(txt))
+                    delay(stepDelayMs)
+                    val delta = a11y.computeScreenFingerprintHash() != beforeHash
+                    history.add("Step $step: long_press(index=$idx, text=$txt) -> $ok (uiChanged=$delta)")
+                }
+                "double_tap" -> {
+                    val beforeHash = a11y.computeScreenFingerprintHash()
+                    val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
+                    val txt = plan.optString("text").trim()
+                    val ok = (idx >= 0 && a11y.doubleTapByIndex(idx)) || (txt.isNotEmpty() && a11y.doubleTapByText(txt))
+                    delay(stepDelayMs)
+                    val delta = a11y.computeScreenFingerprintHash() != beforeHash
+                    history.add("Step $step: double_tap(index=$idx, text=$txt) -> $ok (uiChanged=$delta)")
+                }
+                "vision_tap" -> {
+                    val beforeHash = a11y.computeScreenFingerprintHash()
+                    val dm = context.resources.displayMetrics
+                    val x = when {
+                        plan.has("nx") -> (plan.optDouble("nx", 0.5).toFloat() * dm.widthPixels)
+                        else -> plan.optDouble("x", 0.0).toFloat()
+                    }
+                    val y = when {
+                        plan.has("ny") -> (plan.optDouble("ny", 0.5).toFloat() * dm.heightPixels)
+                        else -> plan.optDouble("y", 0.0).toFloat()
+                    }
+                    val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
+                    val ok = if (idx >= 0) a11y.clickByIndex(idx) else a11y.tapAtCoordinates(x, y)
+                    delay(stepDelayMs)
+                    val delta = a11y.computeScreenFingerprintHash() != beforeHash
+                    history.add("Step $step: vision_tap(index=$idx, x=${x.toInt()}, y=${y.toInt()}) -> $ok (uiChanged=$delta)")
                 }
                 "type" -> {
                     val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
                     val txt = plan.optString("text")
                     val typed = if (idx >= 0) a11y.typeByIndex(idx, txt) else a11y.typeText(txt)
+                    val targetBounds = if (idx >= 0) a11y.boundsForIndex(idx) else null
+                    if (plan.optBoolean("submit", false)) {
+                        delay(120L)
+                        a11y.pressEnter()
+                    } else if (plan.optBoolean("dismissKeyboard", false)) {
+                        a11y.dismissImeIfObscuring(targetBounds)
+                    }
                     history.add("Step $step: type(index=$idx, text=\"${txt.take(40)}\") -> ${if (typed) "ok" else "failed"}")
                     delay(stepDelayMs)
                 }
-                "scroll" -> {
+                "toggle_verify" -> {
+                    val idx = if (plan.has("index") && !plan.isNull("index")) plan.optInt("index", -1) else -1
+                    val txt = plan.optString("text").trim().ifBlank { null }
+                    val desired = if (plan.has("desired") && !plan.isNull("desired")) plan.optBoolean("desired") else null
+                    val (verified, detail) = a11y.toggleAndVerify(query = txt, index = idx.takeIf { it >= 0 }, desiredChecked = desired)
+                    history.add("Step $step: toggle_verify(index=$idx, text=$txt) -> $verified ($detail)")
+                    delay(stepDelayMs)
+                }
+                "scroll", "scroll_2d" -> {
                     val dir = plan.optString("direction").ifBlank { "down" }
-                    val ok = a11y.scroll(dir)
-                    history.add("Step $step: scroll($dir) -> ${if (ok) "ok" else "failed"}")
+                    val ok = a11y.scroll2D(dir)
+                    history.add("Step $step: scroll_2d($dir) -> ${if (ok) "ok" else "failed"}")
                     delay(stepDelayMs)
                 }
                 "swipe" -> {
@@ -314,12 +406,41 @@ class AppAutomationOrchestrator(
                     history.add("Step $step: swipe($dir) -> ${if (ok) "ok" else "failed"}")
                     delay(stepDelayMs)
                 }
+                "drag" -> {
+                    val x1 = plan.optDouble("x1", 0.0).toFloat()
+                    val y1 = plan.optDouble("y1", 0.0).toFloat()
+                    val x2 = plan.optDouble("x2", 0.0).toFloat()
+                    val y2 = plan.optDouble("y2", 0.0).toFloat()
+                    val dir = plan.optString("direction").trim()
+                    val ok = if (x1 > 0f && y1 > 0f && x2 > 0f && y2 > 0f) {
+                        a11y.dragGesture(x1, y1, x2, y2, plan.optLong("durationMs", 420L))
+                    } else if (dir.isNotEmpty()) {
+                        a11y.swipeDirection(dir)
+                    } else false
+                    history.add("Step $step: drag -> $ok")
+                    delay(stepDelayMs)
+                }
                 "scroll_until_found" -> {
                     val target = plan.optString("text").trim()
                     val dir = plan.optString("direction").ifBlank { "down" }
-                    val found = a11y.scrollUntilFound(target, dir, maxSwipes = 8)
+                    val found = a11y.scrollUntilFound(target, dir, maxSwipes = 10)
                     history.add("Step $step: scroll_until_found(\"$target\", $dir) -> ${if (found) "found" else "not_found"}")
                     delay(stepDelayMs)
+                }
+                "dismiss_popup" -> {
+                    val dismissed = a11y.dismissRoutinePopup()
+                    history.add("Step $step: dismiss_popup -> ${dismissed ?: "none"}")
+                    delay(200)
+                }
+                "screenshot" -> {
+                    val ok = a11y.takeScreenshotAction()
+                    history.add("Step $step: screenshot -> $ok")
+                    delay(250)
+                }
+                "split_screen" -> {
+                    val ok = a11y.toggleSplitScreen()
+                    history.add("Step $step: split_screen -> $ok")
+                    delay(250)
                 }
                 "press_back" -> {
                     val ok = a11y.performGlobal("back")
@@ -382,7 +503,25 @@ class AppAutomationOrchestrator(
         )
     }
 
+    internal fun isSparseAccessibilityTree(screenJson: String): Boolean {
+        return runCatching {
+            val arr = JSONObject(screenJson).optJSONArray("elements") ?: return true
+            if (arr.length() <= 4) return true
+            var labeledInteractive = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val hasLabel = obj.optString("text").isNotBlank() || obj.optString("desc").isNotBlank() || obj.optString("hint").isNotBlank()
+                if (hasLabel && (obj.optBoolean("click") || obj.optBoolean("edit") || obj.has("pb"))) {
+                    labeledInteractive++
+                }
+            }
+            labeledInteractive <= 2
+        }.getOrDefault(false)
+    }
+
     internal fun computeScreenSignature(screenJson: String): String {
+        val fp = runCatching { JSONObject(screenJson).optString("fp") }.getOrDefault("")
+        if (fp.isNotBlank()) return fp
         return "${screenJson.length}:${screenJson.take(180).hashCode()}:${screenJson.takeLast(80).hashCode()}"
     }
 
@@ -539,6 +678,58 @@ class AppAutomationOrchestrator(
                     }
                 } else {
                     null
+                }
+            }
+            is NluIntent.SetStreamVolume -> {
+                val res = when {
+                    intent.percent != null -> deviceController.setStreamVolumePercent(intent.stream, intent.percent)
+                    intent.direction != null -> deviceController.adjustStreamVolume(intent.stream, intent.direction)
+                    else -> ActionOutcome("Completed", "${intent.stream} volume: ${deviceController.getStreamVolumePercent(intent.stream)}%")
+                }
+                updateSnapshot("stream_volume_${intent.stream}")
+                res
+            }
+            is NluIntent.SetRingerMode -> {
+                val res = deviceController.setRingerMode(intent.mode)
+                updateSnapshot("ringer_${intent.mode}")
+                res
+            }
+            is NluIntent.ToggleSpeakerphone -> {
+                val res = deviceController.setSpeakerphoneOn(intent.enable)
+                updateSnapshot("speaker_${intent.enable}")
+                res
+            }
+            is NluIntent.SetAlarm -> {
+                val res = deviceController.setAlarm(intent.hour, intent.minute, intent.label)
+                updateSnapshot("set_alarm")
+                res
+            }
+            is NluIntent.SetTimer -> {
+                val res = deviceController.setTimer(intent.seconds, intent.label)
+                updateSnapshot("set_timer")
+                res
+            }
+            is NluIntent.DeviceStatusQuery -> {
+                when (intent.target) {
+                    "battery" -> deviceController.getBatteryStatusSummary()
+                    "storage" -> deviceController.getStorageSummary()
+                    else -> deviceController.getNetworkStatusSummary()
+                }
+            }
+            is NluIntent.NotificationControl -> {
+                when (intent.action) {
+                    "clear" -> deviceController.dismissAllNotifications()
+                    "reply" -> deviceController.replyToLatestNotification(intent.target.ifBlank { null }, intent.replyText)
+                    else -> deviceController.readNotificationsSummary()
+                }
+            }
+            is NluIntent.AccessibilityControl -> {
+                if (a11y == null) {
+                    ActionOutcome("Error", "Enable Accessibility Service first for ${intent.action}.")
+                } else {
+                    val ok = a11y.performGlobal(intent.action)
+                    val label = if (intent.action == "screenshot") "Screenshot captured." else "Toggled split screen."
+                    ActionOutcome(if (ok) "Completed" else "Error", if (ok) label else "Could not perform ${intent.action}.")
                 }
             }
             else -> null

@@ -325,39 +325,156 @@ class NativeDeviceController(private val context: Context) {
         }
     }
 
-    fun getMediaVolumePercent(): Int {
-        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+    fun getMediaVolumePercent(): Int = getStreamVolumePercent("media")
+
+    fun getStreamVolumePercent(streamType: String): Int {
+        val stream = mapAudioStream(streamType)
+        val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val current = audioManager.getStreamVolume(stream)
         return ((current * 100f) / max).toInt()
     }
 
-    fun setMediaVolumePercent(percent: Int): ActionOutcome {
+    fun setMediaVolumePercent(percent: Int): ActionOutcome = setStreamVolumePercent("media", percent)
+
+    fun setStreamVolumePercent(streamType: String, percent: Int): ActionOutcome {
+        val stream = mapAudioStream(streamType)
+        val label = normalizedStreamLabel(streamType)
         return runCatching {
-            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val max = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
             val target = ((percent.coerceIn(0, 100) / 100f) * max).toInt()
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-            ActionOutcome("Completed", "Media volume set to ${getMediaVolumePercent()}%.")
+            audioManager.setStreamVolume(stream, target, 0)
+            ActionOutcome("Completed", "$label volume set to ${getStreamVolumePercent(streamType)}%.")
         }.getOrElse { e ->
-            ActionOutcome("Error", "Unable to adjust media volume: ${e.localizedMessage}")
+            ActionOutcome("Error", "Unable to adjust $label volume: ${e.localizedMessage}")
         }
     }
 
-    fun adjustVolume(direction: VolumeDirection): ActionOutcome {
+    fun adjustVolume(direction: VolumeDirection): ActionOutcome = adjustStreamVolume("media", direction)
+
+    fun adjustStreamVolume(streamType: String, direction: VolumeDirection): ActionOutcome {
+        val stream = mapAudioStream(streamType)
+        val label = normalizedStreamLabel(streamType)
         return runCatching {
             when (direction) {
                 VolumeDirection.UP -> audioManager.adjustStreamVolume(
-                    AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI
+                    stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI
                 )
                 VolumeDirection.DOWN -> audioManager.adjustStreamVolume(
-                    AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI
+                    stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI
                 )
                 VolumeDirection.MUTE -> audioManager.adjustStreamVolume(
-                    AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI
+                    stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI
                 )
             }
-            ActionOutcome("Completed", "Media volume updated (${getMediaVolumePercent()}%).")
+            ActionOutcome("Completed", "$label volume updated (${getStreamVolumePercent(streamType)}%).")
         }.getOrElse { e ->
-            ActionOutcome("Error", "Volume control failed: ${e.localizedMessage}")
+            ActionOutcome("Error", "$label volume control failed: ${e.localizedMessage}")
+        }
+    }
+
+    private fun mapAudioStream(streamType: String): Int = when (streamType.trim().lowercase(Locale.ROOT)) {
+        "ring", "ringer" -> AudioManager.STREAM_RING
+        "alarm" -> AudioManager.STREAM_ALARM
+        "call", "voice", "voice_call" -> AudioManager.STREAM_VOICE_CALL
+        else -> AudioManager.STREAM_MUSIC
+    }
+
+    private fun normalizedStreamLabel(streamType: String): String = when (streamType.trim().lowercase(Locale.ROOT)) {
+        "ring", "ringer" -> "Ring"
+        "alarm" -> "Alarm"
+        "call", "voice", "voice_call" -> "Call"
+        else -> "Media"
+    }
+
+    fun setRingerMode(mode: String): ActionOutcome {
+        val targetMode = when (mode.trim().lowercase(Locale.ROOT)) {
+            "silent", "mute" -> AudioManager.RINGER_MODE_SILENT
+            "vibrate", "vibration" -> AudioManager.RINGER_MODE_VIBRATE
+            else -> AudioManager.RINGER_MODE_NORMAL
+        }
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        if (targetMode == AudioManager.RINGER_MODE_SILENT && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            nm != null && !nm.isNotificationPolicyAccessGranted
+        ) {
+            return openSystemSettings("dnd")
+        }
+        return runCatching {
+            audioManager.ringerMode = targetMode
+            val label = when (targetMode) {
+                AudioManager.RINGER_MODE_SILENT -> "Silent"
+                AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+                else -> "Normal Ring"
+            }
+            ActionOutcome("Completed", "Phone ringer mode set to $label.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Ringer mode update failed: ${e.localizedMessage}")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun setSpeakerphoneOn(enabled: Boolean): ActionOutcome {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (enabled) {
+                    val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) {
+                        audioManager.setCommunicationDevice(speaker)
+                    } else {
+                        audioManager.isSpeakerphoneOn = true
+                    }
+                } else {
+                    audioManager.clearCommunicationDevice()
+                    audioManager.isSpeakerphoneOn = false
+                }
+            } else {
+                audioManager.isSpeakerphoneOn = enabled
+            }
+            ActionOutcome("Completed", "Speakerphone turned ${if (enabled) "ON" else "OFF"}.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Speakerphone control failed: ${e.localizedMessage}")
+        }
+    }
+
+    fun setAlarm(hour: Int, minute: Int, label: String = ""): ActionOutcome {
+        val h = hour.coerceIn(0, 23)
+        val m = minute.coerceIn(0, 59)
+        return runCatching {
+            val intent = Intent(android.provider.AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(android.provider.AlarmClock.EXTRA_HOUR, h)
+                putExtra(android.provider.AlarmClock.EXTRA_MINUTES, m)
+                if (label.isNotBlank()) putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label.trim())
+                putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            ActionOutcome("Dispatched", "Alarm set for %02d:%02d.".format(h, m))
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Unable to set alarm: ${e.localizedMessage}")
+        }
+    }
+
+    fun setTimer(seconds: Int, label: String = ""): ActionOutcome {
+        val s = seconds.coerceIn(1, 86_400)
+        return runCatching {
+            val intent = Intent(android.provider.AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(android.provider.AlarmClock.EXTRA_LENGTH, s)
+                if (label.isNotBlank()) putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label.trim())
+                putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            val mins = s / 60
+            val remSec = s % 60
+            val desc = when {
+                mins > 0 && remSec > 0 -> "${mins}m ${remSec}s"
+                mins > 0 -> "$mins min"
+                else -> "${remSec}s"
+            }
+            ActionOutcome("Dispatched", "Timer set for $desc.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Unable to set timer: ${e.localizedMessage}")
         }
     }
 
@@ -387,6 +504,11 @@ class NativeDeviceController(private val context: Context) {
     fun openSystemSettings(target: String): ActionOutcome {
         val action = when (target.lowercase(Locale.ROOT)) {
             "wifi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS
+            "data", "mobile_data", "internet" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_INTERNET_CONNECTIVITY else Settings.ACTION_WIRELESS_SETTINGS
+            "hotspot" -> Settings.ACTION_WIRELESS_SETTINGS
+            "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "battery" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
             "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
             "dnd" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS else Settings.ACTION_SOUND_SETTINGS
             "display" -> Settings.ACTION_DISPLAY_SETTINGS
@@ -584,6 +706,127 @@ class NativeDeviceController(private val context: Context) {
             else ActionOutcome("Completed", "Recent SMS (${rows.size}):\n${rows.joinToString("\n")}")
         }.getOrElse { e ->
             ActionOutcome("Error", "Could not read SMS inbox: ${e.localizedMessage}")
+        }
+    }
+
+    fun getBatteryStatusSummary(): ActionOutcome {
+        return runCatching {
+            val intent = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val status = intent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == android.os.BatteryManager.BATTERY_STATUS_FULL
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+            if (pct >= 0) {
+                ActionOutcome("Completed", "Battery is at $pct% (${if (charging) "Charging" else "Discharging"}).")
+            } else {
+                ActionOutcome("Error", "Battery telemetry unavailable.")
+            }
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Battery check failed: ${e.localizedMessage}")
+        }
+    }
+
+    fun getStorageSummary(): ActionOutcome {
+        return runCatching {
+            val stat = android.os.StatFs(android.os.Environment.getDataDirectory().path)
+            val availGb = stat.availableBytes / (1024.0 * 1024.0 * 1024.0)
+            val totalGb = stat.totalBytes / (1024.0 * 1024.0 * 1024.0)
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            val availRamMb = memInfo.availMem / (1024 * 1024)
+            ActionOutcome(
+                "Completed",
+                "Storage: ${"%.1f".format(availGb)} GB free of ${"%.1f".format(totalGb)} GB • Free RAM: $availRamMb MB."
+            )
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Storage check failed: ${e.localizedMessage}")
+        }
+    }
+
+    fun getNetworkStatusSummary(): ActionOutcome {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return ActionOutcome("Error", "ConnectivityManager unavailable.")
+            val network = cm.activeNetwork
+                ?: return ActionOutcome("Completed", "Device appears offline (no active network).")
+            val caps = cm.getNetworkCapabilities(network)
+                ?: return ActionOutcome("Completed", "Network state unavailable.")
+            val transports = buildList {
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) add("Wi-Fi")
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) add("Mobile Data")
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) add("Ethernet")
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) add("VPN")
+            }
+            val validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val transportStr = if (transports.isEmpty()) "Network" else transports.joinToString(" + ")
+            ActionOutcome(
+                "Completed",
+                "Connected via $transportStr (${if (validated) "Internet active" else "Checking connectivity"})."
+            )
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Network check failed: ${e.localizedMessage}")
+        }
+    }
+
+    fun readNotificationsSummary(limit: Int = 8): ActionOutcome {
+        if (!com.example.service.JarvisNotificationListenerService.isEnabledInSettings(context)) {
+            return ActionOutcome(
+                "Error",
+                "Notification Access is not enabled. Enable JARVIS Notification Listener in Permission Control Center."
+            )
+        }
+        val items = com.example.service.JarvisNotificationListenerService.notifications.value
+            .take(limit.coerceIn(1, 20))
+        if (items.isEmpty()) {
+            return ActionOutcome("Completed", "No active notifications right now.")
+        }
+        val summary = items.joinToString("\n") { n ->
+            val appShort = n.packageName.substringAfterLast('.')
+            val title = n.title.ifBlank { appShort }
+            val text = n.text.take(100)
+            "• [$appShort] $title: $text"
+        }
+        return ActionOutcome("Completed", "Notifications (${items.size}):\n$summary")
+    }
+
+    fun dismissAllNotifications(): ActionOutcome {
+        val svc = com.example.service.JarvisNotificationListenerService.instance
+            ?: return ActionOutcome(
+                "Error",
+                "Notification Listener is not active. Enable Notification Access in Permission Control Center."
+            )
+        return runCatching {
+            svc.cancelAllNotifications()
+            ActionOutcome("Completed", "Cleared all dismissible notifications.")
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Could not clear notifications: ${e.localizedMessage}")
+        }
+    }
+
+    fun replyToLatestNotification(senderOrApp: String?, replyText: String): ActionOutcome {
+        val svc = com.example.service.JarvisNotificationListenerService.instance
+            ?: return ActionOutcome("Error", "Notification Listener is not active.")
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty()) return ActionOutcome("Error", "Missing reply text.")
+        val needle = senderOrApp?.trim().orEmpty().lowercase(Locale.ROOT)
+        val candidates = com.example.service.JarvisNotificationListenerService.notifications.value.filter { it.canReply }
+        val target = if (needle.isNotEmpty()) {
+            candidates.firstOrNull {
+                it.title.lowercase(Locale.ROOT).contains(needle) ||
+                    it.packageName.lowercase(Locale.ROOT).contains(needle)
+            }
+        } else {
+            candidates.firstOrNull()
+        } ?: return ActionOutcome("Error", "No replyable notification found${if (needle.isNotEmpty()) " matching \"$senderOrApp\"" else ""}.")
+
+        val ok = svc.replyToNotification(target.key, cleanReply)
+        return if (ok) {
+            ActionOutcome("Completed", "Replied \"$cleanReply\" to ${target.title.ifBlank { target.packageName }}.")
+        } else {
+            ActionOutcome("Error", "Failed to send quick reply via notification.")
         }
     }
 

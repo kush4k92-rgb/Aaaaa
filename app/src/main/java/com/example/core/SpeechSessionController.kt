@@ -123,7 +123,8 @@ class SpeechSessionController(private val context: Context) {
         },
         onError = { err -> orchestrator.onError(err) },
         historyProvider = { getConversationMemorySnapshot() },
-        fastToolActionHandler = { intent -> fastStreamingToolHandler?.invoke(intent) }
+        fastToolActionHandler = { intent -> fastStreamingToolHandler?.invoke(intent) },
+        responseTimeLimitSecProvider = { responseTimeLimitSec }
     )
 
     @Volatile
@@ -161,20 +162,62 @@ class SpeechSessionController(private val context: Context) {
     private val _ttsProgress = MutableStateFlow<String?>(null)
     val ttsProgress: StateFlow<String?> = _ttsProgress.asStateFlow()
 
-    private val apiVoices = listOf(
-        VoiceOption("api_alloy", "Provider Voice • Alloy (Neutral)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_nova", "Provider Voice • Nova (Warm)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_shimmer", "Provider Voice • Shimmer (Soft)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_onyx", "Provider Voice • Onyx (Deep)", "en-US", "MALE", isApiVoice = true),
-        VoiceOption("api_echo", "Provider Voice • Echo (Clear)", "en-US", "MALE", isApiVoice = true),
-        VoiceOption("api_Kore", "Gemini Voice • Kore (Clear)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_Aoede", "Gemini Voice • Aoede (Expressive)", "en-US", "FEMALE", isApiVoice = true),
-        VoiceOption("api_Charon", "Gemini Voice • Charon (Deep)", "en-US", "MALE", isApiVoice = true),
-        VoiceOption("api_Puck", "Gemini Voice • Puck (Crisp)", "en-US", "MALE", isApiVoice = true),
-        VoiceOption("api_Fenrir", "Gemini Voice • Fenrir (Bold)", "en-US", "MALE", isApiVoice = true)
+    private data class VoicePreviewKey(
+        val providerId: String,
+        val modelId: String,
+        val voiceId: String,
+        val languageTag: String
     )
 
-    private val _availableVoices = MutableStateFlow(apiVoices)
+    private data class LastLiveSessionRequest(
+        val provider: ProviderProfileEntity,
+        val apiKey: String,
+        val systemInstruction: String,
+        val onUserTranscript: ((String) -> Unit)?,
+        val onAssistantReply: ((String) -> Unit)?,
+        val onToolCall: VoiceToolCallHandler?
+    )
+
+    private val previewCacheLock = Any()
+    private val previewAudioCache = object : LinkedHashMap<VoicePreviewKey, com.example.core.voice.SynthesizedAudio>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<VoicePreviewKey, com.example.core.voice.SynthesizedAudio>?): Boolean =
+            size > 24
+    }
+
+    @Volatile
+    private var responseTimeLimitSec: Int = 3
+    @Volatile
+    private var activeVad: VoiceActivityDetector? = null
+    @Volatile
+    private var lastLiveSessionRequest: LastLiveSessionRequest? = null
+
+    private fun buildVoiceOptionsForProtocol(protocol: String, vendor: String = "", baseUrl: String = ""): List<VoiceOption> {
+        val adapter = com.example.core.voice.adapters.VoiceProviderAdapterRegistry.resolve(
+            ProviderProfileEntity(
+                id = "roster_probe",
+                name = vendor,
+                tabType = "DIRECT",
+                vendor = vendor,
+                baseUrl = baseUrl,
+                protocol = protocol,
+                modelId = ""
+            )
+        )
+        val presets = adapter.capabilities.defaultVoices.ifEmpty {
+            com.example.core.voice.adapters.GeminiVoiceAdapter().capabilities.defaultVoices
+        }
+        return presets.map { p ->
+            VoiceOption(
+                id = p.id,
+                displayName = p.label,
+                locale = "en-US",
+                gender = p.gender,
+                isApiVoice = true
+            )
+        }
+    }
+
+    private val _availableVoices = MutableStateFlow(buildVoiceOptionsForProtocol("gemini", "Gemini"))
     val availableVoices: StateFlow<List<VoiceOption>> = _availableVoices.asStateFlow()
 
     private val _audioApiReady = MutableStateFlow(true)
@@ -298,6 +341,41 @@ class SpeechSessionController(private val context: Context) {
         orchestrator.attachServiceScope(scopeOverride)
     }
 
+    fun setResponseTimeLimitSec(limitSec: Int) {
+        val clamped = limitSec.coerceIn(1, 15)
+        responseTimeLimitSec = clamped
+        activeVad?.applyResponseSpeedTarget(clamped)
+        streamingPipeline.applyResponseSpeedTarget(clamped)
+    }
+
+    fun syncAvailableVoicesForProvider(provider: ProviderProfileEntity?) {
+        val target = provider ?: configuredVoiceProvider
+        val roster = if (target == null) {
+            buildVoiceOptionsForProtocol("gemini", "Gemini")
+        } else {
+            buildVoiceOptionsForProtocol(target.protocol, target.vendor, target.baseUrl)
+        }
+        if (_availableVoices.value != roster) {
+            _availableVoices.value = roster
+        }
+    }
+
+    fun onSelectedVoiceChanged(newVoiceId: String) {
+        val clean = newVoiceId.trim()
+        if (clean.isEmpty()) return
+        val activeReq = lastLiveSessionRequest ?: return
+        if (!orchestrator.isUserVoiceSessionActive.value || nativePipeline?.isActive != true) return
+        startLiveVoiceSession(
+            provider = activeReq.provider,
+            apiKey = activeReq.apiKey,
+            voiceId = clean,
+            systemInstruction = activeReq.systemInstruction,
+            onUserTranscript = activeReq.onUserTranscript,
+            onAssistantReply = activeReq.onAssistantReply,
+            onToolCall = activeReq.onToolCall
+        )
+    }
+
     fun updateActiveVoiceConfig(
         provider: ProviderProfileEntity?,
         apiKey: String?,
@@ -307,6 +385,7 @@ class SpeechSessionController(private val context: Context) {
         configuredVoiceProvider = provider
         configuredVoiceApiKey = apiKey?.trim()?.takeIf { it.isNotBlank() }
         configuredVoiceModelId = voiceModelId.trim().ifBlank { provider?.modelId.orEmpty() }
+        syncAvailableVoicesForProvider(provider)
         val ready = provider != null && !configuredVoiceApiKey.isNullOrBlank() && configuredVoiceModelId.isNotBlank()
         _audioApiReady.value = ready
         if (ready) {
@@ -387,7 +466,7 @@ class SpeechSessionController(private val context: Context) {
             }
         }
 
-        val cleanVoice = VoiceSanitizer.sanitizeForProtocol(
+        val cleanVoice = VoiceSanitizer.migrateVoiceForProtocol(
             protocol = proto,
             rawVoice = voiceId,
             forRealtime = true,
@@ -398,7 +477,16 @@ class SpeechSessionController(private val context: Context) {
 
         activeUserTranscriptListener = onUserTranscript
         activeAssistantTranscriptListener = onAssistantReply
+        lastLiveSessionRequest = LastLiveSessionRequest(
+            provider = effectiveProv,
+            apiKey = effectiveKey,
+            systemInstruction = systemInstruction,
+            onUserTranscript = onUserTranscript,
+            onAssistantReply = onAssistantReply,
+            onToolCall = onToolCall
+        )
 
+        val vadProfile = VoiceActivityDetector.silenceProfileForTargetSec(responseTimeLimitSec)
         val config = TransportSessionConfig(
             providerLabel = effectiveProv.name.ifBlank { effectiveProv.vendor },
             baseUrl = effectiveProv.baseUrl,
@@ -407,7 +495,8 @@ class SpeechSessionController(private val context: Context) {
             apiKey = effectiveKey,
             voiceName = cleanVoice,
             systemInstruction = enrichedInstruction,
-            serverVadSilenceMs = 850,
+            serverVadSilenceMs = vadProfile.normalMs.toInt().coerceIn(700, 1800),
+            responseTimeLimitSec = responseTimeLimitSec,
             tools = LiveToolCatalog.coreDeclarations()
         )
 
@@ -415,10 +504,14 @@ class SpeechSessionController(private val context: Context) {
         val previousNative = nativePipeline
         val myGen = nativeSessionGen.incrementAndGet()
         var latestResumption: String? = null
+        val vad = VoiceActivityDetector(maxUtteranceMs = 30_000L, bargeInHoldMs = 165L).apply {
+            applyResponseSpeedTarget(responseTimeLimitSec)
+        }
+        activeVad = vad
         val pipeline = NativeSpeechToSpeechPipeline(
             transport = transport,
             audioEngine = audioEngine,
-            vad = VoiceActivityDetector(maxUtteranceMs = 30_000L, bargeInHoldMs = 165L),
+            vad = vad,
             latencyTracker = latencyTracker,
             onStateChanged = { st ->
                 if (nativeSessionGen.get() == myGen) onVoiceStateTransition(st)
@@ -711,7 +804,9 @@ class SpeechSessionController(private val context: Context) {
         voiceId: String,
         @Suppress("UNUSED_PARAMETER") rate: Float = 1.0f,
         activeProvider: ProviderProfileEntity? = null,
-        apiKey: String? = null
+        apiKey: String? = null,
+        languageTag: String = "",
+        usePreviewCache: Boolean = false
     ) {
         val clean = text.trim()
         if (clean.isEmpty()) return
@@ -727,7 +822,15 @@ class SpeechSessionController(private val context: Context) {
         }
         oneShotTtsJob?.cancel()
         oneShotTtsJob = effectiveScope.launch {
-            speakWithResult(clean, voiceId, rate, prov, key)
+            speakWithResult(
+                text = clean,
+                voiceId = voiceId,
+                rate = rate,
+                activeProvider = prov,
+                apiKey = key,
+                languageTag = languageTag,
+                usePreviewCache = usePreviewCache
+            )
         }
     }
 
@@ -736,7 +839,9 @@ class SpeechSessionController(private val context: Context) {
         voiceId: String,
         @Suppress("UNUSED_PARAMETER") rate: Float = 1.0f,
         activeProvider: ProviderProfileEntity? = null,
-        apiKey: String? = null
+        apiKey: String? = null,
+        languageTag: String = "",
+        usePreviewCache: Boolean = false
     ): Pair<Boolean, String> {
         val clean = text.trim()
         if (clean.isEmpty()) return true to "Nothing to speak"
@@ -753,12 +858,39 @@ class SpeechSessionController(private val context: Context) {
             return false to err.userMessage
         }
         val slot = ResolvedModelSlot(VoiceSlotType.TTS, prov, prov.modelId, key)
-        val cleanVoice = VoiceSanitizer.sanitizeForProtocol(
+        val cleanVoice = VoiceSanitizer.migrateVoiceForProtocol(
             protocol = prov.protocol,
             rawVoice = voiceId,
             forRealtime = false,
             fallbackModel = prov.modelId
         )
+        val cacheKey = VoicePreviewKey(
+            providerId = prov.id,
+            modelId = prov.modelId,
+            voiceId = cleanVoice,
+            languageTag = languageTag.trim().lowercase(Locale.ROOT)
+        )
+        if (usePreviewCache) {
+            val cached = synchronized(previewCacheLock) { previewAudioCache[cacheKey] }
+            if (cached != null && cached.pcm16.isNotEmpty()) {
+                audioEngine.requestAudioFocus()
+                mainHandler.post { _state.value = SessionVisualState.SPEAKING }
+                audioEngine.enqueuePlayback(
+                    pcm16 = cached.pcm16,
+                    sampleRateHz = cached.sampleRateHz,
+                    scope = effectiveScope
+                ) { playing ->
+                    if (!playing && !orchestrator.isUserVoiceSessionActive.value) {
+                        mainHandler.post {
+                            if (_state.value == SessionVisualState.SPEAKING) {
+                                _state.value = SessionVisualState.IDLE
+                            }
+                        }
+                    }
+                }
+                return true to "Playing (cached)"
+            }
+        }
         val chunks = if (clean.length > 180) {
             val chunker = SentenceChunker()
             (chunker.append(clean) + chunker.flush()).filter { it.isNotBlank() }.ifEmpty { listOf(clean) }
@@ -768,6 +900,31 @@ class SpeechSessionController(private val context: Context) {
         audioEngine.requestAudioFocus()
         mainHandler.post { _state.value = SessionVisualState.SPEAKING }
         val turnId = latencyTracker.startTurn("TEXT_TO_VOICE", prov.name.ifBlank { prov.vendor }, prov.modelId)
+        if (usePreviewCache && chunks.size == 1) {
+            when (val synth = streamingPipeline.synthesizeSpeechWithSlot(slot, clean, cleanVoice)) {
+                is SlotResult.Failure -> {
+                    latchVoiceError(synth.error)
+                    return false to synth.error.userMessage
+                }
+                is SlotResult.Success -> {
+                    synchronized(previewCacheLock) { previewAudioCache[cacheKey] = synth.value }
+                    audioEngine.enqueuePlayback(
+                        pcm16 = synth.value.pcm16,
+                        sampleRateHz = synth.value.sampleRateHz,
+                        scope = effectiveScope
+                    ) { playing ->
+                        if (!playing && !orchestrator.isUserVoiceSessionActive.value) {
+                            mainHandler.post {
+                                if (_state.value == SessionVisualState.SPEAKING) {
+                                    _state.value = SessionVisualState.IDLE
+                                }
+                            }
+                        }
+                    }
+                    return true to "Playing"
+                }
+            }
+        }
         for ((index, phrase) in chunks.withIndex()) {
             currentCoroutineContext().ensureActive()
             val isLast = index == chunks.lastIndex

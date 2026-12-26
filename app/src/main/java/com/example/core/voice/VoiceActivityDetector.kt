@@ -98,9 +98,9 @@ class PreRollPcmBuffer(
 class VoiceActivityDetector(
     val minSpeechMs: Long = 160L,
     val endOfSpeechSilenceMs: Long? = null,
-    val shortCommandSilenceMs: Long = 400L,
-    val normalSentenceSilenceMs: Long = 680L,
-    val hesitationSilenceMs: Long = 1450L,
+    @Volatile var shortCommandSilenceMs: Long = 380L,
+    @Volatile var normalSentenceSilenceMs: Long = 580L,
+    @Volatile var hesitationSilenceMs: Long = 1150L,
     val maxUtteranceMs: Long = 30_000L,
     val bargeInHoldMs: Long = 165L,
     val baseSpeechThreshold: Float = 0.052f,
@@ -145,6 +145,13 @@ class VoiceActivityDetector(
         bargeInStartedAtMs = 0L
         bargeInEmittedForCurrentBurst = false
         preRollBuffer.clear()
+    }
+
+    fun applyResponseSpeedTarget(targetSec: Int) {
+        val profile = silenceProfileForTargetSec(targetSec)
+        shortCommandSilenceMs = profile.shortMs
+        normalSentenceSilenceMs = profile.normalMs
+        hesitationSilenceMs = profile.hesitationMs
     }
 
     fun pushPreRollFrame(pcm16: ByteArray, length: Int = pcm16.size) {
@@ -297,7 +304,15 @@ class VoiceActivityDetector(
         return signals
     }
 
+    data class SilenceProfile(val shortMs: Long, val normalMs: Long, val hesitationMs: Long)
+
     companion object {
+        fun silenceProfileForTargetSec(targetSec: Int): SilenceProfile = when (targetSec.coerceIn(1, 15)) {
+            in 1..2 -> SilenceProfile(shortMs = 280L, normalMs = 420L, hesitationMs = 800L)
+            in 3..5 -> SilenceProfile(shortMs = 380L, normalMs = 580L, hesitationMs = 1150L)
+            else -> SilenceProfile(shortMs = 450L, normalMs = 750L, hesitationMs = 1550L)
+        }
+
         private val SHORT_COMMAND_WORDS = setOf(
             "haan", "han", "ji", "nahi", "na", "ruko", "stop", "bas", "chalo",
             "hello", "hi", "hey", "ok", "okay", "yes", "no", "theek", "thik", "done", "cancel",

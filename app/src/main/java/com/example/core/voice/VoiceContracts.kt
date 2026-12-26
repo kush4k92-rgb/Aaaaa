@@ -305,20 +305,43 @@ typealias VoiceToolCallHandler = suspend (
 ) -> String
 
 object VoiceSanitizer {
-    val GEMINI_ALLOWED_VOICES = listOf("Kore", "Aoede", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr")
+    val GEMINI_ALLOWED_VOICES = listOf(
+        "Charon", "Fenrir", "Puck", "Orus", "Algenib", "Enceladus",
+        "Kore", "Aoede", "Leda", "Zephyr", "Autonoe", "Callirrhoe"
+    )
     val OPENAI_REALTIME_ALLOWED_VOICES = listOf("nova", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
     val OPENAI_TTS_ALLOWED_VOICES = OPENAI_REALTIME_ALLOWED_VOICES + listOf("onyx", "fable")
     val ELEVENLABS_DEFAULT_VOICES = setOf("EXAVITQu4vr4xnSDxMaL", "21m00Tcm4TlvDq8ikWAM", "pNInz6obpgDQGcFmaJgB", "ErXwobaYiN019PkySvjV")
 
-    fun sanitizeGeminiVoice(raw: String?): String {
+    fun migrateGeminiVoice(raw: String?): String {
         val clean = raw.orEmpty().removePrefix("api_").trim()
-        return GEMINI_ALLOWED_VOICES.firstOrNull { it.equals(clean, ignoreCase = true) } ?: "Kore"
+        GEMINI_ALLOWED_VOICES.firstOrNull { it.equals(clean, ignoreCase = true) }?.let { return it }
+        return when (clean.lowercase()) {
+            "onyx" -> "Charon"
+            "echo" -> "Puck"
+            "ash", "verse", "ballad", "fable" -> "Fenrir"
+            "alloy", "nova", "shimmer", "coral", "sage", "marin", "cedar" -> "Kore"
+            else -> "Kore"
+        }
     }
+
+    fun sanitizeGeminiVoice(raw: String?): String = migrateGeminiVoice(raw)
 
     fun sanitizeOpenAiVoice(raw: String?, realtimeOnly: Boolean = true): String {
         val clean = raw.orEmpty().removePrefix("api_").trim()
         val allowed = if (realtimeOnly) OPENAI_REALTIME_ALLOWED_VOICES else OPENAI_TTS_ALLOWED_VOICES
-        return allowed.firstOrNull { it.equals(clean, ignoreCase = true) } ?: "nova"
+        allowed.firstOrNull { it.equals(clean, ignoreCase = true) }?.let { return it }
+        return when (clean.lowercase()) {
+            "onyx" -> if (realtimeOnly) "ash" else "onyx"
+            "charon", "algenib" -> if (realtimeOnly) "ash" else "onyx"
+            "puck", "orus" -> "echo"
+            "fenrir" -> "verse"
+            "enceladus" -> "ash"
+            "aoede", "autonoe" -> "nova"
+            "leda", "zephyr", "callirrhoe" -> "shimmer"
+            "kore" -> "alloy"
+            else -> "nova"
+        }
     }
 
     fun sanitizeElevenLabsVoice(raw: String?): String {
@@ -337,13 +360,20 @@ object VoiceSanitizer {
         return "aura-asteria-en"
     }
 
+    fun migrateVoiceForProtocol(
+        protocol: String,
+        rawVoice: String?,
+        forRealtime: Boolean = true,
+        fallbackModel: String = ""
+    ): String = when (protocol.lowercase()) {
+        "gemini" -> migrateGeminiVoice(rawVoice)
+        "elevenlabs" -> sanitizeElevenLabsVoice(rawVoice)
+        "deepgram" -> sanitizeDeepgramVoice(rawVoice, fallbackModel)
+        else -> sanitizeOpenAiVoice(rawVoice, realtimeOnly = forRealtime)
+    }
+
     fun sanitizeForProtocol(protocol: String, rawVoice: String?, forRealtime: Boolean = true, fallbackModel: String = ""): String =
-        when (protocol.lowercase()) {
-            "gemini" -> sanitizeGeminiVoice(rawVoice)
-            "elevenlabs" -> sanitizeElevenLabsVoice(rawVoice)
-            "deepgram" -> sanitizeDeepgramVoice(rawVoice, fallbackModel)
-            else -> sanitizeOpenAiVoice(rawVoice, realtimeOnly = forRealtime)
-        }
+        migrateVoiceForProtocol(protocol, rawVoice, forRealtime, fallbackModel)
 }
 
 fun sanitizePlainText(raw: String, maxLen: Int = 180): String {
