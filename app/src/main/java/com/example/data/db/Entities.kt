@@ -68,9 +68,9 @@ data class ProviderProfileEntity(
     @PrimaryKey val id: String,
     val name: String,
     val tabType: String, // DIRECT, CUSTOM
-    val vendor: String, // Gemini, OpenAI, Claude, Grok, DeepSeek, OpenRouter, Custom
+    val vendor: String, // Gemini, OpenAI, Claude, Grok, DeepSeek, OpenRouter, Groq, ElevenLabs, Deepgram, Custom
     val baseUrl: String,
-    val protocol: String, // gemini, openai_compat, anthropic
+    val protocol: String, // gemini, openai_compat, anthropic, elevenlabs, deepgram
     val modelId: String,
     val isFreeModel: Boolean = false,
     val isDefault: Boolean = false,
@@ -78,7 +78,12 @@ data class ProviderProfileEntity(
     val hasApiKey: Boolean = false,
     val lastTestOk: Boolean? = null,
     val lastTestNote: String = "",
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isEnabled: Boolean = true,
+    val pinOrder: Int? = null, // null = Available, 1..N = Pinned Priority 1..N
+    val capabilitiesCsv: String = "",
+    val verifiedModelsCsv: String = "",
+    val lastLatencyMs: Long = 0L
 )
 
 @Entity(tableName = "memories")

@@ -41,6 +41,31 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+data class PreservedPendingRequest(
+    val id: String = UUID.randomUUID().toString(),
+    val userText: String,
+    val sourceMode: String = "TEXT",
+    val visionImageBytes: ByteArray? = null,
+    val threadId: String = "default_thread",
+    val failureReason: String,
+    val attemptsSummary: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PreservedPendingRequest) return false
+        return id == other.id && userText == other.userText && sourceMode == other.sourceMode && failureReason == other.failureReason
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + userText.hashCode()
+        result = 31 * result + sourceMode.hashCode()
+        result = 31 * result + failureReason.hashCode()
+        return result
+    }
+}
+
 /**
  * Lifecycle-safe ViewModel for the shared Chat/Voice/Vision conversation thread,
  * SpeechSessionController state machine, NLU routing, and ToolRegistry execution.
@@ -117,12 +142,16 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
 
+    private val _preservedRequest = MutableStateFlow<PreservedPendingRequest?>(null)
+    val preservedRequest: StateFlow<PreservedPendingRequest?> = _preservedRequest.asStateFlow()
+
     private val crashGuard = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException) {
             _isGenerating.value = false
             _streamingPreview.value = ""
-            _bannerMessage.value = "Recovered from error: ${throwable.localizedMessage ?: "unexpected failure"}"
-            speechController.setState(SessionVisualState.ERROR, throwable.localizedMessage)
+            val safeMsg = com.example.core.SecretRedactor.redactSecrets(throwable.localizedMessage ?: "unexpected failure")
+            _bannerMessage.value = "Recovered from error: $safeMsg"
+            speechController.setState(SessionVisualState.ERROR, safeMsg)
         }
     }
 
@@ -154,6 +183,19 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     fun showBanner(msg: String) { _bannerMessage.value = msg }
     fun clearBanner() { _bannerMessage.value = null }
     fun setPendingAttachment(att: PendingAttachment?) { _pendingAttachment.value = att }
+    fun dismissPreservedRequest() { _preservedRequest.value = null }
+
+    fun retryPreservedRequest(onVisionResult: ((Boolean, String) -> Unit)? = null) {
+        val preserved = _preservedRequest.value ?: return
+        _preservedRequest.value = null
+        if (preserved.visionImageBytes != null) {
+            askVisionQuestion(preserved.userText, preserved.visionImageBytes) { ok, ans ->
+                onVisionResult?.invoke(ok, ans)
+            }
+        } else {
+            submitUserInput(preserved.userText, sourceMode = preserved.sourceMode)
+        }
+    }
 
     fun disableLocalOnly() {
         viewModelScope.launch {
@@ -232,8 +274,36 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                     when (pipelineMode) {
                         com.example.core.voice.VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH -> {
                             val liveSlot = s.liveVoiceSlot
-                            val resolved = resolveLockedSlot(liveSlot, com.example.core.voice.VoiceSlotType.LIVE_VOICE, allProviders)
-                            if (resolved == null) {
+                            val lockedResolved = resolveLockedSlot(liveSlot, com.example.core.voice.VoiceSlotType.LIVE_VOICE, allProviders)
+                            val cascadeTargets = app.cascadeRouter.buildSequentialPlan(
+                                capability = com.example.core.CapabilityType.LIVE_VOICE,
+                                providers = allProviders,
+                                settings = s,
+                                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                                discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+                                preferredModelOverride = lockedResolved?.modelId,
+                                preferredProviderIdOverride = lockedResolved?.provider?.id
+                            )
+                            val chosenTarget = if (!s.autoRoutingEnabled) {
+                                lockedResolved?.let {
+                                    com.example.core.CascadeTarget(
+                                        provider = it.provider.copy(modelId = it.modelId),
+                                        modelId = it.modelId,
+                                        tier = 1,
+                                        apiKey = it.apiKey
+                                    )
+                                } ?: cascadeTargets.firstOrNull()
+                            } else {
+                                cascadeTargets.firstOrNull() ?: lockedResolved?.let {
+                                    com.example.core.CascadeTarget(
+                                        provider = it.provider.copy(modelId = it.modelId),
+                                        modelId = it.modelId,
+                                        tier = 1,
+                                        apiKey = it.apiKey
+                                    )
+                                }
+                            }
+                            if (chosenTarget == null) {
                                 speechController.latchVoiceError(
                                     com.example.core.voice.VoiceError.SlotNotConfigured(
                                         com.example.core.voice.VoiceSlotType.LIVE_VOICE.displayTitle
@@ -241,11 +311,16 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                                 )
                                 return@launch
                             }
-                            // Strictly Native Live Speech-to-Speech via liveVoiceSlot — NO silent downgrade to REST STT/TTS!
+                            val perProviderVoice = s.voiceIdForProvider(chosenTarget.provider.id)
+                            val effectiveVoice = com.example.core.voice.VoiceSanitizer.sanitizeForProtocol(
+                                chosenTarget.provider.protocol,
+                                perProviderVoice
+                            )
+                            // Strictly Native Live Speech-to-Speech — NO silent downgrade to Android TTS or SpeechRecognizer!
                             speechController.startLiveVoiceSession(
-                                provider = resolved.provider.copy(modelId = resolved.modelId),
-                                apiKey = resolved.apiKey,
-                                voiceId = s.selectedVoiceId,
+                                provider = chosenTarget.provider.copy(modelId = chosenTarget.modelId),
+                                apiKey = chosenTarget.apiKey,
+                                voiceId = effectiveVoice,
                                 onUserTranscript = { spoken ->
                                     viewModelScope.launch(Dispatchers.IO + crashGuard) {
                                         mirrorVoiceMessageToChat("user", spoken, toolName = "Live Voice")
@@ -263,13 +338,69 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                         }
                         com.example.core.voice.VoicePipelineMode.STREAMING_STT_BRAIN_TTS -> {
                             val sttResolved = resolveLockedSlot(s.sttSlot, com.example.core.voice.VoiceSlotType.STT, allProviders)
+                                ?: if (s.autoRoutingEnabled) {
+                                    app.cascadeRouter.buildSequentialPlan(
+                                        capability = com.example.core.CapabilityType.STT,
+                                        providers = allProviders,
+                                        settings = s,
+                                        keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                                        discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) }
+                                    ).firstOrNull()?.let { target ->
+                                        com.example.core.voice.ResolvedModelSlot(
+                                            slotType = com.example.core.voice.VoiceSlotType.STT,
+                                            provider = target.provider,
+                                            modelId = target.modelId,
+                                            apiKey = target.apiKey.orEmpty(),
+                                            isStreamingCapable = target.provider.protocol.equals("deepgram", true)
+                                        )
+                                    }
+                                } else null
                             val brainResolved = resolveLockedSlot(s.aiBrainSlot, com.example.core.voice.VoiceSlotType.AI_BRAIN, allProviders)
+                                ?: if (s.autoRoutingEnabled) {
+                                    app.cascadeRouter.buildSequentialPlan(
+                                        capability = com.example.core.CapabilityType.CHAT_BRAIN,
+                                        providers = allProviders,
+                                        settings = s,
+                                        keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                                        discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) }
+                                    ).firstOrNull()?.let { target ->
+                                        com.example.core.voice.ResolvedModelSlot(
+                                            slotType = com.example.core.voice.VoiceSlotType.AI_BRAIN,
+                                            provider = target.provider,
+                                            modelId = target.modelId,
+                                            apiKey = target.apiKey.orEmpty()
+                                        )
+                                    }
+                                } else null
                             val ttsResolved = resolveLockedSlot(s.ttsSlot, com.example.core.voice.VoiceSlotType.TTS, allProviders)
+                                ?: if (s.autoRoutingEnabled) {
+                                    app.cascadeRouter.buildSequentialPlan(
+                                        capability = com.example.core.CapabilityType.TTS,
+                                        providers = allProviders,
+                                        settings = s,
+                                        keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                                        discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) }
+                                    ).firstOrNull()?.let { target ->
+                                        com.example.core.voice.ResolvedModelSlot(
+                                            slotType = com.example.core.voice.VoiceSlotType.TTS,
+                                            provider = target.provider,
+                                            modelId = target.modelId,
+                                            apiKey = target.apiKey.orEmpty(),
+                                            voiceId = s.voiceIdForProvider(target.provider.id)
+                                        )
+                                    }
+                                } else null
+                            val rawVoice = ttsResolved?.voiceId?.ifBlank { null }
+                                ?: ttsResolved?.let { s.voiceIdForProvider(it.provider.id) }
+                                ?: s.selectedVoiceId
+                            val sanitizedVoice = ttsResolved?.let {
+                                com.example.core.voice.VoiceSanitizer.sanitizeForProtocol(it.provider.protocol, rawVoice)
+                            } ?: rawVoice
                             speechController.startStreamingVoiceSession(
                                 sttSlot = sttResolved,
                                 brainSlot = brainResolved,
                                 ttsSlot = ttsResolved,
-                                voiceId = s.selectedVoiceId,
+                                voiceId = sanitizedVoice,
                                 languageTag = langTag,
                                 systemPrompt = s.customInstructions.ifBlank {
                                     com.example.core.SpeechSessionController.DEFAULT_SYSTEM_INSTRUCTION
@@ -429,19 +560,38 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 val ratio = args["aspect_ratio"].orEmpty().trim().ifBlank { "1:1" }
                 if (prompt.isBlank()) return "Missing image prompt."
                 val allProviders = dao.getAllProvidersOnce()
-                val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
-                    ?: return "No AI provider configured. Add an API key in Settings → AI Providers."
-                val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
-                val imgProv = chosen.copy(modelId = s.imageModelId.ifBlank { chosen.modelId })
-                val res = app.mediaClient.generateImage(
-                    provider = imgProv,
-                    apiKey = apiKey,
-                    prompt = prompt,
-                    aspectRatio = ratio,
-                    freeModelsOnly = s.freeModelsOnly,
-                    localOnly = s.localOnly
-                )
-                if (res.ok && res.imageBytes != null) {
+                if (allProviders.none { it.isEnabled }) {
+                    return "No enabled AI provider configured. Add an API key in Settings → AI Providers."
+                }
+                val cascade = app.cascadeRouter.executeSequential(
+                    capability = com.example.core.CapabilityType.IMAGE,
+                    providers = allProviders,
+                    settings = s,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                    discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+                    preferredModelOverride = s.imageModelId.takeIf { it.isNotBlank() }
+                ) { target ->
+                    val imgRes = app.mediaClient.generateImage(
+                        provider = target.provider,
+                        apiKey = target.apiKey,
+                        prompt = prompt,
+                        aspectRatio = ratio,
+                        freeModelsOnly = s.freeModelsOnly,
+                        localOnly = s.localOnly
+                    )
+                    if (imgRes.ok && imgRes.imageBytes != null) {
+                        com.example.core.StepOutcome(ok = true, value = imgRes)
+                    } else {
+                        com.example.core.StepOutcome(
+                            ok = false,
+                            httpCode = imgRes.httpStatus,
+                            errorMessage = imgRes.error,
+                            nonRecoverablePolicyBlock = imgRes.blockedByLocalOnly
+                        )
+                    }
+                }
+                val res = cascade.value
+                if (cascade.ok && res != null && res.imageBytes != null) {
                     val outDir = java.io.File(app.filesDir, "studio_images").apply { mkdirs() }
                     val ext = if (res.mimeType.contains("jpeg", true)) "jpg" else "png"
                     val outFile = java.io.File(outDir, "voice_img_${System.currentTimeMillis()}.$ext")
@@ -461,7 +611,7 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                     mirrorVoiceMessageToChat("assistant", summary, toolName = "generate_image")
                     summary
                 } else {
-                    val err = "Image generation failed: ${res.error.ifBlank { "unknown error" }}"
+                    val err = "Image generation failed: ${cascade.summaryError.ifBlank { "unknown error" }}"
                     mirrorVoiceMessageToChat("assistant", err, toolName = "generate_image")
                     err
                 }
@@ -654,13 +804,14 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     private suspend fun emitCallSummaryCard(payload: com.example.core.CallSummaryPayload) {
         val threadId = ensureActiveThread()
         val s = settings.value
-        val chosen = dao.getAllProvidersOnce().let { list ->
-            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
-        }
-        val apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
+        val allProviders = dao.getAllProvidersOnce()
+        var chosen = allProviders.firstOrNull { it.isEnabled && it.pinOrder == 1 }
+            ?: allProviders.firstOrNull { it.isEnabled && it.isDefault }
+            ?: allProviders.firstOrNull { it.isEnabled }
+        var apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
         var finalSummary = payload.formattedMarkdown
 
-        if (chosen != null && !s.localOnly && payload.turns.isNotEmpty()) {
+        if (allProviders.any { it.isEnabled } && payload.turns.isNotEmpty()) {
             val transcriptBlock = payload.turns.joinToString("\n") { "${it.speaker}: ${it.text}" }
             val summaryPrompt = """
 Summarize this phone call cleanly in Markdown using these exact 5 bullet headings:
@@ -673,21 +824,41 @@ Summarize this phone call cleanly in Markdown using these exact 5 bullet heading
 Transcript:
 $transcriptBlock
 """.trimIndent()
-            val chatProv = chosen.copy(modelId = s.chatModelId.ifBlank { chosen.modelId })
-            val aiRes = aiClient.chat(
-                provider = chatProv,
-                apiKey = apiKey,
-                systemPrompt = "You write concise, structured phone call summaries in clear Hinglish/English.",
-                history = listOf(ChatMessageEntity("call_sum", threadId, "user", summaryPrompt)),
-                routerMode = RouterMode.FAST,
-                freeModelsOnly = s.freeModelsOnly,
-                localOnly = s.localOnly,
-                maxTokensOverride = 600,
-                temperatureOverride = 0.2,
-                includeFormatInstruction = false
-            )
-            if (aiRes.ok && aiRes.text.isNotBlank()) {
-                finalSummary = aiRes.text.trim()
+            val cascade = app.cascadeRouter.executeSequential(
+                capability = com.example.core.CapabilityType.CHAT_BRAIN,
+                providers = allProviders,
+                settings = s,
+                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+                preferredModelOverride = s.chatModelId.takeIf { it.isNotBlank() }
+            ) { target ->
+                val aiRes = aiClient.chat(
+                    provider = target.provider,
+                    apiKey = target.apiKey,
+                    systemPrompt = "You write concise, structured phone call summaries in clear Hinglish/English.",
+                    history = listOf(ChatMessageEntity("call_sum", threadId, "user", summaryPrompt)),
+                    routerMode = RouterMode.FAST,
+                    freeModelsOnly = s.freeModelsOnly,
+                    localOnly = s.localOnly,
+                    maxTokensOverride = 600,
+                    temperatureOverride = 0.2,
+                    includeFormatInstruction = false
+                )
+                if (aiRes.ok && aiRes.text.isNotBlank()) {
+                    com.example.core.StepOutcome(ok = true, value = aiRes)
+                } else {
+                    com.example.core.StepOutcome(
+                        ok = false,
+                        httpCode = aiRes.httpStatus,
+                        retryAfterSeconds = aiRes.retryAfterSeconds,
+                        errorMessage = aiRes.error
+                    )
+                }
+            }
+            if (cascade.ok && cascade.value != null) {
+                finalSummary = cascade.value.text.trim()
+                chosen = cascade.winningProvider
+                apiKey = chosen?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
             }
         }
 
@@ -923,36 +1094,25 @@ $transcriptBlock
             com.example.core.voice.VoiceSlotType.AI_BRAIN,
             allProviders
         )
-        val chosen = lockedBrain?.provider ?: allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
+        val enabledProviders = allProviders.filter { it.isEnabled }
         val citationHit = findKnowledgeCitation(userQuery)
 
-        if (currentSettings.localOnly && chosen != null) {
-            val policyErr = aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, localOnly = true)
-            if (policyErr != null) {
-                speechController.setState(SessionVisualState.IDLE)
-                val msg = buildString {
-                    append(policyErr)
-                    if (citationHit != null) append("\n\nLocal Knowledge Hit [${citationHit.first}]:\n").append(citationHit.second)
-                }
-                emitAssistantMessage(threadId, msg, sourceMode, "Local Policy", "Blocked", citationHit?.first, speakReply = false)
-                return
-            }
-        } else if (currentSettings.localOnly && chosen == null) {
-            speechController.setState(SessionVisualState.IDLE)
-            val msg = buildString {
-                append("Local Only mode is ON, so external AI API calls are blocked. Turn off Local Only or configure a local loopback endpoint.")
-                if (citationHit != null) append("\n\nLocal Knowledge Hit [${citationHit.first}]:\n").append(citationHit.second)
-            }
-            emitAssistantMessage(threadId, msg, sourceMode, "Local Policy", "Blocked", citationHit?.first, speakReply = false)
-            return
-        }
-
-        if (chosen == null) {
+        if (enabledProviders.isEmpty()) {
             speechController.setState(SessionVisualState.IDLE)
             val fallbackMsg = buildString {
-                append("No AI provider configured yet. Add your own API key in Settings → AI Providers (Gemini, OpenAI, Claude, Grok, DeepSeek, OpenRouter, or Custom API).")
+                if (allProviders.isEmpty()) {
+                    append("No AI provider configured yet. Add your own API key in Settings → AI Providers (Gemini, OpenAI, Groq, OpenRouter, Claude, Grok, DeepSeek, or Custom API).")
+                } else {
+                    append("All saved AI providers are currently disabled. Enable at least one provider in Settings → AI Providers.")
+                }
                 if (citationHit != null) append("\n\nLocal Knowledge Hit [${citationHit.first}]:\n").append(citationHit.second)
             }
+            _preservedRequest.value = PreservedPendingRequest(
+                userText = userQuery,
+                sourceMode = sourceMode,
+                threadId = threadId,
+                failureReason = "No enabled AI provider"
+            )
             emitAssistantMessage(
                 threadId, fallbackMsg, sourceMode,
                 if (citationHit != null) "Knowledge Citation" else "Provider Router",
@@ -962,11 +1122,6 @@ $transcriptBlock
             return
         }
 
-        val effectiveChatProvider = chosen.copy(
-            modelId = lockedBrain?.modelId ?: currentSettings.chatModelId.ifBlank { chosen.modelId }
-        )
-        val apiKey = lockedBrain?.apiKey?.takeIf { it.isNotBlank() }
-            ?: if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val memoriesText = dao.getAllMemoriesOnce().take(12).joinToString("\n") { "- ${it.label}: ${it.value}" }
         val accessibilityEnabled = com.example.service.JarvisAccessibilityService.isEnabledInSettings(app)
         val installedAppsCount = runCatching { deviceController.discoverLaunchableApps().size }.getOrDefault(0)
@@ -1000,17 +1155,41 @@ $transcriptBlock
         _isGenerating.value = true
         _streamingPreview.value = ""
         val history = dao.getAllMessagesOnce().filter { it.threadId == threadId }
-        val result = try {
-            aiClient.chat(
-                provider = effectiveChatProvider,
-                apiKey = apiKey,
-                systemPrompt = systemPrompt,
-                history = history,
-                routerMode = RouterMode.fromName(currentSettings.routerMode),
-                freeModelsOnly = currentSettings.freeModelsOnly,
-                localOnly = currentSettings.localOnly,
-                onPartialChunk = { partial -> _streamingPreview.value = partial }
-            )
+        val cascadeResult = try {
+            app.cascadeRouter.executeSequential(
+                capability = com.example.core.CapabilityType.CHAT_BRAIN,
+                providers = allProviders,
+                settings = currentSettings,
+                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) },
+                preferredModelOverride = lockedBrain?.modelId ?: currentSettings.chatModelId.takeIf { !currentSettings.autoRoutingEnabled && it.isNotBlank() },
+                preferredProviderIdOverride = lockedBrain?.provider?.id,
+                onAttemptStatus = { status ->
+                    if (_streamingPreview.value.isBlank()) _streamingPreview.value = status
+                }
+            ) { target ->
+                val res = aiClient.chat(
+                    provider = target.provider,
+                    apiKey = target.apiKey,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    routerMode = RouterMode.fromName(currentSettings.routerMode),
+                    freeModelsOnly = currentSettings.freeModelsOnly,
+                    localOnly = currentSettings.localOnly,
+                    onPartialChunk = { partial -> _streamingPreview.value = partial }
+                )
+                if (res.ok) {
+                    com.example.core.StepOutcome(ok = true, value = res)
+                } else {
+                    com.example.core.StepOutcome(
+                        ok = false,
+                        httpCode = res.httpStatus,
+                        retryAfterSeconds = res.retryAfterSeconds,
+                        errorMessage = res.error,
+                        nonRecoverablePolicyBlock = res.error.contains("Local Only", ignoreCase = true)
+                    )
+                }
+            }
         } finally {
             _isGenerating.value = false
             _streamingPreview.value = ""
@@ -1019,24 +1198,55 @@ $transcriptBlock
             }
         }
 
-        if (result.ok) {
-            _lastResponseTruncated.value = result.wasTruncated
-            val finalStatus = if (result.wasTruncated) "Truncated" else "Completed"
+        val winningProvider = cascadeResult.winningProvider
+        val chatValue = cascadeResult.value
+        if (cascadeResult.ok && winningProvider != null && chatValue != null) {
+            _preservedRequest.value = null
+            _lastResponseTruncated.value = chatValue.wasTruncated
+            val finalStatus = if (chatValue.wasTruncated) "Truncated" else "Completed"
+            val winnerKey = if (winningProvider.keyAlias.isNotBlank()) vault.readSecret(winningProvider.keyAlias) else null
+            val lastLatency = cascadeResult.attempts.lastOrNull()?.latencyMs ?: 0L
+            if (lastLatency > 0L) {
+                dao.upsertProvider(winningProvider.copy(lastLatencyMs = lastLatency, lastTestOk = true))
+            }
             emitAssistantMessage(
-                threadId, result.text, sourceMode,
-                "${chosen.vendor} • ${result.modelUsed}", finalStatus,
-                citationHit?.first, activeProvider = chosen, apiKey = apiKey
+                threadId, chatValue.text, sourceMode,
+                "${winningProvider.vendor} • ${cascadeResult.winningModelId}", finalStatus,
+                citationHit?.first, activeProvider = winningProvider, apiKey = winnerKey
             )
         } else {
             _lastResponseTruncated.value = false
+            val safeError = com.example.core.SecretRedactor.redactSecrets(cascadeResult.summaryError)
+            _preservedRequest.value = PreservedPendingRequest(
+                userText = userQuery,
+                sourceMode = sourceMode,
+                threadId = threadId,
+                failureReason = safeError.ifBlank { "All enabled providers failed" },
+                attemptsSummary = cascadeResult.attempts.joinToString(" → ") { "${it.providerName}:${it.modelId}" }
+            )
+            val isLocalBlocked = safeError.contains("Local Only", ignoreCase = true)
             val content = buildString {
-                append("Provider error (${chosen.name}): ${result.error}")
-                if (result.partialText.isNotBlank()) append("\n\nPreserved partial output:\n").append(result.partialText)
+                if (isLocalBlocked) {
+                    append(safeError)
+                } else {
+                    append("All eligible providers failed: $safeError")
+                }
+                if (citationHit != null) {
+                    append("\n\nLocal Knowledge Hit [${citationHit.first}]:\n").append(citationHit.second)
+                }
             }
-            if (updateVoiceStateForText) {
-                speechController.setState(SessionVisualState.ERROR, result.error)
+            if (updateVoiceStateForText && !isLocalBlocked) {
+                speechController.setState(SessionVisualState.ERROR, safeError)
             }
-            emitAssistantMessage(threadId, content, sourceMode, chosen.vendor, "Error", speakReply = false)
+            emitAssistantMessage(
+                threadId,
+                content,
+                sourceMode,
+                if (isLocalBlocked) "Local Policy" else "Provider Cascade",
+                if (isLocalBlocked) "Blocked" else "Error",
+                citationHit?.first,
+                speakReply = false
+            )
         }
     }
 
@@ -1046,30 +1256,39 @@ $transcriptBlock
 
     private suspend fun tryLlmIntentExtraction(threadId: String, rawText: String, sourceMode: String): Boolean {
         val currentSettings = settings.value
-        val chosen = dao.getAllProvidersOnce().let { list ->
-            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
-        } ?: return false
-        if (currentSettings.localOnly && aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, true) != null) {
-            return false
-        }
-        val effectiveProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
-        val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        val allProviders = dao.getAllProvidersOnce()
+        if (allProviders.none { it.isEnabled }) return false
         val accessibilityEnabled = com.example.service.JarvisAccessibilityService.isEnabledInSettings(app)
         val installedAppsSummary = runCatching {
             deviceController.discoverLaunchableApps().take(30).joinToString(", ") { it.label }
         }.getOrDefault("")
         val availableToolsSummary = toolRegistry.allSpecs().joinToString(", ") { it.id }
 
-        val json = aiClient.extractIntentJson(
-            provider = effectiveProvider,
-            apiKey = apiKey,
-            userInput = rawText,
-            accessibilityEnabled = accessibilityEnabled,
-            freeModelsOnly = currentSettings.freeModelsOnly,
-            localOnly = currentSettings.localOnly,
-            installedAppsSummary = installedAppsSummary,
-            availableToolsSummary = availableToolsSummary
-        ) ?: return false
+        val cascade = app.cascadeRouter.executeSequential(
+            capability = com.example.core.CapabilityType.CHAT_BRAIN,
+            providers = allProviders,
+            settings = currentSettings,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) },
+            preferredModelOverride = currentSettings.chatModelId.takeIf { it.isNotBlank() }
+        ) { target ->
+            val extracted = aiClient.extractIntentJson(
+                provider = target.provider,
+                apiKey = target.apiKey,
+                userInput = rawText,
+                accessibilityEnabled = accessibilityEnabled,
+                freeModelsOnly = currentSettings.freeModelsOnly,
+                localOnly = currentSettings.localOnly,
+                installedAppsSummary = installedAppsSummary,
+                availableToolsSummary = availableToolsSummary
+            )
+            if (extracted != null) {
+                com.example.core.StepOutcome(ok = true, value = extracted)
+            } else {
+                com.example.core.StepOutcome(ok = false, errorMessage = "Intent extraction failed or empty")
+            }
+        }
+        val json = cascade.value ?: return false
 
         val intentName = json.optString("intent").trim().lowercase()
         val appName = json.optString("app").trim()
@@ -1132,19 +1351,22 @@ $transcriptBlock
         sourceMode: String
     ): String {
         val currentSettings = settings.value
-        val chosen = dao.getAllProvidersOnce().let { list ->
-            list.firstOrNull { it.isDefault } ?: list.firstOrNull()
-        }
-        if (chosen == null || (currentSettings.localOnly && aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, true) != null)) {
+        val allProviders = dao.getAllProvidersOnce()
+        val hasEligiblePlan = app.cascadeRouter.buildSequentialPlan(
+            capability = com.example.core.CapabilityType.CHAT_BRAIN,
+            providers = allProviders,
+            settings = currentSettings,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) }
+        ).isNotEmpty()
+        if (!hasEligiblePlan) {
             val launch = deviceController.findAndLaunchApp(appQuery)
             val msg = if (launch.status == "Error") launch.message
-            else "Opened $appQuery. Configure an AI provider (and turn off Local Only) for multi-step AI automation of \"$goal\"."
+            else "Opened $appQuery. Configure an enabled AI provider (and check Local Only / Free Models Only settings) for multi-step AI automation of \"$goal\"."
             emitAssistantMessage(threadId, msg, sourceMode, "automation.universal", launch.status, speakReply = !speechController.isLiveVoiceActive)
             return msg
         }
 
-        val effectiveProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
-        val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val plannerSys = """
 You are an Android UI Automation Agent controlling the foreground screen step-by-step.
 Each element in the screen JSON can have: "i" (index), "cls" (widget class), "text", "desc" (contentDescription), "id" (viewIdResourceName), "click", "edit", "scroll", "b" (bounds), and "pb" (clickable parent bounds).
@@ -1188,19 +1410,39 @@ Rules:
                 }
                 append("CURRENT SCREEN JSON:\n").append(screenJson.take(5500))
             }
-            val stepRes = aiClient.chat(
-                provider = effectiveProvider,
-                apiKey = apiKey,
-                systemPrompt = plannerSys,
-                history = listOf(ChatMessageEntity("agent", "agent", "user", userPrompt)),
-                routerMode = RouterMode.FAST,
-                freeModelsOnly = currentSettings.freeModelsOnly,
-                localOnly = currentSettings.localOnly,
-                maxTokensOverride = 512,
-                temperatureOverride = 0.1,
-                includeFormatInstruction = false
-            )
-            if (stepRes.ok) aiClient.parseFirstJsonObject(stepRes.text) else null
+            val cascade = app.cascadeRouter.executeSequential(
+                capability = com.example.core.CapabilityType.CHAT_BRAIN,
+                providers = allProviders,
+                settings = currentSettings,
+                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) },
+                preferredModelOverride = currentSettings.chatModelId.takeIf { it.isNotBlank() }
+            ) { target ->
+                val stepRes = aiClient.chat(
+                    provider = target.provider,
+                    apiKey = target.apiKey,
+                    systemPrompt = plannerSys,
+                    history = listOf(ChatMessageEntity("agent", "agent", "user", userPrompt)),
+                    routerMode = RouterMode.FAST,
+                    freeModelsOnly = currentSettings.freeModelsOnly,
+                    localOnly = currentSettings.localOnly,
+                    maxTokensOverride = 512,
+                    temperatureOverride = 0.1,
+                    includeFormatInstruction = false
+                )
+                val parsed = if (stepRes.ok) aiClient.parseFirstJsonObject(stepRes.text) else null
+                if (parsed != null) {
+                    com.example.core.StepOutcome(ok = true, value = parsed)
+                } else {
+                    com.example.core.StepOutcome(
+                        ok = false,
+                        httpCode = stepRes.httpStatus,
+                        retryAfterSeconds = stepRes.retryAfterSeconds,
+                        errorMessage = stepRes.error.ifBlank { "Invalid JSON step" }
+                    )
+                }
+            }
+            cascade.value
         }
 
         emitAssistantMessage(threadId, res.summary, sourceMode, "automation.universal", res.status, speakReply = !speechController.isLiveVoiceActive)
@@ -1226,24 +1468,29 @@ Rules:
 
                 val currentSettings = settings.value
                 val allProviders = dao.getAllProvidersOnce()
-                val chosen = allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
-                if (currentSettings.localOnly) {
-                    val err = if (chosen != null) {
-                        aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, localOnly = true)
-                    } else {
-                        "Local Only mode is ON, so Vision API requests are blocked. Turn off Local Only to analyze camera frames."
+                val visionPlan = app.cascadeRouter.buildSequentialPlan(
+                    capability = com.example.core.CapabilityType.VISION,
+                    providers = allProviders,
+                    settings = currentSettings,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                    discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) }
+                )
+                if (visionPlan.isEmpty()) {
+                    val reason = when {
+                        allProviders.none { it.isEnabled } -> "No enabled AI provider configured. Add one in Settings → AI Providers."
+                        currentSettings.localOnly -> "Local Only mode is ON, so external Vision API calls are blocked. Turn off Local Only to analyze camera frames."
+                        else -> "No enabled Vision-compatible provider/model available."
                     }
-                    if (err != null) {
-                        onResult(false, err)
-                        return@launch
-                    }
-                }
-                if (chosen == null) {
-                    onResult(false, "No AI provider configured yet. Add your API key in Settings → AI Providers.")
+                    _preservedRequest.value = PreservedPendingRequest(
+                        userText = cleanQuestion,
+                        sourceMode = "VISION",
+                        visionImageBytes = imageBytes,
+                        failureReason = reason
+                    )
+                    onResult(false, reason)
                     return@launch
                 }
 
-                val apiKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
                 val imageBase64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
 
                 val activeId = ensureActiveThread()
@@ -1273,47 +1520,85 @@ Rules:
                 val visionSystemPrompt = "Look at the attached camera image. First answer in 2–3 short, simple sentences in the user's language (Hindi/Hinglish/English): clearly state what the object/scene is and what it is used for. Do not describe camera metadata or say 'unknown' unless the image is completely blank. Only give a long detailed explanation if the user explicitly asks for details."
 
                 speechController.setState(SessionVisualState.THINKING)
-                val effectiveVisionProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
-                val result = aiClient.chat(
-                    provider = effectiveVisionProvider,
-                    apiKey = apiKey,
-                    systemPrompt = visionSystemPrompt,
-                    history = listOf(userMsg),
-                    routerMode = RouterMode.fromName(currentSettings.routerMode),
-                    freeModelsOnly = currentSettings.freeModelsOnly,
-                    localOnly = currentSettings.localOnly,
-                    imageBase64 = imageBase64,
-                    imageMimeType = "image/jpeg"
-                )
+                val cascade = app.cascadeRouter.executeSequential(
+                    capability = com.example.core.CapabilityType.VISION,
+                    providers = allProviders,
+                    settings = currentSettings,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                    discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) },
+                    preferredModelOverride = currentSettings.chatModelId.takeIf { !currentSettings.autoRoutingEnabled && it.isNotBlank() }
+                ) { target ->
+                    val res = aiClient.chat(
+                        provider = target.provider,
+                        apiKey = target.apiKey,
+                        systemPrompt = visionSystemPrompt,
+                        history = listOf(userMsg),
+                        routerMode = RouterMode.fromName(currentSettings.routerMode),
+                        freeModelsOnly = currentSettings.freeModelsOnly,
+                        localOnly = currentSettings.localOnly,
+                        imageBase64 = imageBase64,
+                        imageMimeType = "image/jpeg"
+                    )
+                    if (res.ok) {
+                        com.example.core.StepOutcome(ok = true, value = res)
+                    } else {
+                        com.example.core.StepOutcome(
+                            ok = false,
+                            httpCode = res.httpStatus,
+                            retryAfterSeconds = res.retryAfterSeconds,
+                            errorMessage = res.error,
+                            nonRecoverablePolicyBlock = res.error.contains("Local Only", ignoreCase = true)
+                        )
+                    }
+                }
 
-                if (result.ok) {
+                val chosen = cascade.winningProvider
+                val result = cascade.value
+                if (cascade.ok && chosen != null && result != null) {
+                    _preservedRequest.value = null
+                    val winnerKey = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
                     emitAssistantMessage(
                         threadId = activeId,
                         content = result.text,
                         sourceMode = "VISION",
-                        toolName = "${chosen.vendor} Vision • ${result.modelUsed}",
+                        toolName = "${chosen.vendor} Vision • ${cascade.winningModelId}",
                         status = if (result.wasTruncated) "Truncated" else "Completed",
                         speakReply = currentSettings.voiceAssistantEnabled && currentSettings.autoSpeak,
                         activeProvider = chosen,
-                        apiKey = apiKey
+                        apiKey = winnerKey
                     )
                     onResult(true, result.text)
                 } else {
-                    speechController.setState(SessionVisualState.ERROR, result.error)
+                    val safeError = com.example.core.SecretRedactor.redactSecrets(cascade.summaryError)
+                    _preservedRequest.value = PreservedPendingRequest(
+                        userText = cleanQuestion,
+                        sourceMode = "VISION",
+                        visionImageBytes = imageBytes,
+                        threadId = activeId,
+                        failureReason = safeError,
+                        attemptsSummary = cascade.attempts.joinToString(" → ") { "${it.providerName}:${it.modelId}" }
+                    )
+                    speechController.setState(SessionVisualState.ERROR, safeError)
                     emitAssistantMessage(
                         threadId = activeId,
-                        content = "Vision error (${chosen.name}): ${result.error}",
+                        content = "Vision error: $safeError",
                         sourceMode = "VISION",
-                        toolName = "${chosen.vendor} Vision",
+                        toolName = "Vision Cascade",
                         status = "Error",
                         speakReply = false
                     )
-                    onResult(false, result.error)
+                    onResult(false, safeError)
                 }
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                val msg = e.localizedMessage ?: "Vision analysis failed."
+                val msg = com.example.core.SecretRedactor.redactSecrets(e.localizedMessage ?: "Vision analysis failed.")
+                _preservedRequest.value = PreservedPendingRequest(
+                    userText = cleanQuestion,
+                    sourceMode = "VISION",
+                    visionImageBytes = imageBytes,
+                    failureReason = msg
+                )
                 speechController.setState(SessionVisualState.ERROR, msg)
                 onResult(false, msg)
             }

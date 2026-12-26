@@ -360,9 +360,16 @@ class OpenAiRealtimeWebSocketTransport(
             .build()
 
         internal fun buildRealtimeUrl(baseUrl: String, modelId: String): String {
-            val clean = baseUrl.trim().trimEnd('/')
+            var clean = baseUrl.trim().trimEnd('/')
                 .replaceFirst("https://", "wss://")
                 .replaceFirst("http://", "ws://")
+            val suffixes = listOf("/realtime", "/chat/completions", "/responses", "/models")
+            for (s in suffixes) {
+                if (clean.endsWith(s, ignoreCase = true)) {
+                    clean = clean.dropLast(s.length).trimEnd('/')
+                }
+            }
+            clean = clean.replace(Regex("/v1/v1(?=/|$)", RegexOption.IGNORE_CASE), "/v1").trimEnd('/')
             val root = if (clean.isBlank()) "wss://api.openai.com/v1" else clean
             val encodedModel = java.net.URLEncoder.encode(modelId.trim(), "UTF-8")
             return "$root/realtime?model=$encodedModel"
@@ -371,7 +378,7 @@ class OpenAiRealtimeWebSocketTransport(
         internal fun buildSessionUpdatePayload(config: TransportSessionConfig): JSONObject {
             val session = JSONObject()
                 .put("modalities", JSONArray().put("audio").put("text"))
-                .put("voice", config.voiceName.ifBlank { "nova" })
+                .put("voice", VoiceSanitizer.sanitizeOpenAiVoice(config.voiceName, realtimeOnly = true))
                 .put("instructions", config.systemInstruction)
                 .put("input_audio_format", "pcm16")
                 .put("output_audio_format", "pcm16")

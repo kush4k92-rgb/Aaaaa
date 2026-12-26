@@ -457,12 +457,12 @@ class JarvisCallAndProviderTest {
             "Invalid API key (401)",
             ai.formatHttpError(401, """{"error":{"message":"API key not valid."}}""")
         )
-        assertEquals(
-            "Rate limit reached (429)",
-            ai.formatHttpError(429, """{"error":{"message":"Quota exceeded"}}""")
-        )
+        val err429 = ai.formatHttpError(429, """{"error":{"message":"Quota exceeded"}}""")
+        assertTrue(err429.startsWith("Rate limit reached (429)"))
+        assertTrue(err429.contains("Quota exceeded"))
         val err500 = ai.formatHttpError(500, """{"error":{"message":"Internal server failure"}}""")
-        assertEquals("HTTP 500: Internal server failure", err500)
+        assertTrue(err500.contains("500"))
+        assertTrue(err500.contains("Internal server failure"))
         assertTrue(!err500.contains("{"))
 
         val missingKey = ai.testConnection(

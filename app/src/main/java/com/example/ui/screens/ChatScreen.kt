@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -80,6 +81,7 @@ import com.example.ui.components.MarkdownText
 import com.example.ui.components.SessionVisualState
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.JarvisTheme
+import com.example.ui.vm.PreservedPendingRequest
 
 @Composable
 fun ChatScreen(
@@ -126,6 +128,9 @@ fun ChatScreen(
     onOpenHistory: () -> Unit,
     onAttachPicked: (PendingAttachment?) -> Unit,
     resolveName: (Uri) -> String,
+    preservedRequest: PreservedPendingRequest? = null,
+    onRetryPreservedRequest: () -> Unit = {},
+    onDismissPreservedRequest: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = JarvisTheme.colors
@@ -643,6 +648,81 @@ fun ChatScreen(
                                     softWrap = false
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Preserved failed request recovery banner (1-tap retry without losing user prompt)
+        AnimatedVisibility(visible = preservedRequest != null) {
+            preservedRequest?.let { req ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.raised)
+                        .border(1.dp, colors.warning.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("chat_preserved_request_banner"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Preserved Request: \"${req.userText}\"",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = req.failureReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.warning,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_dismiss_preserved_btn")
+                                .clickable(onClick = onDismissPreservedRequest),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Dismiss preserved request",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = onRetryPreservedRequest,
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.background),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("chat_retry_preserved_btn")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Retry", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenProviders,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("chat_preserved_providers_btn")
+                        ) {
+                            Text("AI Providers", color = colors.accent, maxLines = 1, softWrap = false)
                         }
                     }
                 }

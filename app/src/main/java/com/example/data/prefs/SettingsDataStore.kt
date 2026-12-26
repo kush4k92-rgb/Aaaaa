@@ -105,6 +105,11 @@ data class JarvisSettings(
     val discoveredModelsCsv: String = "",
     val providerModelsCacheJson: String = "",
     val lastModelVerifyAt: Long = 0L,
+    val autoRoutingEnabled: Boolean = true,
+    val pinnedModelsByCapabilityJson: String = "{}",
+    val verifiedModelsByCapabilityJson: String = "{}",
+    val voiceIdByProviderJson: String = "{}",
+    val freePricingCacheJson: String = "{}",
 
     // 3b. Route A: 4 Independently Selectable & Permanently Locked Voice/Brain Slots
     val voicePipelineMode: String = VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH.name,
@@ -160,6 +165,62 @@ data class JarvisSettings(
         )
         VoiceSlotType.TTS -> copy(ttsSlot = slot)
     }
+
+    fun voiceIdForProvider(providerId: String): String {
+        if (providerId.isBlank()) return selectedVoiceId
+        return runCatching {
+            org.json.JSONObject(voiceIdByProviderJson).optString(providerId, "")
+        }.getOrDefault("").ifBlank { selectedVoiceId }
+    }
+
+    fun withVoiceIdForProvider(providerId: String, voiceId: String): JarvisSettings {
+        if (providerId.isBlank()) return copy(selectedVoiceId = voiceId)
+        val obj = runCatching { org.json.JSONObject(voiceIdByProviderJson) }.getOrElse { org.json.JSONObject() }
+        if (voiceId.isBlank()) obj.remove(providerId) else obj.put(providerId, voiceId.trim())
+        return copy(voiceIdByProviderJson = obj.toString())
+    }
+
+    fun verifiedModelsFor(providerId: String, capabilityName: String): List<String> {
+        val obj = runCatching { org.json.JSONObject(verifiedModelsByCapabilityJson) }.getOrElse { org.json.JSONObject() }
+        val key = "$providerId::$capabilityName"
+        val raw = obj.optString(key, "")
+        return raw.split(',').map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+
+    fun withVerifiedModel(providerId: String, capabilityName: String, modelId: String): JarvisSettings {
+        if (providerId.isBlank() || modelId.isBlank()) return this
+        val obj = runCatching { org.json.JSONObject(verifiedModelsByCapabilityJson) }.getOrElse { org.json.JSONObject() }
+        val key = "$providerId::$capabilityName"
+        val existing = obj.optString(key, "")
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toMutableList()
+        existing.remove(modelId.trim())
+        existing.add(0, modelId.trim())
+        obj.put(key, existing.take(20).joinToString(","))
+        return copy(verifiedModelsByCapabilityJson = obj.toString())
+    }
+
+    fun pinnedModelForCapability(providerId: String, capabilityName: String): String {
+        val obj = runCatching { org.json.JSONObject(pinnedModelsByCapabilityJson) }.getOrElse { org.json.JSONObject() }
+        return obj.optString("$providerId::$capabilityName", "").trim()
+    }
+
+    fun withPinnedModelForCapability(providerId: String, capabilityName: String, modelId: String): JarvisSettings {
+        if (providerId.isBlank()) return this
+        val obj = runCatching { org.json.JSONObject(pinnedModelsByCapabilityJson) }.getOrElse { org.json.JSONObject() }
+        val key = "$providerId::$capabilityName"
+        if (modelId.isBlank()) obj.remove(key) else obj.put(key, modelId.trim())
+        return copy(pinnedModelsByCapabilityJson = obj.toString())
+    }
+
+    fun cachedFreeStatus(providerId: String, modelId: String): Boolean? {
+        if (providerId.isBlank() || modelId.isBlank()) return null
+        val obj = runCatching { org.json.JSONObject(freePricingCacheJson) }.getOrElse { org.json.JSONObject() }
+        val key = "$providerId::${modelId.trim()}"
+        return if (obj.has(key)) obj.optBoolean(key) else null
+    }
 }
 
 class SettingsDataStore(private val context: Context) {
@@ -202,6 +263,11 @@ class SettingsDataStore(private val context: Context) {
         val DISCOVERED_MODELS_CSV = stringPreferencesKey("discovered_models_csv")
         val PROVIDER_MODELS_CACHE_JSON = stringPreferencesKey("provider_models_cache_json")
         val LAST_MODEL_VERIFY_AT = longPreferencesKey("last_model_verify_at")
+        val AUTO_ROUTING_ENABLED = booleanPreferencesKey("auto_routing_enabled")
+        val PINNED_MODELS_BY_CAPABILITY_JSON = stringPreferencesKey("pinned_models_by_capability_json")
+        val VERIFIED_MODELS_BY_CAPABILITY_JSON = stringPreferencesKey("verified_models_by_capability_json")
+        val VOICE_ID_BY_PROVIDER_JSON = stringPreferencesKey("voice_id_by_provider_json")
+        val FREE_PRICING_CACHE_JSON = stringPreferencesKey("free_pricing_cache_json")
         val VOICE_PIPELINE_MODE = stringPreferencesKey("voice_pipeline_mode")
         val SLOT_LIVE_VOICE_PROVIDER_ID = stringPreferencesKey("slot_live_voice_provider_id")
         val SLOT_LIVE_VOICE_MODEL_ID = stringPreferencesKey("slot_live_voice_model_id")
@@ -271,6 +337,11 @@ class SettingsDataStore(private val context: Context) {
         discoveredModelsCsv = p[Keys.DISCOVERED_MODELS_CSV] ?: "",
         providerModelsCacheJson = p[Keys.PROVIDER_MODELS_CACHE_JSON] ?: "",
         lastModelVerifyAt = p[Keys.LAST_MODEL_VERIFY_AT] ?: 0L,
+        autoRoutingEnabled = p[Keys.AUTO_ROUTING_ENABLED] ?: true,
+        pinnedModelsByCapabilityJson = p[Keys.PINNED_MODELS_BY_CAPABILITY_JSON] ?: "{}",
+        verifiedModelsByCapabilityJson = p[Keys.VERIFIED_MODELS_BY_CAPABILITY_JSON] ?: "{}",
+        voiceIdByProviderJson = p[Keys.VOICE_ID_BY_PROVIDER_JSON] ?: "{}",
+        freePricingCacheJson = p[Keys.FREE_PRICING_CACHE_JSON] ?: "{}",
         voicePipelineMode = p[Keys.VOICE_PIPELINE_MODE] ?: VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH.name,
         liveVoiceSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] ?: "",
@@ -348,6 +419,11 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.DISCOVERED_MODELS_CSV] = updated.discoveredModelsCsv
             p[Keys.PROVIDER_MODELS_CACHE_JSON] = updated.providerModelsCacheJson
             p[Keys.LAST_MODEL_VERIFY_AT] = updated.lastModelVerifyAt
+            p[Keys.AUTO_ROUTING_ENABLED] = updated.autoRoutingEnabled
+            p[Keys.PINNED_MODELS_BY_CAPABILITY_JSON] = updated.pinnedModelsByCapabilityJson
+            p[Keys.VERIFIED_MODELS_BY_CAPABILITY_JSON] = updated.verifiedModelsByCapabilityJson
+            p[Keys.VOICE_ID_BY_PROVIDER_JSON] = updated.voiceIdByProviderJson
+            p[Keys.FREE_PRICING_CACHE_JSON] = updated.freePricingCacheJson
             p[Keys.VOICE_PIPELINE_MODE] = updated.voicePipelineMode
             p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] = updated.liveVoiceSlot.providerId
             p[Keys.SLOT_LIVE_VOICE_MODEL_ID] = updated.liveVoiceSlot.modelId

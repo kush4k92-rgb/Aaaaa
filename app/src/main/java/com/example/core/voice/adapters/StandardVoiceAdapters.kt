@@ -8,6 +8,7 @@ import com.example.core.voice.SlotResult
 import com.example.core.voice.SynthesizedAudio
 import com.example.core.voice.VoiceError
 import com.example.core.voice.VoiceErrorParser
+import com.example.core.voice.VoiceSanitizer
 import com.example.core.voice.VoiceSlotType
 import com.example.data.db.ProviderProfileEntity
 import kotlinx.coroutines.Dispatchers
@@ -172,6 +173,39 @@ internal suspend fun runHttpVerifyProbe(
                     is SlotResult.Failure -> failHealth(parsed.error.actionableReason)
                 }
             }
+            val bodyText = resp.body?.string().orEmpty().trim()
+            if (bodyText.isBlank()) {
+                return@withContext failHealth("Provider returned HTTP ${resp.code} with an empty body.")
+            }
+            if (bodyText.startsWith("<!DOCTYPE", true) || bodyText.startsWith("<html", true)) {
+                return@withContext failHealth("Unexpected HTML portal page returned instead of API JSON.")
+            }
+            val embeddedErr = runCatching {
+                if (bodyText.startsWith("{")) {
+                    val obj = JSONObject(bodyText)
+                    val err = obj.optJSONObject("error")?.optString("message").orEmpty()
+                        .ifBlank { obj.optString("error").takeIf { it.isNotBlank() && it != "null" && it != "false" }.orEmpty() }
+                    err
+                } else ""
+            }.getOrDefault("")
+            if (embeddedErr.isNotBlank()) {
+                return@withContext failHealth(com.example.core.SecretRedactor.redactSecrets(embeddedErr))
+            }
+            if (slotType == VoiceSlotType.AI_BRAIN) {
+                val hasDeltaOrContent = bodyText.lines().any { line ->
+                    val data = line.removePrefix("data:").trim()
+                    if (data == "[DONE]" || data.isBlank()) false
+                    else adapter.extractStreamDelta(data).isNotEmpty()
+                } || bodyText.contains("\"text\"") || bodyText.contains("\"content\"")
+                if (!hasDeltaOrContent) {
+                    return@withContext failHealth("HTTP ${resp.code} returned no AI completion text.")
+                }
+            } else if (slotType == VoiceSlotType.STT) {
+                val hasTranscriptKey = bodyText.contains("text", true) || bodyText.contains("transcript", true) || bodyText.contains("candidates", true)
+                if (!hasTranscriptKey) {
+                    return@withContext failHealth("HTTP ${resp.code} returned unrecognized STT response.")
+                }
+            }
             verifiedHealth("${slotType.displayTitle} verified (HTTP ${resp.code})")
         }
     } catch (t: Throwable) {
@@ -273,7 +307,7 @@ class GeminiVoiceAdapter : VoiceProviderAdapter {
         voiceId: String
     ): SlotResult<Request> {
         val model = GeminiLiveWebSocketTransport.normalizeGeminiModel(modelId)
-        val cleanVoice = voiceId.removePrefix("api_").trim().ifBlank { "Kore" }
+        val cleanVoice = VoiceSanitizer.sanitizeGeminiVoice(voiceId)
         val body = JSONObject()
             .put(
                 "contents",
@@ -478,7 +512,7 @@ open class OpenAiVoiceAdapter(
         val body = JSONObject()
             .put("model", modelId.trim())
             .put("input", text)
-            .put("voice", voiceId.removePrefix("api_").trim().ifBlank { "nova" })
+            .put("voice", VoiceSanitizer.sanitizeOpenAiVoice(voiceId, realtimeOnly = false))
             .put("response_format", "pcm")
         val b = Request.Builder()
             .url("${normalizedBaseUrl(baseUrl)}/audio/speech")
@@ -709,7 +743,7 @@ class ElevenLabsVoiceAdapter : VoiceProviderAdapter {
         text: String,
         voiceId: String
     ): SlotResult<Request> {
-        val cleanVoice = voiceId.removePrefix("api_").trim().ifBlank { "21m00Tcm4TlvDq8ikWAM" }
+        val cleanVoice = VoiceSanitizer.sanitizeElevenLabsVoice(voiceId)
         val base = normalizedBaseUrl(baseUrl).removeSuffix("/v1")
         val url = "$base/v1/text-to-speech/$cleanVoice/stream?output_format=pcm_24000"
         val body = JSONObject()
@@ -821,7 +855,7 @@ class DeepgramVoiceAdapter : VoiceProviderAdapter {
         voiceId: String
     ): SlotResult<Request> {
         val base = normalizedBaseUrl(baseUrl).removeSuffix("/v1")
-        val selectedVoice = voiceId.removePrefix("api_").trim().ifBlank { modelId.trim().ifBlank { "aura-asteria-en" } }
+        val selectedVoice = VoiceSanitizer.sanitizeDeepgramVoice(voiceId, modelId)
         val enc = URLEncoder.encode(selectedVoice, "UTF-8")
         val body = JSONObject().put("text", text)
         return SlotResult.Success(

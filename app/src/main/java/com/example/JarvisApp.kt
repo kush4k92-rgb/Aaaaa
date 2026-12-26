@@ -7,6 +7,7 @@ import com.example.core.AiProviderClient
 import com.example.core.AppAutomationOrchestrator
 import com.example.core.BackupManager
 import com.example.core.NativeDeviceController
+import com.example.core.ProviderCascadeRouter
 import com.example.core.SpeechSessionController
 import com.example.core.ToolRegistry
 import com.example.data.db.JarvisDatabase
@@ -24,6 +25,7 @@ class JarvisApp : Application() {
     val speechController by lazy { SpeechSessionController(this) }
     val callAssistantManager by lazy { AiCallAssistantManager(this, deviceController, speechController) }
     val aiClient by lazy { AiProviderClient() }
+    val cascadeRouter by lazy { ProviderCascadeRouter(aiClient) }
     val mediaClient by lazy { AiMediaClient(aiClient) }
     val backupManager by lazy { BackupManager(this, dao) }
     val toolRegistry: ToolRegistry by lazy {

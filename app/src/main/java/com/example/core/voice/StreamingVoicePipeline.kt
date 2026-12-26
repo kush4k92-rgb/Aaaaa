@@ -880,7 +880,7 @@ class StreamingVoicePipeline(
                 )
                 val ct = r.header("Content-Type").orEmpty()
 
-                if (adapter.capabilities.supportsIncrementalTtsStream && !ct.contains("json", ignoreCase = true)) {
+                if (adapter.capabilities.supportsIncrementalTtsStream && !ct.contains("json", ignoreCase = true) && !ct.contains("html", ignoreCase = true)) {
                     val stream = body.byteStream()
                     val readBuf = ByteArray(4800) // ~100ms @ 24kHz PCM16 mono
                     var carryByte: Byte? = null
@@ -895,6 +895,14 @@ class StreamingVoicePipeline(
 
                         var slice = readBuf.copyOf(n)
                         if (!checkedHeader) {
+                            val headerText = slice.copyOf(minOf(slice.size, 200)).toString(Charsets.UTF_8).trim()
+                            if (headerText.startsWith("{") && headerText.contains("\"error\"", true)) {
+                                val parsedErr = VoiceErrorParser.fromHttp(500, headerText, adapter.displayName, VoiceSlotType.TTS, ttsSlot.modelId)
+                                return@withContext parsedErr
+                            }
+                            if (headerText.startsWith("<html", true) || headerText.startsWith("<!doctype", true)) {
+                                return@withContext VoiceError.ProtocolError(200, "Unexpected HTML portal response from TTS endpoint", VoiceSlotType.TTS.displayTitle, ttsSlot.modelId)
+                            }
                             checkedHeader = true
                             val (stripped, detectedRate) = AudioCapturePlaybackEngine.normalizeAudioChunk(slice, streamRate)
                             slice = stripped
@@ -1036,6 +1044,20 @@ class StreamingVoicePipeline(
         wavBytes: ByteArray,
         languageTag: String = ""
     ): SlotResult<String> = withContext(Dispatchers.IO) {
+        if (wavBytes.size < 44) {
+            return@withContext SlotResult.Failure(
+                VoiceError.AudioHardwareFailure("Audio recording is too short or empty.", VoiceSlotType.STT.displayTitle)
+            )
+        }
+        if (wavBytes.size > MAX_STT_UPLOAD_BYTES) {
+            return@withContext SlotResult.Failure(
+                VoiceError.EndpointIncompatible(
+                    slotName = VoiceSlotType.STT.displayTitle,
+                    modelId = slot.modelId,
+                    detail = "Audio upload exceeds 25 MB limit (HTTP 413). Keep voice clip shorter."
+                )
+            )
+        }
         val adapter = VoiceProviderAdapterRegistry.resolve(slot.provider)
         val reqRes = adapter.buildBatchSttRequest(
             baseUrl = slot.provider.baseUrl,
@@ -1064,6 +1086,11 @@ class StreamingVoicePipeline(
                             modelId = slot.modelId,
                             retryAfterHeader = r.header("Retry-After")
                         )
+                    )
+                }
+                if (raw.trimStart().startsWith("<html", true) || raw.trimStart().startsWith("<!doctype", true)) {
+                    return@withContext SlotResult.Failure(
+                        VoiceError.ProtocolError(200, "Unexpected HTML response from STT endpoint", VoiceSlotType.STT.displayTitle, slot.modelId)
                     )
                 }
                 adapter.parseBatchSttResponse(raw, slot.modelId)
@@ -1122,13 +1149,29 @@ class StreamingVoicePipeline(
                         VoiceError.ProtocolError(0, "Empty AI Brain stream", VoiceSlotType.AI_BRAIN.displayTitle, slot.modelId)
                     )
                 val full = StringBuilder()
+                var embeddedError: VoiceError? = null
                 BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val line = reader.readLine() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val data = line.removePrefix("data:").trim()
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("<html", true) || trimmed.startsWith("<!doctype", true)) {
+                            embeddedError = VoiceError.ProtocolError(200, "Unexpected HTML portal page from AI Brain", VoiceSlotType.AI_BRAIN.displayTitle, slot.modelId)
+                            break
+                        }
+                        if (!trimmed.startsWith("data:")) {
+                            if (trimmed.startsWith("{") && trimmed.contains("\"error\"", true)) {
+                                embeddedError = VoiceErrorParser.fromHttp(500, trimmed, adapter.displayName, VoiceSlotType.AI_BRAIN, slot.modelId)
+                                break
+                            }
+                            continue
+                        }
+                        val data = trimmed.removePrefix("data:").trim()
                         if (data.isEmpty() || data == "[DONE]") continue
+                        if (data.startsWith("{") && data.contains("\"error\"", true)) {
+                            embeddedError = VoiceErrorParser.fromHttp(500, data, adapter.displayName, VoiceSlotType.AI_BRAIN, slot.modelId)
+                            break
+                        }
                         val delta = adapter.extractStreamDelta(data)
                         if (delta.isNotEmpty()) {
                             full.append(delta)
@@ -1136,7 +1179,16 @@ class StreamingVoicePipeline(
                         }
                     }
                 }
-                SlotResult.Success(full.toString().trim())
+                if (embeddedError != null && full.isEmpty()) {
+                    return@withContext SlotResult.Failure(embeddedError!!)
+                }
+                val finalOut = full.toString().trim()
+                if (finalOut.isEmpty()) {
+                    return@withContext SlotResult.Failure(
+                        VoiceError.ProtocolError(200, "AI Brain returned an empty response stream", VoiceSlotType.AI_BRAIN.displayTitle, slot.modelId)
+                    )
+                }
+                SlotResult.Success(finalOut)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1198,6 +1250,7 @@ class StreamingVoicePipeline(
 
     companion object {
         const val MAX_TURN_PCM_BYTES = 30 * 16000 * 2 // 30 seconds @ 16kHz mono PCM16
+        const val MAX_STT_UPLOAD_BYTES = 24 * 1024 * 1024 // <25 MB safe ceiling for Whisper/STT uploads
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

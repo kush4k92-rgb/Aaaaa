@@ -76,10 +76,14 @@ interface JarvisDao {
     suspend fun deleteTask(id: String)
 
     // Providers
-    @Query("SELECT * FROM provider_profiles ORDER BY isDefault DESC, updatedAt DESC")
+    @Query(
+        "SELECT * FROM provider_profiles ORDER BY isEnabled DESC, CASE WHEN pinOrder IS NULL THEN 9999 ELSE pinOrder END ASC, isDefault DESC, updatedAt DESC"
+    )
     fun observeProviders(): Flow<List<ProviderProfileEntity>>
 
-    @Query("SELECT * FROM provider_profiles")
+    @Query(
+        "SELECT * FROM provider_profiles ORDER BY isEnabled DESC, CASE WHEN pinOrder IS NULL THEN 9999 ELSE pinOrder END ASC, isDefault DESC, updatedAt DESC"
+    )
     suspend fun getAllProvidersOnce(): List<ProviderProfileEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -90,6 +94,75 @@ interface JarvisDao {
 
     @Query("UPDATE provider_profiles SET isDefault = (id = :id)")
     suspend fun setDefaultProvider(id: String)
+
+    @Query("UPDATE provider_profiles SET isEnabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setProviderEnabled(id: String, enabled: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE provider_profiles SET pinOrder = :pinOrder, isDefault = :isDefault, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateProviderPinState(
+        id: String,
+        pinOrder: Int?,
+        isDefault: Boolean,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Transaction
+    suspend fun applyPinPriorities(pinnedIdsInOrder: List<String>) {
+        val all = getAllProvidersOnce()
+        val now = System.currentTimeMillis()
+        all.forEach { p ->
+            val idx = pinnedIdsInOrder.indexOf(p.id)
+            if (idx >= 0) {
+                updateProviderPinState(p.id, pinOrder = idx + 1, isDefault = (idx == 0), updatedAt = now)
+            } else {
+                updateProviderPinState(p.id, pinOrder = null, isDefault = false, updatedAt = now)
+            }
+        }
+    }
+
+    @Transaction
+    suspend fun toggleProviderPin(id: String) {
+        val all = getAllProvidersOnce()
+        val currentPinned = all.filter { it.pinOrder != null }
+            .sortedWith(compareBy<ProviderProfileEntity> { it.pinOrder ?: Int.MAX_VALUE }.thenByDescending { it.isDefault })
+            .map { it.id }
+            .toMutableList()
+        if (id in currentPinned) {
+            currentPinned.remove(id)
+        } else if (all.any { it.id == id }) {
+            currentPinned.add(id)
+        }
+        applyPinPriorities(currentPinned)
+    }
+
+    @Transaction
+    suspend fun moveProviderPriority(id: String, delta: Int) {
+        val all = getAllProvidersOnce()
+        val currentPinned = all.filter { it.pinOrder != null }
+            .sortedWith(compareBy<ProviderProfileEntity> { it.pinOrder ?: Int.MAX_VALUE }.thenByDescending { it.isDefault })
+            .map { it.id }
+            .toMutableList()
+        val idx = currentPinned.indexOf(id)
+        if (idx < 0) return
+        val targetIdx = (idx + delta).coerceIn(0, currentPinned.lastIndex)
+        if (targetIdx == idx) return
+        val item = currentPinned.removeAt(idx)
+        currentPinned.add(targetIdx, item)
+        applyPinPriorities(currentPinned)
+    }
+
+    @Transaction
+    suspend fun promoteProviderToPrimary(id: String) {
+        val all = getAllProvidersOnce()
+        if (all.none { it.id == id }) return
+        val currentPinned = all.filter { it.pinOrder != null }
+            .sortedWith(compareBy<ProviderProfileEntity> { it.pinOrder ?: Int.MAX_VALUE }.thenByDescending { it.isDefault })
+            .map { it.id }
+            .toMutableList()
+        currentPinned.remove(id)
+        currentPinned.add(0, id)
+        applyPinPriorities(currentPinned)
+    }
 
     @Query("DELETE FROM provider_profiles WHERE id = :id")
     suspend fun deleteProvider(id: String)

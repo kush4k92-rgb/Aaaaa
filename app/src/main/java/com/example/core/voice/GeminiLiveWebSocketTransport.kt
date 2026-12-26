@@ -439,7 +439,7 @@ class GeminiLiveWebSocketTransport(
                                 "voiceConfig",
                                 JSONObject().put(
                                     "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", config.voiceName.ifBlank { "Kore" })
+                                    JSONObject().put("voiceName", VoiceSanitizer.sanitizeGeminiVoice(config.voiceName))
                                 )
                             )
                         )

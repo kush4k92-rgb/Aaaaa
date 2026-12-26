@@ -22,6 +22,7 @@ import com.example.core.voice.VoiceLatencyTracker
 import com.example.core.voice.VoiceSessionOrchestrator
 import com.example.core.voice.VoiceSessionState
 import com.example.core.voice.VoiceSlotType
+import com.example.core.voice.VoiceSanitizer
 import com.example.core.voice.VoiceToolCallHandler
 import com.example.core.voice.SentenceChunker
 import com.example.data.db.ProviderProfileEntity
@@ -386,9 +387,12 @@ class SpeechSessionController(private val context: Context) {
             }
         }
 
-        val cleanVoice = voiceId.removePrefix("api_").trim().ifBlank {
-            if (proto == "gemini") "Kore" else "nova"
-        }
+        val cleanVoice = VoiceSanitizer.sanitizeForProtocol(
+            protocol = proto,
+            rawVoice = voiceId,
+            forRealtime = true,
+            fallbackModel = cleanModel
+        )
         val memoryBlock = buildConversationMemoryPromptBlock()
         val enrichedInstruction = if (memoryBlock.isNotBlank()) systemInstruction + memoryBlock else systemInstruction
 
@@ -749,6 +753,12 @@ class SpeechSessionController(private val context: Context) {
             return false to err.userMessage
         }
         val slot = ResolvedModelSlot(VoiceSlotType.TTS, prov, prov.modelId, key)
+        val cleanVoice = VoiceSanitizer.sanitizeForProtocol(
+            protocol = prov.protocol,
+            rawVoice = voiceId,
+            forRealtime = false,
+            fallbackModel = prov.modelId
+        )
         val chunks = if (clean.length > 180) {
             val chunker = SentenceChunker()
             (chunker.append(clean) + chunker.flush()).filter { it.isNotBlank() }.ifEmpty { listOf(clean) }
@@ -764,7 +774,7 @@ class SpeechSessionController(private val context: Context) {
             val err = streamingPipeline.streamSingleSentenceTts(
                 ttsSlot = slot,
                 sentence = phrase,
-                voiceName = voiceId,
+                voiceName = cleanVoice,
                 scope = effectiveScope,
                 latencyTurnId = turnId,
                 onBecameIdle = {
@@ -908,7 +918,7 @@ class SpeechSessionController(private val context: Context) {
         cancelWatchdog()
         _audioLevel.value = 0f
         _ttsProgress.value = null
-        val clean = message.replace(Regex("\\s+"), " ").trim().ifBlank { "Voice error." }
+        val clean = SecretRedactor.redactSecrets(message.replace(Regex("\\s+"), " ").trim()).ifBlank { "Voice error." }
         _lastError.value = clean
         if (showActionBanner) _voiceFallbackBanner.value = clean
         showTransientStatus(shortStatusLabel(clean))

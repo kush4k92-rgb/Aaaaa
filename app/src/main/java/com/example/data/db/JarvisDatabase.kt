@@ -19,7 +19,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         KnowledgeDocEntity::class,
         StudioArtifactEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class JarvisDatabase : RoomDatabase() {
@@ -39,6 +39,17 @@ abstract class JarvisDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE provider_profiles ADD COLUMN isEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE provider_profiles ADD COLUMN pinOrder INTEGER")
+                db.execSQL("ALTER TABLE provider_profiles ADD COLUMN capabilitiesCsv TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE provider_profiles ADD COLUMN verifiedModelsCsv TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE provider_profiles ADD COLUMN lastLatencyMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE provider_profiles SET pinOrder = 1 WHERE isDefault = 1 AND pinOrder IS NULL")
+            }
+        }
+
         fun getInstance(context: Context): JarvisDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -46,7 +57,7 @@ abstract class JarvisDatabase : RoomDatabase() {
                     JarvisDatabase::class.java,
                     "jarvis_2_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

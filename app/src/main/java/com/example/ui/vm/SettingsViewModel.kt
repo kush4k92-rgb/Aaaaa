@@ -150,6 +150,65 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleProviderEnabled(providerId: String, enabled: Boolean) {
+        viewModelScope.launch(crashGuard) {
+            dao.setProviderEnabled(providerId, enabled)
+            app.cascadeRouter.invalidateProvider(providerId)
+            syncVoiceBridgeNow()
+        }
+    }
+
+    fun toggleProviderPin(providerId: String) {
+        viewModelScope.launch(crashGuard) {
+            dao.toggleProviderPin(providerId)
+            app.cascadeRouter.invalidateProvider(providerId)
+            syncVoiceBridgeNow()
+        }
+    }
+
+    fun moveProviderPin(providerId: String, delta: Int) {
+        viewModelScope.launch(crashGuard) {
+            dao.moveProviderPriority(providerId, delta)
+            app.cascadeRouter.invalidateProvider(providerId)
+            syncVoiceBridgeNow()
+        }
+    }
+
+    fun promoteProviderToPrimary(providerId: String) {
+        viewModelScope.launch(crashGuard) {
+            dao.promoteProviderToPrimary(providerId)
+            app.cascadeRouter.invalidateProvider(providerId)
+            syncVoiceBridgeNow()
+        }
+    }
+
+    fun setAutoRoutingEnabled(enabled: Boolean) {
+        viewModelScope.launch(crashGuard) {
+            settingsStore.update { it.copy(autoRoutingEnabled = enabled) }
+            if (!enabled) {
+                app.cascadeRouter.clearStickyAndCooldowns()
+            }
+            _settingsToast.value = if (enabled) {
+                "Auto Routing enabled — sequential cascade across pinned & available providers."
+            } else {
+                "Auto Routing disabled — strictly locked to Primary provider & model."
+            }
+        }
+    }
+
+    fun saveProviderVoiceId(providerId: String, voiceId: String) {
+        if (providerId.isBlank()) return
+        viewModelScope.launch(crashGuard) {
+            val prov = dao.getAllProvidersOnce().firstOrNull { it.id == providerId }
+            val sanitized = if (prov != null && voiceId.isNotBlank()) {
+                com.example.core.voice.VoiceSanitizer.sanitizeForProtocol(prov.protocol, voiceId)
+            } else {
+                voiceId.trim()
+            }
+            settingsStore.update { it.withVoiceIdForProvider(providerId, sanitized) }
+        }
+    }
+
     fun saveProviderProfile(
         existingId: String?,
         name: String,
@@ -170,7 +229,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val matchedExisting = if (!existingId.isNullOrBlank()) {
                 allExisting.firstOrNull { it.id == existingId }
             } else {
-                allExisting.firstOrNull { it.tabType == tabType && it.vendor.equals(vendor, ignoreCase = true) }
+                allExisting.firstOrNull {
+                    it.tabType == tabType &&
+                        it.vendor.equals(vendor, ignoreCase = true) &&
+                        it.baseUrl.trim().trimEnd('/').equals(normalizedUrl.trimEnd('/'), ignoreCase = true)
+                }
             }
             val id = matchedExisting?.id ?: UUID.randomUUID().toString()
             val alias = matchedExisting?.keyAlias?.ifBlank { "provider_key_$id" } ?: "provider_key_$id"
@@ -182,10 +245,61 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             if (cleanTypedKey.isNotBlank()) {
                 hasKey = vault.storeSecret(alias, cleanTypedKey)
             }
-            val makeProfileDefault = makeDefault || allExisting.isEmpty()
-            if (makeProfileDefault) {
+
+            val assignedPinOrder: Int?
+            val assignedDefault: Boolean
+            when {
+                allExisting.isEmpty() -> {
+                    assignedPinOrder = 1
+                    assignedDefault = true
+                }
+                matchedExisting != null -> {
+                    if (makeDefault && matchedExisting.pinOrder != 1) {
+                        assignedPinOrder = 1
+                        assignedDefault = true
+                    } else {
+                        assignedPinOrder = matchedExisting.pinOrder
+                        assignedDefault = matchedExisting.isDefault
+                    }
+                }
+                makeDefault && allExisting.none { it.pinOrder == 1 || it.isDefault } -> {
+                    assignedPinOrder = 1
+                    assignedDefault = true
+                }
+                makeDefault -> {
+                    // Add new provider as Priority 1 only when explicitly requested
+                    assignedPinOrder = 1
+                    assignedDefault = true
+                }
+                else -> {
+                    assignedPinOrder = null
+                    assignedDefault = false
+                }
+            }
+            if (assignedDefault) {
                 dao.clearDefaultProvider()
             }
+
+            val cachedModels = getProviderModelsFromCache(settings.value.providerModelsCacheJson, id)
+            val resolvedCaps = com.example.core.ProviderCapabilityResolver.capabilitiesFor(
+                ProviderProfileEntity(
+                    id = id,
+                    name = name.trim().ifEmpty { vendor },
+                    tabType = tabType,
+                    vendor = vendor,
+                    baseUrl = normalizedUrl,
+                    protocol = effectiveProtocol,
+                    modelId = normalizedModel
+                ),
+                discoveredModels = cachedModels
+            ).joinToString(",") { it.name }
+
+            val endpointOrModelChanged = matchedExisting != null && (
+                !matchedExisting.baseUrl.equals(normalizedUrl, ignoreCase = true) ||
+                    !matchedExisting.modelId.equals(normalizedModel, ignoreCase = true) ||
+                    isBrandNewKey
+                )
+
             val effectiveFree = isFreeModel || aiClient.isFreeCandidate(normalizedModel, normalizedUrl)
             val savedEntity = ProviderProfileEntity(
                 id = id,
@@ -196,22 +310,34 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 protocol = effectiveProtocol,
                 modelId = normalizedModel,
                 isFreeModel = effectiveFree,
-                isDefault = makeProfileDefault,
+                isDefault = assignedDefault,
                 keyAlias = alias,
                 hasApiKey = hasKey,
-                updatedAt = System.currentTimeMillis()
+                lastTestOk = if (endpointOrModelChanged) null else matchedExisting?.lastTestOk,
+                lastTestNote = if (endpointOrModelChanged) "" else matchedExisting?.lastTestNote.orEmpty(),
+                updatedAt = System.currentTimeMillis(),
+                isEnabled = matchedExisting?.isEnabled ?: true,
+                pinOrder = assignedPinOrder,
+                capabilitiesCsv = resolvedCaps,
+                verifiedModelsCsv = if (endpointOrModelChanged) "" else matchedExisting?.verifiedModelsCsv.orEmpty(),
+                lastLatencyMs = matchedExisting?.lastLatencyMs ?: 0L
             )
             dao.upsertProvider(savedEntity)
+            if (assignedDefault && assignedPinOrder == 1) {
+                dao.promoteProviderToPrimary(id)
+            }
+            app.cascadeRouter.invalidateProvider(id)
             // Preserve any already-locked slot — NEVER overwrite or clear user-locked slots on save/edit!
             settingsStore.update { cur ->
+                val baseCur = cur.copy(
+                    chatModelId = cur.chatModelId.ifBlank { normalizedModel },
+                    chatModelFree = if (cur.chatModelId.isBlank() && normalizedModel.isNotBlank()) effectiveFree else cur.chatModelFree,
+                    chatModelVerified = if (endpointOrModelChanged && cur.chatModelId == normalizedModel) false else cur.chatModelVerified,
+                    lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
+                )
                 com.example.data.prefs.SettingsDataStore.migrateLegacySlotsIfBlank(
-                    current = cur.copy(
-                        chatModelId = cur.chatModelId.ifBlank { normalizedModel },
-                        chatModelFree = if (cur.chatModelId.isBlank() && normalizedModel.isNotBlank()) effectiveFree else cur.chatModelFree,
-                        chatModelVerified = true,
-                        lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
-                    ),
-                    defaultProviderId = if (makeProfileDefault) savedEntity.id else "",
+                    current = baseCur,
+                    defaultProviderId = if (assignedDefault) savedEntity.id else "",
                     defaultProviderProtocol = savedEntity.protocol,
                     defaultProviderModelId = savedEntity.modelId
                 )
@@ -231,10 +357,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 voiceModelId = liveModelForActive,
                 verified = liveSlot.isConfigured
             )
+            syncVoiceBridgeNow()
             _settingsToast.value = if (matchedExisting != null) {
-                "Updated \"${savedEntity.vendor}\" — locked slots preserved."
+                "Updated \"${savedEntity.vendor}\"."
             } else {
-                "Saved \"${savedEntity.vendor}\" — ready to assign in Voice & Intelligence Slots."
+                "Saved \"${savedEntity.vendor}\"."
             }
         }
     }
@@ -340,8 +467,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val trimmed = res.models.take(300)
             settingsStore.update { cur ->
                 val updatedCache = putProviderModelsInCache(cur.providerModelsCacheJson, provider.id, trimmed)
+                val updatedPricing = putProviderPricingInCache(cur.freePricingCacheJson, provider.id, res.freeModelMap)
                 cur.copy(
                     providerModelsCacheJson = updatedCache,
+                    freePricingCacheJson = updatedPricing,
                     discoveredModelsCsv = (trimmed + cur.discoveredModelsCsv.split(","))
                         .map { it.trim() }
                         .filter { it.isNotBlank() }
@@ -613,7 +742,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun setDefaultProvider(id: String) {
         viewModelScope.launch(crashGuard) {
-            dao.setDefaultProvider(id)
+            dao.promoteProviderToPrimary(id)
+            app.cascadeRouter.invalidateProvider(id)
             syncVoiceBridgeNow()
         }
     }
@@ -622,6 +752,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(crashGuard) {
             vault.removeSecret(provider.keyAlias)
             dao.deleteProvider(provider.id)
+            app.cascadeRouter.invalidateProvider(provider.id)
             syncVoiceBridgeNow()
         }
     }
@@ -629,7 +760,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private suspend fun syncVoiceBridgeNow() {
         val list = dao.getAllProvidersOnce()
         val s = settings.value
-        val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+        val enabledList = list.filter { it.isEnabled }
+        val active = enabledList.firstOrNull { it.pinOrder == 1 }
+            ?: enabledList.firstOrNull { it.isDefault }
+            ?: enabledList.firstOrNull()
         val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
         val directVoiceModel = active?.let {
             resolveDirectVoiceModel(it.protocol, s.voiceLiveModelId)
@@ -637,7 +771,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         speechController.updateSavedProvidersForVoiceBridge(
             activeProvider = active,
             activeApiKey = key,
-            allProviders = list,
+            allProviders = enabledList,
             keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
             voiceModelId = directVoiceModel,
             verified = s.voiceModelVerified || (!key.isNullOrBlank() && directVoiceModel.isNotBlank()),
@@ -654,24 +788,48 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelModelDiscovery() = aiClient.cancelStaleDiscovery()
 
-    private fun resolveEffectiveApiKey(baseUrl: String, typedKey: String?): String? {
+    /**
+     * Strict key resolution for form testing & discovery:
+     * NEVER borrows another vendor's or default provider's key when testing an unsaved form or different host!
+     */
+    private fun resolveEffectiveApiKey(
+        baseUrl: String,
+        typedKey: String?,
+        editingProviderId: String? = null
+    ): String? {
         if (!typedKey.isNullOrBlank()) return typedKey.trim()
+        if (editingProviderId.isNullOrBlank()) return null
         val clean = baseUrl.trim().trimEnd('/')
-        val match = providers.value.firstOrNull { it.baseUrl.trim().trimEnd('/') == clean && it.keyAlias.isNotBlank() }
-            ?: providers.value.firstOrNull { it.isDefault && it.keyAlias.isNotBlank() }
-        return match?.let { vault.readSecret(it.keyAlias) }
+        val match = providers.value.firstOrNull { it.id == editingProviderId && it.keyAlias.isNotBlank() } ?: return null
+        val sameHost = runCatching {
+            java.net.URI(match.baseUrl.trim()).host.equals(java.net.URI(clean).host, ignoreCase = true)
+        }.getOrDefault(match.baseUrl.trim().trimEnd('/').equals(clean, ignoreCase = true))
+        return if (sameHost) vault.readSecret(match.keyAlias) else null
     }
 
-    suspend fun discoverModels(baseUrl: String, protocol: String, apiKey: String?): ModelDiscoveryResult {
+    suspend fun discoverModels(
+        baseUrl: String,
+        protocol: String,
+        apiKey: String?,
+        editingProviderId: String? = null
+    ): ModelDiscoveryResult {
         val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
         val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
-        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey)
+        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey, editingProviderId)
         val res = aiClient.discoverModels(normalizedUrl, effectiveProtocol, effectiveKey, localOnly = settings.value.localOnly)
         if (res.ok && res.models.isNotEmpty() && !res.cancelledAsStale) {
             val classified = aiClient.classifyModels(res.models, effectiveProtocol, normalizedUrl)
             settingsStore.update { cur ->
+                val updatedCache = if (!editingProviderId.isNullOrBlank()) {
+                    putProviderModelsInCache(cur.providerModelsCacheJson, editingProviderId, res.models.take(300))
+                } else cur.providerModelsCacheJson
+                val updatedPricing = if (!editingProviderId.isNullOrBlank() && res.freeModelMap.isNotEmpty()) {
+                    putProviderPricingInCache(cur.freePricingCacheJson, editingProviderId, res.freeModelMap)
+                } else cur.freePricingCacheJson
                 cur.copy(
                     discoveredModelsCsv = res.models.take(300).joinToString(","),
+                    providerModelsCacheJson = updatedCache,
+                    freePricingCacheJson = updatedPricing,
                     chatModelId = if (cur.chatModelVerified) cur.chatModelId else cur.chatModelId.ifBlank { classified.chatCandidates.firstOrNull().orEmpty() },
                     voiceLiveModelId = if (cur.voiceModelVerified) cur.voiceLiveModelId else cur.voiceLiveModelId.ifBlank { classified.voiceCandidates.firstOrNull().orEmpty() },
                     imageModelId = if (cur.imageModelVerified) cur.imageModelId else cur.imageModelId.ifBlank { classified.imageCandidates.firstOrNull().orEmpty() },
@@ -682,11 +840,18 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         return res
     }
 
-    suspend fun testProviderConnection(baseUrl: String, protocol: String, modelId: String, apiKey: String?): Pair<Boolean, String> {
+    suspend fun testProviderConnection(
+        baseUrl: String,
+        protocol: String,
+        modelId: String,
+        apiKey: String?,
+        editingProviderId: String? = null
+    ): Pair<Boolean, String> {
         val effectiveProtocol = aiClient.resolveProtocolForBaseUrl(baseUrl, protocol)
         val normalizedUrl = aiClient.normalizeBaseUrlForProtocol(baseUrl, effectiveProtocol)
-        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey)
+        val effectiveKey = resolveEffectiveApiKey(normalizedUrl, apiKey, editingProviderId)
         val targetModel = aiClient.normalizeModelId(modelId, effectiveProtocol)
+        val startedAt = System.currentTimeMillis()
         val res = aiClient.testConnection(
             baseUrl = normalizedUrl,
             protocol = effectiveProtocol,
@@ -694,10 +859,23 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             apiKey = effectiveKey,
             localOnly = settings.value.localOnly
         )
+        val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+        if (!editingProviderId.isNullOrBlank()) {
+            val existing = dao.getAllProvidersOnce().firstOrNull { it.id == editingProviderId }
+            if (existing != null && existing.baseUrl.trim().trimEnd('/').equals(normalizedUrl.trimEnd('/'), ignoreCase = true)) {
+                dao.upsertProvider(
+                    existing.copy(
+                        lastTestOk = res.ok,
+                        lastTestNote = com.example.core.SecretRedactor.redactSecrets(if (res.ok) "Connected (${latencyMs}ms)" else res.error),
+                        lastLatencyMs = if (res.ok) latencyMs else existing.lastLatencyMs
+                    )
+                )
+            }
+        }
         return if (res.ok) {
-            true to "Connected"
+            true to "Connected (${latencyMs}ms)"
         } else {
-            false to res.error.ifBlank { "Connection failed" }
+            false to com.example.core.SecretRedactor.redactSecrets(res.error.ifBlank { "Connection failed" })
         }
     }
 
@@ -1097,6 +1275,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 root.put(providerId, arr)
                 root.toString()
             }.getOrDefault(cacheJson)
+        }
+
+        fun putProviderPricingInCache(pricingJson: String, providerId: String, freeMap: Map<String, Boolean>): String {
+            if (providerId.isBlank() || freeMap.isEmpty()) return pricingJson
+            return runCatching {
+                val root = if (pricingJson.isNotBlank()) org.json.JSONObject(pricingJson) else org.json.JSONObject()
+                freeMap.forEach { (modelId, isFree) ->
+                    val clean = modelId.trim()
+                    if (clean.isNotBlank()) {
+                        root.put("$providerId::$clean", isFree)
+                    }
+                }
+                root.toString()
+            }.getOrDefault(pricingJson)
         }
     }
 }

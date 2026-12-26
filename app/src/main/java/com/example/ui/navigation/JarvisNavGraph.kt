@@ -67,6 +67,7 @@ fun JarvisNavGraph(
     val activeCallLabel by chatVm.activeCallLabel.collectAsStateWithLifecycle()
     val isCallAiMuted by chatVm.isCallAiMuted.collectAsStateWithLifecycle()
     val pendingAttachment by chatVm.pendingAttachment.collectAsStateWithLifecycle()
+    val preservedRequest by chatVm.preservedRequest.collectAsStateWithLifecycle()
 
     val projects by workspaceVm.projects.collectAsStateWithLifecycle()
     val tasks by workspaceVm.tasks.collectAsStateWithLifecycle()
@@ -125,7 +126,13 @@ fun JarvisNavGraph(
                 },
                 onOpenProjects = { navigateSingleTop(JarvisRoutes.PROJECTS) },
                 onOpenTasks = { navigateSingleTop(JarvisRoutes.TASKS) },
-                resolveName = { uri -> chatVm.resolveDisplayName(context, uri) }
+                resolveName = { uri -> chatVm.resolveDisplayName(context, uri) },
+                preservedRequest = preservedRequest,
+                onRetryPreservedRequest = {
+                    chatVm.retryPreservedRequest()
+                    navigateSingleTop(JarvisRoutes.CHAT)
+                },
+                onDismissPreservedRequest = { chatVm.dismissPreservedRequest() }
             )
         }
 
@@ -179,7 +186,10 @@ fun JarvisNavGraph(
                 onNewChat = { chatVm.startNewChat() },
                 onOpenHistory = { navigateSingleTop(JarvisRoutes.RECENT_CHATS) },
                 onAttachPicked = { chatVm.setPendingAttachment(it) },
-                resolveName = { uri -> chatVm.resolveDisplayName(context, uri) }
+                resolveName = { uri -> chatVm.resolveDisplayName(context, uri) },
+                preservedRequest = preservedRequest,
+                onRetryPreservedRequest = { chatVm.retryPreservedRequest() },
+                onDismissPreservedRequest = { chatVm.dismissPreservedRequest() }
             )
         }
 
@@ -379,8 +389,13 @@ fun JarvisNavGraph(
                 onSetDefault = { settingsVm.setDefaultProvider(it) },
                 onDeleteProvider = { settingsVm.deleteProvider(it) },
                 onCancelDiscovery = { settingsVm.cancelModelDiscovery() },
-                onDiscoverModels = { url, proto, key -> settingsVm.discoverModels(url, proto, key) },
-                onTestConnection = { url, proto, model, key -> settingsVm.testProviderConnection(url, proto, model, key) },
+                onDiscoverModels = { url, proto, key, editId -> settingsVm.discoverModels(url, proto, key, editId) },
+                onTestConnection = { url, proto, model, key, editId -> settingsVm.testProviderConnection(url, proto, model, key, editId) },
+                onToggleAutoRouting = { settingsVm.setAutoRoutingEnabled(it) },
+                onToggleProviderEnabled = { id, en -> settingsVm.toggleProviderEnabled(id, en) },
+                onToggleProviderPin = { settingsVm.toggleProviderPin(it) },
+                onMoveProviderPin = { id, delta -> settingsVm.moveProviderPin(id, delta) },
+                onSaveProviderVoiceId = { id, voice -> settingsVm.saveProviderVoiceId(id, voice) },
                 onTestAndVerify = { url, proto, model, key -> settingsVm.testAndVerifyProvider(url, proto, model, key) },
                 onSelectCapabilitySlot = { slot, model -> settingsVm.selectCapabilitySlot(slot, model) },
                 isVerifyingModels = isVerifyingModels,

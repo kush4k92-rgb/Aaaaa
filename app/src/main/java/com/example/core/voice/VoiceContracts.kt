@@ -295,8 +295,50 @@ typealias VoiceToolCallHandler = suspend (
     args: Map<String, String>
 ) -> String
 
+object VoiceSanitizer {
+    val GEMINI_ALLOWED_VOICES = listOf("Kore", "Aoede", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr")
+    val OPENAI_REALTIME_ALLOWED_VOICES = listOf("nova", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
+    val OPENAI_TTS_ALLOWED_VOICES = OPENAI_REALTIME_ALLOWED_VOICES + listOf("onyx", "fable")
+    val ELEVENLABS_DEFAULT_VOICES = setOf("EXAVITQu4vr4xnSDxMaL", "21m00Tcm4TlvDq8ikWAM", "pNInz6obpgDQGcFmaJgB", "ErXwobaYiN019PkySvjV")
+
+    fun sanitizeGeminiVoice(raw: String?): String {
+        val clean = raw.orEmpty().removePrefix("api_").trim()
+        return GEMINI_ALLOWED_VOICES.firstOrNull { it.equals(clean, ignoreCase = true) } ?: "Kore"
+    }
+
+    fun sanitizeOpenAiVoice(raw: String?, realtimeOnly: Boolean = true): String {
+        val clean = raw.orEmpty().removePrefix("api_").trim()
+        val allowed = if (realtimeOnly) OPENAI_REALTIME_ALLOWED_VOICES else OPENAI_TTS_ALLOWED_VOICES
+        return allowed.firstOrNull { it.equals(clean, ignoreCase = true) } ?: "nova"
+    }
+
+    fun sanitizeElevenLabsVoice(raw: String?): String {
+        val clean = raw.orEmpty().removePrefix("api_").trim()
+        if (clean.isBlank()) return "21m00Tcm4TlvDq8ikWAM"
+        val isOtherVendorPreset = GEMINI_ALLOWED_VOICES.any { it.equals(clean, true) } ||
+            OPENAI_TTS_ALLOWED_VOICES.any { it.equals(clean, true) } ||
+            clean.startsWith("aura-", ignoreCase = true)
+        return if (isOtherVendorPreset || clean.length < 10) "21m00Tcm4TlvDq8ikWAM" else clean
+    }
+
+    fun sanitizeDeepgramVoice(raw: String?, fallbackModel: String = "aura-asteria-en"): String {
+        val clean = raw.orEmpty().removePrefix("api_").trim()
+        if (clean.startsWith("aura-", ignoreCase = true)) return clean
+        if (fallbackModel.startsWith("aura-", ignoreCase = true)) return fallbackModel
+        return "aura-asteria-en"
+    }
+
+    fun sanitizeForProtocol(protocol: String, rawVoice: String?, forRealtime: Boolean = true, fallbackModel: String = ""): String =
+        when (protocol.lowercase()) {
+            "gemini" -> sanitizeGeminiVoice(rawVoice)
+            "elevenlabs" -> sanitizeElevenLabsVoice(rawVoice)
+            "deepgram" -> sanitizeDeepgramVoice(rawVoice, fallbackModel)
+            else -> sanitizeOpenAiVoice(rawVoice, realtimeOnly = forRealtime)
+        }
+}
+
 fun sanitizePlainText(raw: String, maxLen: Int = 180): String {
-    val trimmed = raw.trim()
+    val trimmed = com.example.core.SecretRedactor.redactSecrets(raw.trim())
     if (trimmed.isEmpty()) return ""
     val extracted = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
         runCatching {
@@ -310,7 +352,7 @@ fun sanitizePlainText(raw: String, maxLen: Int = 180): String {
     } else {
         trimmed
     }
-    return extracted
+    return com.example.core.SecretRedactor.redactSecrets(extracted)
         .replace(Regex("\\s+"), " ")
         .replace("{", "")
         .replace("}", "")
@@ -353,11 +395,23 @@ object VoiceErrorParser {
                 modelId = modelId,
                 failedStage = slotType.displayTitle
             )
-            400, 404, 422 -> VoiceError.EndpointIncompatible(
+            400, 404, 405, 413, 415, 422 -> VoiceError.EndpointIncompatible(
                 slotName = slotType.displayTitle,
                 modelId = modelId,
                 detail = cleanMsg.ifBlank { "HTTP $code" },
                 failedStage = slotType.displayTitle
+            )
+            402 -> VoiceError.QuotaExceeded(
+                provider = providerLabel,
+                retryAfterSec = retryAfterSec,
+                failedStage = slotType.displayTitle,
+                lockedModelId = modelId
+            )
+            500, 502 -> VoiceError.ProtocolError(
+                code = code,
+                detail = cleanMsg.ifBlank { "Temporary server error ($code)" },
+                failedStage = slotType.displayTitle,
+                lockedModelId = modelId
             )
             else -> VoiceError.ProtocolError(
                 code = code,
@@ -378,6 +432,12 @@ object VoiceErrorParser {
         val clean = sanitizePlainText(reason)
         val lower = clean.lowercase()
         return when {
+            closeCode == 1007 -> VoiceError.EndpointIncompatible(
+                slotName = slotType.displayTitle,
+                modelId = modelId,
+                detail = clean.ifBlank { "Invalid configuration or voice argument (WS 1007)" },
+                failedStage = "Live WebSocket"
+            )
             closeCode == 1008 || lower.contains("not found") || lower.contains("not supported") || lower.contains("invalid model") ->
                 VoiceError.EndpointIncompatible(
                     slotName = slotType.displayTitle,

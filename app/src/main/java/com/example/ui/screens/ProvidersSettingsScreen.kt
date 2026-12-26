@@ -28,12 +28,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -138,8 +142,13 @@ fun ProvidersSettingsScreen(
     onSetDefault: (String) -> Unit,
     onDeleteProvider: (ProviderProfileEntity) -> Unit,
     onCancelDiscovery: () -> Unit,
-    onDiscoverModels: suspend (baseUrl: String, protocol: String, apiKey: String?) -> ModelDiscoveryResult,
-    onTestConnection: suspend (baseUrl: String, protocol: String, modelId: String, apiKey: String?) -> Pair<Boolean, String>,
+    onDiscoverModels: suspend (baseUrl: String, protocol: String, apiKey: String?, editingProviderId: String?) -> ModelDiscoveryResult,
+    onTestConnection: suspend (baseUrl: String, protocol: String, modelId: String, apiKey: String?, editingProviderId: String?) -> Pair<Boolean, String>,
+    onToggleAutoRouting: (Boolean) -> Unit = { v -> onUpdateSettings { it.copy(autoRoutingEnabled = v) } },
+    onToggleProviderEnabled: (id: String, enabled: Boolean) -> Unit = { _, _ -> },
+    onToggleProviderPin: (id: String) -> Unit = {},
+    onMoveProviderPin: (id: String, delta: Int) -> Unit = { _, _ -> },
+    onSaveProviderVoiceId: (providerId: String, voiceId: String) -> Unit = { _, _ -> },
     @Suppress("UNUSED_PARAMETER")
     onTestAndVerify: (suspend (baseUrl: String, protocol: String, modelId: String, apiKey: String?) -> AutoVerifyReport)? = null,
     onSelectCapabilitySlot: (slot: String, modelId: String) -> Unit = { _, _ -> },
@@ -164,7 +173,6 @@ fun ProvidersSettingsScreen(
     val colors = JarvisTheme.colors
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
-    val defaultProvider = remember(providers) { providers.firstOrNull { it.isDefault } ?: providers.firstOrNull() }
 
     // Modal Bottom Sheet state for Add / Edit Provider
     var showProviderSheet by remember { mutableStateOf(false) }
@@ -177,6 +185,7 @@ fun ProvidersSettingsScreen(
     var protocol by remember { mutableStateOf(ProviderPresets.directVendors.first().protocol) }
     var modelId by remember { mutableStateOf(ProviderPresets.directVendors.first().defaultModel) }
     var apiKey by remember { mutableStateOf("") }
+    var formVoiceId by remember { mutableStateOf("") }
     var discoveredModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var fetchingModels by remember { mutableStateOf(false) }
     var testingConnection by remember { mutableStateOf(false) }
@@ -201,8 +210,10 @@ fun ProvidersSettingsScreen(
         selectedVendor = preset.vendor
         baseUrl = preset.baseUrl
         protocol = preset.protocol
-        modelId = settings.chatModelId.ifBlank { preset.defaultModel }.let(::stripModelsPrefix)
+        modelId = preset.defaultModel.let(::stripModelsPrefix)
         apiKey = ""
+        formVoiceId = ""
+        discoveredModels = emptyList()
         testStatusText = ""
         testStatusOk = null
         fetchingModels = false
@@ -225,8 +236,10 @@ fun ProvidersSettingsScreen(
         protocol = inferProtocol(p.baseUrl, p.protocol)
         modelId = stripModelsPrefix(p.modelId.ifBlank { settings.chatModelId })
         apiKey = ""
-        testStatusText = ""
-        testStatusOk = null
+        formVoiceId = settings.voiceIdForProvider(p.id)
+        discoveredModels = emptyList()
+        testStatusText = p.lastTestNote
+        testStatusOk = p.lastTestOk
         fetchingModels = false
         testingConnection = false
         showProviderSheet = true
@@ -299,6 +312,12 @@ fun ProvidersSettingsScreen(
                     )
 
                     CompactSwitchRow(
+                        label = "Auto Routing",
+                        checked = settings.autoRoutingEnabled,
+                        testTag = "auto_routing_switch",
+                        onCheckedChange = onToggleAutoRouting
+                    )
+                    CompactSwitchRow(
                         label = "Free Models Only",
                         checked = settings.freeModelsOnly,
                         testTag = "free_models_only_switch",
@@ -314,6 +333,11 @@ fun ProvidersSettingsScreen(
             }
 
             // CARD 2: Saved Providers
+            val pinnedIdsOrdered = remember(providers) {
+                providers.filter { it.pinOrder != null }
+                    .sortedBy { it.pinOrder ?: Int.MAX_VALUE }
+                    .map { it.id }
+            }
             JarvisCard(modifier = Modifier.fillMaxWidth().testTag("saved_providers_card")) {
                 Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -380,90 +404,203 @@ fun ProvidersSettingsScreen(
                             if (idx > 0) {
                                 HorizontalDivider(color = colors.border.copy(alpha = 0.55f), thickness = 0.6.dp)
                             }
-                            Row(
+                            val pinIdx = pinnedIdsOrdered.indexOf(p.id)
+                            val isPinned = pinIdx >= 0
+                            val isPrimary = p.isEnabled && (p.pinOrder == 1 || (pinnedIdsOrdered.isEmpty() && p.isDefault))
+                            val dotColor = when {
+                                !p.isEnabled -> colors.border
+                                isPrimary -> ActiveGreenDot
+                                isPinned -> colors.accent
+                                else -> colors.textSecondary
+                            }
+                            val badgeLabel = when {
+                                !p.isEnabled -> "Off"
+                                isPinned -> "Priority ${p.pinOrder}"
+                                p.isDefault && pinnedIdsOrdered.isEmpty() -> "Primary"
+                                else -> "Available"
+                            }
+                            val badgeColor = when {
+                                !p.isEnabled -> colors.textSecondary
+                                isPrimary -> ActiveGreenDot
+                                isPinned -> colors.accent
+                                else -> colors.textSecondary
+                            }
+                            val capSummary = remember(p.capabilitiesCsv, p.protocol, p.vendor, p.modelId) {
+                                com.example.core.ProviderCapabilityResolver.capabilitySummaryText(p)
+                            }
+
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
-                                    .clickable { onSetDefault(p.id) }
                                     .padding(vertical = 6.dp)
                                     .testTag("saved_provider_row_${p.id}"),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                // Glowing active dot
-                                Box(
-                                    modifier = Modifier.size(18.dp),
-                                    contentAlignment = Alignment.Center
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { onSetDefault(p.id) },
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    if (p.isDefault) {
+                                    Box(
+                                        modifier = Modifier.size(18.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isPrimary) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .clip(CircleShape)
+                                                    .background(ActiveGreenDot.copy(alpha = 0.28f))
+                                            )
+                                        }
                                         Box(
                                             modifier = Modifier
-                                                .size(16.dp)
+                                                .size(10.dp)
                                                 .clip(CircleShape)
-                                                .background(ActiveGreenDot.copy(alpha = 0.28f))
+                                                .background(dotColor)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = p.name.ifBlank { p.vendor },
+                                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.5.sp),
+                                        fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (p.isEnabled) colors.textPrimary else colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(badgeColor.copy(alpha = 0.14f))
+                                            .border(0.8.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                            .testTag("provider_priority_badge_${p.id}")
+                                    ) {
+                                        Text(
+                                            text = badgeLabel,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                            color = badgeColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Switch(
+                                        checked = p.isEnabled,
+                                        onCheckedChange = { enabled -> onToggleProviderEnabled(p.id, enabled) },
+                                        modifier = Modifier.testTag("provider_enabled_switch_${p.id}"),
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = colors.background,
+                                            checkedTrackColor = colors.accent,
+                                            uncheckedThumbColor = colors.textSecondary,
+                                            uncheckedTrackColor = colors.raised,
+                                            uncheckedBorderColor = colors.border
+                                        )
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(start = 28.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = buildString {
+                                            append(stripModelsPrefix(p.modelId).ifBlank { "default" })
+                                            if (capSummary.isNotBlank()) append(" • ").append(capSummary)
+                                            if (p.lastLatencyMs > 0L && p.isEnabled) append(" • ${p.lastLatencyMs}ms")
+                                        },
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isPinned && pinIdx > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("move_up_provider_btn_${p.id}")
+                                                .clickable { onMoveProviderPin(p.id, -1) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowUpward,
+                                                contentDescription = "Move priority up",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    if (isPinned && pinIdx < pinnedIdsOrdered.lastIndex) {
+                                        Box(
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("move_down_provider_btn_${p.id}")
+                                                .clickable { onMoveProviderPin(p.id, 1) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowDownward,
+                                                contentDescription = "Move priority down",
+                                                tint = colors.textSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("pin_provider_btn_${p.id}")
+                                            .clickable { onToggleProviderPin(p.id) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+                                            contentDescription = if (isPinned) "Unpin priority" else "Pin priority",
+                                            tint = if (isPinned) colors.accent else colors.textSecondary,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                     Box(
                                         modifier = Modifier
-                                            .size(10.dp)
-                                            .clip(CircleShape)
-                                            .background(if (p.isDefault) ActiveGreenDot else colors.border)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = p.name.ifBlank { p.vendor },
-                                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.5.sp),
-                                        fontWeight = if (p.isDefault) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (p.isDefault) colors.textPrimary else colors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(modifier = Modifier.height(1.dp))
-                                    Text(
-                                        text = buildString {
-                                            append(stripModelsPrefix(p.modelId).ifBlank { "default model" })
-                                            if (p.isDefault) append(" • Active")
-                                        },
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                                        color = colors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("edit_provider_btn_${p.id}")
-                                        .clickable { openEditProviderSheet(p) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Edit,
-                                        contentDescription = "Edit provider",
-                                        tint = colors.textSecondary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("delete_provider_btn_${p.id}")
-                                        .clickable {
-                                            if (editingProfileId == p.id) {
-                                                showProviderSheet = false
-                                                editingProfileId = null
-                                            }
-                                            onDeleteProvider(p)
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.DeleteOutline,
-                                        contentDescription = "Delete provider",
-                                        tint = Color(0xFFE05263),
-                                        modifier = Modifier.size(21.dp)
-                                    )
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("edit_provider_btn_${p.id}")
+                                            .clickable { openEditProviderSheet(p) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Edit,
+                                            contentDescription = "Edit provider",
+                                            tint = colors.textSecondary,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("delete_provider_btn_${p.id}")
+                                            .clickable {
+                                                if (editingProfileId == p.id) {
+                                                    showProviderSheet = false
+                                                    editingProfileId = null
+                                                }
+                                                onDeleteProvider(p)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DeleteOutline,
+                                            contentDescription = "Delete provider",
+                                            tint = Color(0xFFE05263),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -551,13 +688,14 @@ fun ProvidersSettingsScreen(
     if (showProviderSheet) {
         AddEditProviderSheet(
             isEditing = editingProfileId != null,
-            hasExistingKey = if (editingProfileId != null) editingProfileHasKey else (formTab == 0 && defaultProvider?.hasApiKey == true),
+            hasExistingKey = editingProfileId != null && editingProfileHasKey,
             formTab = formTab,
             selectedVendor = selectedVendor,
             protocol = protocol,
             baseUrl = baseUrl,
             apiKey = apiKey,
             modelId = modelId,
+            voiceId = formVoiceId,
             fetchingModels = fetchingModels,
             testingConnection = testingConnection,
             testStatusText = testStatusText,
@@ -565,6 +703,7 @@ fun ProvidersSettingsScreen(
             onTabChange = { idx ->
                 onCancelDiscovery()
                 formTab = idx
+                discoveredModels = emptyList()
                 testStatusText = ""
                 testStatusOk = null
                 if (idx == 0) {
@@ -583,6 +722,7 @@ fun ProvidersSettingsScreen(
                 baseUrl = preset.baseUrl
                 protocol = preset.protocol
                 modelId = preset.defaultModel
+                formVoiceId = ""
                 discoveredModels = emptyList()
                 testStatusText = ""
                 testStatusOk = null
@@ -590,6 +730,7 @@ fun ProvidersSettingsScreen(
             onProtocolSelect = { picked ->
                 onCancelDiscovery()
                 protocol = inferProtocol(baseUrl, picked)
+                discoveredModels = emptyList()
                 testStatusText = ""
                 testStatusOk = null
             },
@@ -597,10 +738,18 @@ fun ProvidersSettingsScreen(
                 onCancelDiscovery()
                 baseUrl = updated
                 protocol = inferProtocol(updated, protocol)
+                discoveredModels = emptyList()
+                testStatusText = ""
+                testStatusOk = null
             },
             onApiKeyChange = { updated ->
                 onCancelDiscovery()
                 apiKey = updated
+                testStatusText = ""
+                testStatusOk = null
+            },
+            onVoiceIdChange = { updated ->
+                formVoiceId = updated
             },
             onOpenModelPicker = {
                 activeModelSheet = ActiveModelSheet(
@@ -610,6 +759,8 @@ fun ProvidersSettingsScreen(
                     verified = false,
                     onSelect = { picked ->
                         modelId = stripModelsPrefix(picked)
+                        testStatusText = ""
+                        testStatusOk = null
                     }
                 )
             },
@@ -620,8 +771,9 @@ fun ProvidersSettingsScreen(
                     testStatusOk = null
                     val effectiveProto = inferProtocol(baseUrl, protocol)
                     protocol = effectiveProto
+                    val editId = editingProfileId
                     scope.launch {
-                        val res = onDiscoverModels(baseUrl, effectiveProto, apiKey.ifBlank { null })
+                        val res = onDiscoverModels(baseUrl, effectiveProto, apiKey.ifBlank { null }, editId)
                         if (!res.cancelledAsStale) {
                             if (res.ok && res.models.isNotEmpty()) {
                                 discoveredModels = res.models.map { stripModelsPrefix(it) }.distinct()
@@ -648,15 +800,17 @@ fun ProvidersSettingsScreen(
                     val effectiveProto = inferProtocol(baseUrl, protocol)
                     protocol = effectiveProto
                     val cleanModel = stripModelsPrefix(modelId)
+                    val editId = editingProfileId
                     scope.launch {
                         val (ok, message) = onTestConnection(
                             baseUrl,
                             effectiveProto,
                             cleanModel,
-                            apiKey.ifBlank { null }
+                            apiKey.ifBlank { null },
+                            editId
                         )
                         testStatusOk = ok
-                        testStatusText = if (ok) "Connected" else message
+                        testStatusText = message.ifBlank { if (ok) "Connected" else "Connection failed" }
                         testingConnection = false
                     }
                 }
@@ -671,6 +825,8 @@ fun ProvidersSettingsScreen(
                 } else {
                     effectiveVendor
                 }
+                val isCurrentPrimary = targetId != null &&
+                    providers.firstOrNull { it.id == targetId }?.let { it.pinOrder == 1 || it.isDefault } == true
                 onSaveProvider(
                     targetId,
                     targetName,
@@ -681,13 +837,17 @@ fun ProvidersSettingsScreen(
                     cleanModel,
                     cleanModel.contains("flash", ignoreCase = true) || cleanModel.contains(":free", ignoreCase = true),
                     apiKey,
-                    true
+                    providers.isEmpty() || isCurrentPrimary
                 )
+                if (targetId != null && formVoiceId.isNotBlank()) {
+                    onSaveProviderVoiceId(targetId, formVoiceId)
+                }
                 showProviderSheet = false
                 editingProfileId = null
                 editingProfileLabel = ""
                 editingProfileHasKey = false
                 apiKey = ""
+                formVoiceId = ""
                 testStatusText = ""
                 testStatusOk = null
             },
@@ -698,6 +858,7 @@ fun ProvidersSettingsScreen(
                 editingProfileLabel = ""
                 editingProfileHasKey = false
                 apiKey = ""
+                formVoiceId = ""
                 testStatusText = ""
                 testStatusOk = null
             }
@@ -731,6 +892,7 @@ private fun AddEditProviderSheet(
     baseUrl: String,
     apiKey: String,
     modelId: String,
+    voiceId: String,
     fetchingModels: Boolean,
     testingConnection: Boolean,
     testStatusText: String,
@@ -740,6 +902,7 @@ private fun AddEditProviderSheet(
     onProtocolSelect: (String) -> Unit,
     onBaseUrlChange: (String) -> Unit,
     onApiKeyChange: (String) -> Unit,
+    onVoiceIdChange: (String) -> Unit,
     onOpenModelPicker: () -> Unit,
     onRefreshModels: () -> Unit,
     onTest: () -> Unit,
@@ -866,6 +1029,8 @@ private fun AddEditProviderSheet(
                 val protoLabel = when (protocol) {
                     "gemini" -> "Gemini REST"
                     "anthropic" -> "Anthropic"
+                    "elevenlabs" -> "ElevenLabs"
+                    "deepgram" -> "Deepgram"
                     else -> "OpenAI Compatible"
                 }
                 LabeledField(label = "Protocol") {
@@ -874,7 +1039,9 @@ private fun AddEditProviderSheet(
                         options = listOf(
                             "openai_compat" to "OpenAI Compatible",
                             "gemini" to "Gemini REST",
-                            "anthropic" to "Anthropic"
+                            "anthropic" to "Anthropic",
+                            "elevenlabs" to "ElevenLabs",
+                            "deepgram" to "Deepgram"
                         ),
                         selectedKey = protocol,
                         testTag = "custom_protocol_dropdown",
@@ -903,6 +1070,24 @@ private fun AddEditProviderSheet(
                         isPassword = true,
                         leadingLock = true,
                         testTag = "provider_api_key_input"
+                    )
+                }
+            }
+
+            if (isEditing && (protocol == "gemini" || protocol == "elevenlabs" || protocol == "deepgram" || baseUrl.contains("api.openai.com", true))) {
+                val suggestedVoices = when {
+                    protocol == "gemini" -> com.example.core.voice.VoiceSanitizer.GEMINI_ALLOWED_VOICES
+                    protocol == "deepgram" -> listOf("aura-asteria-en", "aura-luna-en", "aura-orion-en", "aura-arcas-en")
+                    protocol == "elevenlabs" -> com.example.core.voice.VoiceSanitizer.ELEVENLABS_DEFAULT_VOICES.toList()
+                    else -> com.example.core.voice.VoiceSanitizer.OPENAI_REALTIME_ALLOWED_VOICES
+                }
+                LabeledField(label = "Provider Voice") {
+                    CompactDropdownRow(
+                        labelText = voiceId.ifBlank { "Default (${suggestedVoices.first()})" },
+                        options = suggestedVoices.map { it to it },
+                        selectedKey = voiceId.ifBlank { suggestedVoices.first() },
+                        testTag = "provider_voice_dropdown",
+                        onSelect = onVoiceIdChange
                     )
                 }
             }
@@ -1628,6 +1813,8 @@ private fun inferProtocol(baseUrl: String, currentProtocol: String): String {
     return when {
         l.contains("generativelanguage.googleapis.com") -> "gemini"
         l.contains("api.anthropic.com") -> "anthropic"
+        l.contains("api.elevenlabs.io") -> "elevenlabs"
+        l.contains("api.deepgram.com") -> "deepgram"
         l.contains("api.openai.com") ||
             l.contains("api.x.ai") ||
             l.contains("api.deepseek.com") ||

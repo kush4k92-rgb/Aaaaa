@@ -21,7 +21,8 @@ data class ImageGenerationResult(
     val caption: String = "",
     val modelUsed: String = "",
     val error: String = "",
-    val blockedByLocalOnly: Boolean = false
+    val blockedByLocalOnly: Boolean = false,
+    val httpStatus: Int = 0
 )
 
 data class VideoGenerationResult(
@@ -29,7 +30,8 @@ data class VideoGenerationResult(
     val videoFile: File? = null,
     val modelUsed: String = "",
     val error: String = "",
-    val blockedByLocalOnly: Boolean = false
+    val blockedByLocalOnly: Boolean = false,
+    val httpStatus: Int = 0
 )
 
 /**
@@ -113,8 +115,12 @@ class AiMediaClient(
                     return ImageGenerationResult(
                         false,
                         modelUsed = model,
-                        error = "Imagen ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                        error = SecretRedactor.redactSecrets("Imagen ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"),
+                        httpStatus = resp.code
                     )
+                }
+                aiClient.detectHttp200EmbeddedError(raw)?.let { embErr ->
+                    return ImageGenerationResult(false, modelUsed = model, error = embErr, httpStatus = 200)
                 }
                 val root = JSONObject(raw)
                 val pred = root.optJSONArray("predictions")?.optJSONObject(0)
@@ -150,8 +156,12 @@ class AiMediaClient(
                 return ImageGenerationResult(
                     false,
                     modelUsed = model,
-                    error = "Gemini Image ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                    error = SecretRedactor.redactSecrets("Gemini Image ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"),
+                    httpStatus = resp.code
                 )
+            }
+            aiClient.detectHttp200EmbeddedError(raw)?.let { embErr ->
+                return ImageGenerationResult(false, modelUsed = model, error = embErr, httpStatus = 200)
             }
             val root = JSONObject(raw)
             val parts = root.optJSONArray("candidates")
@@ -231,8 +241,12 @@ class AiMediaClient(
                 return ImageGenerationResult(
                     ok = false,
                     modelUsed = imageModel,
-                    error = "Image ($imageModel): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                    error = SecretRedactor.redactSecrets("Image ($imageModel): ${aiClient.mapMediaHttpError(resp.code, raw)}"),
+                    httpStatus = resp.code
                 )
+            }
+            aiClient.detectHttp200EmbeddedError(raw)?.let { embErr ->
+                return ImageGenerationResult(false, modelUsed = imageModel, error = embErr, httpStatus = 200)
             }
             val root = JSONObject(raw)
             val first = root.optJSONArray("data")?.optJSONObject(0)
@@ -318,7 +332,8 @@ class AiMediaClient(
                 return@runCatching VideoGenerationResult(
                     false,
                     modelUsed = model,
-                    error = "Veo ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"
+                    error = SecretRedactor.redactSecrets("Veo ($model): ${aiClient.mapMediaHttpError(resp.code, raw)}"),
+                    httpStatus = resp.code
                 )
             }
             JSONObject(raw).optString("name")
@@ -396,7 +411,8 @@ class AiMediaClient(
                 return@runCatching VideoGenerationResult(
                     false,
                     modelUsed = model,
-                    error = "Video endpoint HTTP ${resp.code}: ${raw.take(220)}"
+                    error = SecretRedactor.redactSecrets("Video endpoint HTTP ${resp.code}: ${raw.take(220)}"),
+                    httpStatus = resp.code
                 )
             }
             val root = JSONObject(raw)

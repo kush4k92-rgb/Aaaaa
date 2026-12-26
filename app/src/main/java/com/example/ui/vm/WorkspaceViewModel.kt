@@ -217,71 +217,139 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     suspend fun generateStudioImage(prompt: String, aspectRatio: String): ImageGenerationResult {
         val s = settingsStore.settingsFlow.first()
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return ImageGenerationResult(
+        val allProviders = dao.getAllProvidersOnce()
+        if (allProviders.none { it.isEnabled }) {
+            return ImageGenerationResult(
                 ok = false,
-                error = "No AI provider configured. Add an image-capable provider (Gemini or OpenAI) in Settings → AI Providers."
+                error = "No enabled AI provider configured. Add an image-capable provider (Gemini, OpenAI, or Grok) in Settings → AI Providers."
             )
-        val effectiveProvider = chosen.copy(modelId = s.imageModelId.ifBlank { chosen.modelId })
-        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
-        return mediaClient.generateImage(
-            provider = effectiveProvider,
-            apiKey = key,
-            prompt = prompt,
-            aspectRatio = aspectRatio,
-            freeModelsOnly = s.freeModelsOnly,
-            localOnly = s.localOnly
+        }
+        val cascade = app.cascadeRouter.executeSequential(
+            capability = com.example.core.CapabilityType.IMAGE,
+            providers = allProviders,
+            settings = s,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+            preferredModelOverride = s.imageModelId.takeIf { it.isNotBlank() }
+        ) { target ->
+            val res = mediaClient.generateImage(
+                provider = target.provider,
+                apiKey = target.apiKey,
+                prompt = prompt,
+                aspectRatio = aspectRatio,
+                freeModelsOnly = s.freeModelsOnly,
+                localOnly = s.localOnly
+            )
+            if (res.ok && res.imageBytes != null) {
+                com.example.core.StepOutcome(ok = true, value = res)
+            } else {
+                com.example.core.StepOutcome(
+                    ok = false,
+                    httpCode = res.httpStatus,
+                    errorMessage = res.error,
+                    nonRecoverablePolicyBlock = res.blockedByLocalOnly
+                )
+            }
+        }
+        return cascade.value ?: ImageGenerationResult(
+            ok = false,
+            error = com.example.core.SecretRedactor.redactSecrets(cascade.summaryError.ifBlank { "Image generation failed." }),
+            blockedByLocalOnly = cascade.summaryError.contains("Local Only", ignoreCase = true)
         )
     }
 
     suspend fun generateStudioVideo(prompt: String, onStatus: (String) -> Unit): VideoGenerationResult {
         val s = settingsStore.settingsFlow.first()
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return VideoGenerationResult(
+        val allProviders = dao.getAllProvidersOnce()
+        if (allProviders.none { it.isEnabled }) {
+            return VideoGenerationResult(
                 ok = false,
-                error = "No AI provider configured. Add a video-capable provider (e.g. Gemini Veo) in Settings → AI Providers."
+                error = "No enabled AI provider configured. Add a video-capable provider (e.g. Gemini Veo) in Settings → AI Providers."
             )
-        val effectiveProvider = chosen.copy(modelId = s.videoModelId.ifBlank { chosen.modelId })
-        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
+        }
         val outDir = File(app.cacheDir, "exports/videos")
-        return mediaClient.generateVideo(
-            provider = effectiveProvider,
-            apiKey = key,
-            prompt = prompt,
-            outputDir = outDir,
-            freeModelsOnly = s.freeModelsOnly,
-            localOnly = s.localOnly,
-            onStatus = onStatus
+        val cascade = app.cascadeRouter.executeSequential(
+            capability = com.example.core.CapabilityType.VIDEO,
+            providers = allProviders,
+            settings = s,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+            preferredModelOverride = s.videoModelId.takeIf { it.isNotBlank() },
+            onAttemptStatus = onStatus
+        ) { target ->
+            val res = mediaClient.generateVideo(
+                provider = target.provider,
+                apiKey = target.apiKey,
+                prompt = prompt,
+                outputDir = outDir,
+                freeModelsOnly = s.freeModelsOnly,
+                localOnly = s.localOnly,
+                onStatus = onStatus
+            )
+            if (res.ok && res.videoFile != null) {
+                com.example.core.StepOutcome(ok = true, value = res)
+            } else {
+                com.example.core.StepOutcome(
+                    ok = false,
+                    httpCode = res.httpStatus,
+                    errorMessage = res.error,
+                    nonRecoverablePolicyBlock = res.blockedByLocalOnly
+                )
+            }
+        }
+        return cascade.value ?: VideoGenerationResult(
+            ok = false,
+            error = com.example.core.SecretRedactor.redactSecrets(cascade.summaryError.ifBlank { "Video generation failed." }),
+            blockedByLocalOnly = cascade.summaryError.contains("Local Only", ignoreCase = true)
         )
     }
 
-    // ---- Audio Studio (Provider-first TTS & Real MediaRecorder STT) ----
+    // ---- Audio Studio (Cascade-first AI TTS & Real MediaRecorder STT) ----
 
     suspend fun speakStudioText(text: String): Pair<Boolean, String> {
         val clean = text.trim()
         if (clean.isEmpty()) return false to "Enter text to speak."
         val s = settingsStore.settingsFlow.first()
+        val allProviders = dao.getAllProvidersOnce()
         val ttsSlot = s.ttsSlot
-        if (!ttsSlot.isConfigured) {
+        if (!s.autoRoutingEnabled && !ttsSlot.isConfigured) {
             return false to com.example.core.voice.VoiceError.SlotNotConfigured(
                 com.example.core.voice.VoiceSlotType.TTS.displayTitle
             ).userMessage
         }
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.id == ttsSlot.providerId }
-            ?: return false to com.example.core.voice.VoiceError.SlotNotConfigured(
-                com.example.core.voice.VoiceSlotType.TTS.displayTitle
-            ).userMessage
-        val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
-        if (policyErr != null) return false to policyErr
-        val effectiveVoiceProvider = chosen.copy(modelId = ttsSlot.modelId)
-        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
-        return speechController.speakWithResult(
-            text = clean,
-            voiceId = s.selectedVoiceId,
-            rate = s.speechRate,
-            activeProvider = effectiveVoiceProvider,
-            apiKey = key
-        )
+        val cascade = app.cascadeRouter.executeSequential(
+            capability = com.example.core.CapabilityType.TTS,
+            providers = allProviders,
+            settings = s,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+            preferredModelOverride = ttsSlot.modelId.takeIf { ttsSlot.isConfigured },
+            preferredProviderIdOverride = ttsSlot.providerId.takeIf { ttsSlot.isConfigured }
+        ) { target ->
+            val rawVoice = if (ttsSlot.isConfigured && target.provider.id == ttsSlot.providerId && ttsSlot.voiceId.isNotBlank()) {
+                ttsSlot.voiceId
+            } else {
+                s.voiceIdForProvider(target.provider.id)
+            }
+            val voice = com.example.core.voice.VoiceSanitizer.sanitizeForProtocol(target.provider.protocol, rawVoice)
+            val (ok, msg) = speechController.speakWithResult(
+                text = clean,
+                voiceId = voice,
+                rate = s.speechRate,
+                activeProvider = target.provider,
+                apiKey = target.apiKey
+            )
+            if (ok) {
+                com.example.core.StepOutcome(ok = true, value = msg)
+            } else {
+                com.example.core.StepOutcome(ok = false, errorMessage = msg)
+            }
+        }
+        return if (cascade.ok && cascade.value != null) {
+            true to cascade.value
+        } else {
+            false to com.example.core.SecretRedactor.redactSecrets(cascade.summaryError)
+        }
     }
 
     fun startStudioRecording(): Pair<Boolean, String> {
@@ -291,33 +359,45 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     suspend fun stopAndTranscribeStudioAudio(): Pair<Boolean, String> {
         val recordedFile = speechController.stopAudioRecording()
             ?: return false to "Recording was empty or failed. Please try again."
-        val s = settingsStore.settingsFlow.first()
-        val sttSlot = s.sttSlot
-        if (!sttSlot.isConfigured) {
-            recordedFile.delete()
-            return false to com.example.core.voice.VoiceError.SlotNotConfigured(
-                com.example.core.voice.VoiceSlotType.STT.displayTitle
-            ).userMessage
-        }
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.id == sttSlot.providerId }
-            ?: run {
-                recordedFile.delete()
+        try {
+            val s = settingsStore.settingsFlow.first()
+            val allProviders = dao.getAllProvidersOnce()
+            val sttSlot = s.sttSlot
+            if (!s.autoRoutingEnabled && !sttSlot.isConfigured) {
                 return false to com.example.core.voice.VoiceError.SlotNotConfigured(
                     com.example.core.voice.VoiceSlotType.STT.displayTitle
                 ).userMessage
             }
-        val policyErr = aiClient.validateRoutingPolicy(chosen, s.freeModelsOnly, s.localOnly)
-        if (policyErr != null) {
+            val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
+            val cascade = app.cascadeRouter.executeSequential(
+                capability = com.example.core.CapabilityType.STT,
+                providers = allProviders,
+                settings = s,
+                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+                preferredModelOverride = sttSlot.modelId.takeIf { sttSlot.isConfigured },
+                preferredProviderIdOverride = sttSlot.providerId.takeIf { sttSlot.isConfigured }
+            ) { target ->
+                val (ok, resultText) = speechController.transcribeAudioWithProvider(
+                    provider = target.provider,
+                    apiKey = target.apiKey,
+                    audioFile = recordedFile,
+                    languageTag = langTag
+                )
+                if (ok) {
+                    com.example.core.StepOutcome(ok = true, value = resultText)
+                } else {
+                    com.example.core.StepOutcome(ok = false, errorMessage = resultText)
+                }
+            }
+            return if (cascade.ok && cascade.value != null) {
+                true to cascade.value
+            } else {
+                false to com.example.core.SecretRedactor.redactSecrets(cascade.summaryError)
+            }
+        } finally {
             recordedFile.delete()
-            return false to policyErr
         }
-        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
-        return speechController.transcribeAudioWithProvider(
-            provider = chosen.copy(modelId = sttSlot.modelId),
-            apiKey = key,
-            audioFile = recordedFile,
-            languageTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
-        )
     }
 
     fun startStudioVoiceCapture(onTranscript: (String) -> Unit) {
@@ -325,7 +405,23 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val s = settingsStore.settingsFlow.first()
             val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
             val sttSlot = s.sttSlot
-            if (!sttSlot.isConfigured) {
+            val allProviders = dao.getAllProvidersOnce()
+            val target = if (sttSlot.isConfigured) {
+                allProviders.firstOrNull { it.id == sttSlot.providerId }?.let { prov ->
+                    val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias) else null
+                    prov.copy(modelId = sttSlot.modelId) to key
+                }
+            } else if (s.autoRoutingEnabled) {
+                app.cascadeRouter.buildSequentialPlan(
+                    capability = com.example.core.CapabilityType.STT,
+                    providers = allProviders,
+                    settings = s,
+                    keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                    discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id) }
+                ).firstOrNull()?.let { it.provider to it.apiKey }
+            } else null
+
+            if (target == null) {
                 speechController.latchVoiceError(
                     com.example.core.voice.VoiceError.SlotNotConfigured(
                         com.example.core.voice.VoiceSlotType.STT.displayTitle
@@ -333,19 +429,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 return@launch
             }
-            val chosen = dao.getAllProvidersOnce().firstOrNull { it.id == sttSlot.providerId }
-            if (chosen == null) {
-                speechController.latchVoiceError(
-                    com.example.core.voice.VoiceError.SlotNotConfigured(
-                        com.example.core.voice.VoiceSlotType.STT.displayTitle
-                    )
-                )
-                return@launch
-            }
-            val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
             speechController.startApiVoiceListening(
-                provider = chosen.copy(modelId = sttSlot.modelId),
-                apiKey = key,
+                provider = target.first,
+                apiKey = target.second,
                 languageTag = langTag,
                 useForegroundService = false,
                 onResult = onTranscript
@@ -362,115 +448,155 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     suspend fun generateWithActiveProvider(prompt: String, systemHint: String): Pair<Boolean, String> {
         val currentSettings = settingsStore.settingsFlow.first()
         val allProviders = dao.getAllProvidersOnce()
+        if (allProviders.none { it.isEnabled }) {
+            return false to "No enabled AI provider configured. Add one in Settings → AI Providers to run live generation."
+        }
         val brainSlot = currentSettings.aiBrainSlot
-        val chosen = if (brainSlot.isConfigured) {
-            allProviders.firstOrNull { it.id == brainSlot.providerId }
+        val cascade = app.cascadeRouter.executeSequential(
+            capability = com.example.core.CapabilityType.CHAT_BRAIN,
+            providers = allProviders,
+            settings = currentSettings,
+            keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+            discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) },
+            preferredModelOverride = if (brainSlot.isConfigured) brainSlot.modelId else currentSettings.chatModelId.takeIf { it.isNotBlank() },
+            preferredProviderIdOverride = brainSlot.providerId.takeIf { brainSlot.isConfigured }
+        ) { target ->
+            val res = aiClient.chat(
+                provider = target.provider,
+                apiKey = target.apiKey,
+                systemPrompt = systemHint,
+                history = listOf(ChatMessageEntity("s", "s", "user", prompt)),
+                routerMode = RouterMode.fromName(currentSettings.routerMode),
+                freeModelsOnly = currentSettings.freeModelsOnly,
+                localOnly = currentSettings.localOnly
+            )
+            if (res.ok) {
+                com.example.core.StepOutcome(ok = true, value = res.text)
+            } else {
+                com.example.core.StepOutcome(
+                    ok = false,
+                    httpCode = res.httpStatus,
+                    retryAfterSeconds = res.retryAfterSeconds,
+                    errorMessage = res.error,
+                    nonRecoverablePolicyBlock = res.error.contains("Local Only", ignoreCase = true)
+                )
+            }
+        }
+        return if (cascade.ok && cascade.value != null) {
+            true to cascade.value
         } else {
-            allProviders.firstOrNull { it.isDefault } ?: allProviders.firstOrNull()
-        } ?: return false to "No AI provider configured. Add one in Settings → AI Providers to run live generation."
-        val effectiveChatProvider = chosen.copy(
-            modelId = if (brainSlot.isConfigured) brainSlot.modelId else currentSettings.chatModelId.ifBlank { chosen.modelId }
-        )
-        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
-        val res = aiClient.chat(
-            provider = effectiveChatProvider,
-            apiKey = key,
-            systemPrompt = systemHint,
-            history = listOf(ChatMessageEntity("s", "s", "user", prompt)),
-            routerMode = RouterMode.fromName(currentSettings.routerMode),
-            freeModelsOnly = currentSettings.freeModelsOnly,
-            localOnly = currentSettings.localOnly
-        )
-        return if (res.ok) true to res.text else false to res.error
+            false to com.example.core.SecretRedactor.redactSecrets(cascade.summaryError)
+        }
     }
 
     suspend fun generateAppWebBlueprint(isWebBuilder: Boolean, prompt: String): AppWebGenerationResult {
         val currentSettings = settingsStore.settingsFlow.first()
-        val chosen = dao.getAllProvidersOnce().firstOrNull { it.isDefault } ?: dao.getAllProvidersOnce().firstOrNull()
-            ?: return AppWebGenerationResult(
-                ok = false,
-                error = "No AI provider configured. Add an API key in Settings → AI Providers to generate live apps and previews.",
-                missingProvider = true
-            )
-
-        val policyErr = aiClient.validateRoutingPolicy(chosen, currentSettings.freeModelsOnly, currentSettings.localOnly)
-        if (policyErr != null) {
+        val allProviders = dao.getAllProvidersOnce()
+        if (allProviders.none { it.isEnabled }) {
             return AppWebGenerationResult(
                 ok = false,
-                error = policyErr,
-                blockedByLocalOnly = currentSettings.localOnly
+                error = "No enabled AI provider configured. Add an API key in Settings → AI Providers to generate live apps and previews.",
+                missingProvider = true
             )
         }
 
-        val effectiveChatProvider = chosen.copy(modelId = currentSettings.chatModelId.ifBlank { chosen.modelId })
-        val key = if (chosen.keyAlias.isNotBlank()) vault.readSecret(chosen.keyAlias) else null
         val stack = if (isWebBuilder) "HTML5 + Tailwind CDN + vanilla JavaScript" else "Kotlin Jetpack Compose Material 3"
 
-        val uiRes = aiClient.chat(
-            provider = effectiveChatProvider,
-            apiKey = key,
-            systemPrompt = "Return clean, ready-to-paste $stack UI Design Code only. No explanatory prose outside code.",
-            history = listOf(ChatMessageEntity("s1", "s1", "user", "Generate ONLY the UI Design Code ($stack) for: $prompt")),
-            routerMode = RouterMode.fromName(currentSettings.routerMode),
-            freeModelsOnly = currentSettings.freeModelsOnly,
-            localOnly = currentSettings.localOnly
-        )
-        if (!uiRes.ok) {
-            return AppWebGenerationResult(ok = false, error = uiRes.error)
+        suspend fun runCascadeChat(id: String, sysPrompt: String, userMsg: String): com.example.core.CascadeResult<com.example.core.ApiCallResult> {
+            return app.cascadeRouter.executeSequential(
+                capability = com.example.core.CapabilityType.CHAT_BRAIN,
+                providers = allProviders,
+                settings = currentSettings,
+                keyLookup = { p -> if (p.keyAlias.isNotBlank()) vault.readSecret(p.keyAlias) else null },
+                discoveredModelsForProvider = { p -> SettingsViewModel.getProviderModelsFromCache(currentSettings.providerModelsCacheJson, p.id) },
+                preferredModelOverride = currentSettings.chatModelId.takeIf { it.isNotBlank() }
+            ) { target ->
+                val res = aiClient.chat(
+                    provider = target.provider,
+                    apiKey = target.apiKey,
+                    systemPrompt = sysPrompt,
+                    history = listOf(ChatMessageEntity(id, id, "user", userMsg)),
+                    routerMode = RouterMode.fromName(currentSettings.routerMode),
+                    freeModelsOnly = currentSettings.freeModelsOnly,
+                    localOnly = currentSettings.localOnly
+                )
+                if (res.ok) {
+                    com.example.core.StepOutcome(ok = true, value = res)
+                } else {
+                    com.example.core.StepOutcome(
+                        ok = false,
+                        httpCode = res.httpStatus,
+                        retryAfterSeconds = res.retryAfterSeconds,
+                        errorMessage = res.error,
+                        nonRecoverablePolicyBlock = res.error.contains("Local Only", ignoreCase = true)
+                    )
+                }
+            }
         }
 
-        val fullRes = aiClient.chat(
-            provider = effectiveChatProvider,
-            apiKey = key,
-            systemPrompt = if (isWebBuilder) {
+        val uiCascade = runCascadeChat(
+            "s1",
+            "Return clean, ready-to-paste $stack UI Design Code only. No explanatory prose outside code.",
+            "Generate ONLY the UI Design Code ($stack) for: $prompt"
+        )
+        if (!uiCascade.ok || uiCascade.value == null) {
+            return AppWebGenerationResult(
+                ok = false,
+                error = com.example.core.SecretRedactor.redactSecrets(uiCascade.summaryError),
+                blockedByLocalOnly = uiCascade.summaryError.contains("Local Only", ignoreCase = true)
+            )
+        }
+
+        val fullCascade = runCascadeChat(
+            "s2",
+            if (isWebBuilder) {
                 "Return a single complete, self-contained HTML5 document (with <!DOCTYPE html>, Tailwind CDN or inline <style>, and interactive <script>) implementing the requested app. Return ONLY the HTML document."
             } else {
                 "Return complete, modular Kotlin Jetpack Compose Material 3 source code including ViewModel/state management for the requested Android app."
             },
-            history = listOf(ChatMessageEntity("s2", "s2", "user", "Generate Complete Source Code ($stack) for: $prompt")),
-            routerMode = RouterMode.fromName(currentSettings.routerMode),
-            freeModelsOnly = currentSettings.freeModelsOnly,
-            localOnly = currentSettings.localOnly
+            "Generate Complete Source Code ($stack) for: $prompt"
         )
-        if (!fullRes.ok) {
-            return AppWebGenerationResult(ok = false, error = fullRes.error)
+        if (!fullCascade.ok || fullCascade.value == null) {
+            return AppWebGenerationResult(
+                ok = false,
+                error = com.example.core.SecretRedactor.redactSecrets(fullCascade.summaryError),
+                blockedByLocalOnly = fullCascade.summaryError.contains("Local Only", ignoreCase = true)
+            )
         }
 
+        val uiText = uiCascade.value.text
+        val fullText = fullCascade.value.text
         var previewHtml = ""
         var previewError = ""
         if (isWebBuilder) {
-            val extracted = extractHtmlDocument(fullRes.text)
+            val extracted = extractHtmlDocument(fullText)
             if (extracted.isNotBlank()) {
                 previewHtml = extracted
             } else {
                 previewError = "Provider did not return a valid HTML5 document (missing <!DOCTYPE html> or <html>). Try regenerating."
             }
         } else {
-            val previewRes = aiClient.chat(
-                provider = effectiveChatProvider,
-                apiKey = key,
-                systemPrompt = "Return a single complete, self-contained mobile-sized HTML5 + CSS + vanilla JS interactive UI preview (<!DOCTYPE html>...) visually modeling the Jetpack Compose app described. Return ONLY raw HTML inside ```html ... ```.",
-                history = listOf(ChatMessageEntity("s3", "s3", "user", "Create an interactive mobile HTML5 live preview mockup for this Android app: $prompt")),
-                routerMode = RouterMode.fromName(currentSettings.routerMode),
-                freeModelsOnly = currentSettings.freeModelsOnly,
-                localOnly = currentSettings.localOnly
+            val previewCascade = runCascadeChat(
+                "s3",
+                "Return a single complete, self-contained mobile-sized HTML5 + CSS + vanilla JS interactive UI preview (<!DOCTYPE html>...) visually modeling the Jetpack Compose app described. Return ONLY raw HTML inside ```html ... ```.",
+                "Create an interactive mobile HTML5 live preview mockup for this Android app: $prompt"
             )
-            if (previewRes.ok) {
-                val extracted = extractHtmlDocument(previewRes.text)
+            if (previewCascade.ok && previewCascade.value != null) {
+                val extracted = extractHtmlDocument(previewCascade.value.text)
                 if (extracted.isNotBlank()) {
                     previewHtml = extracted
                 } else {
                     previewError = "Preview HTML extraction failed: model output did not contain an HTML document."
                 }
             } else {
-                previewError = "Preview generation failed: ${previewRes.error}"
+                previewError = "Preview generation failed: ${com.example.core.SecretRedactor.redactSecrets(previewCascade.summaryError)}"
             }
         }
 
         return AppWebGenerationResult(
             ok = true,
-            uiDesignCode = stripCodeFences(uiRes.text),
-            completeSourceCode = stripCodeFences(fullRes.text),
+            uiDesignCode = stripCodeFences(uiText),
+            completeSourceCode = stripCodeFences(fullText),
             previewHtml = previewHtml,
             previewError = previewError
         )

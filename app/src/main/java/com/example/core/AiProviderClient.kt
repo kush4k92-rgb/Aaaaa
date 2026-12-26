@@ -45,10 +45,13 @@ object ProviderPresets {
     val directVendors = listOf(
         VendorPreset("Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini", "gemini-2.5-flash", "Google AI Studio Key"),
         VendorPreset("OpenAI", "https://api.openai.com/v1", "openai_compat", "gpt-4o-mini", "sk-..."),
+        VendorPreset("OpenRouter", "https://openrouter.ai/api/v1", "openai_compat", "meta-llama/llama-3.3-70b-instruct:free", "sk-or-..."),
+        VendorPreset("Groq", "https://api.groq.com/openai/v1", "openai_compat", "llama-3.3-70b-versatile", "gsk_..."),
+        VendorPreset("ElevenLabs", "https://api.elevenlabs.io/v1", "elevenlabs", "eleven_multilingual_v2", "xi-..."),
+        VendorPreset("DeepSeek", "https://api.deepseek.com/v1", "openai_compat", "deepseek-chat", "sk-..."),
         VendorPreset("Claude", "https://api.anthropic.com/v1", "anthropic", "claude-3-5-sonnet-latest", "sk-ant-..."),
         VendorPreset("Grok", "https://api.x.ai/v1", "openai_compat", "grok-2-latest", "xai-..."),
-        VendorPreset("DeepSeek", "https://api.deepseek.com/v1", "openai_compat", "deepseek-chat", "sk-..."),
-        VendorPreset("OpenRouter", "https://openrouter.ai/api/v1", "openai_compat", "meta-llama/llama-3.3-70b-instruct:free", "sk-or-...")
+        VendorPreset("Deepgram", "https://api.deepgram.com/v1", "deepgram", "nova-2", "Token ...")
     )
 
     fun byVendor(name: String): VendorPreset = directVendors.firstOrNull { it.vendor.equals(name, ignoreCase = true) } ?: directVendors.first()
@@ -68,14 +71,17 @@ data class ApiCallResult(
     val error: String = "",
     val toolCalls: List<ToolCallFragment> = emptyList(),
     val finishReason: String = "",
-    val wasTruncated: Boolean = false
+    val wasTruncated: Boolean = false,
+    val httpStatus: Int = 0,
+    val retryAfterSeconds: Int? = null
 )
 
 data class ModelDiscoveryResult(
     val ok: Boolean,
     val models: List<String>,
     val message: String,
-    val cancelledAsStale: Boolean = false
+    val cancelledAsStale: Boolean = false,
+    val freeModelMap: Map<String, Boolean> = emptyMap()
 )
 
 data class VerifiedSlotResult(
@@ -188,6 +194,15 @@ class AiProviderClient(
             host.startsWith("10.")
     }
 
+    internal fun isModelFreeForPolicy(
+        provider: ProviderProfileEntity,
+        settings: com.example.data.prefs.JarvisSettings? = null
+    ): Boolean {
+        val cachedPricing = settings?.cachedFreeStatus(provider.id, provider.modelId)
+        if (cachedPricing != null) return cachedPricing
+        return isKnownFreeModel(provider)
+    }
+
     private fun isKnownFreeModel(provider: ProviderProfileEntity): Boolean {
         val id = provider.modelId.lowercase()
         val isGeminiFreeTier = provider.protocol == "gemini" &&
@@ -206,6 +221,8 @@ class AiProviderClient(
         return when {
             lower.contains("generativelanguage.googleapis.com") -> "gemini"
             lower.contains("api.anthropic.com") -> "anthropic"
+            lower.contains("api.elevenlabs.io") -> "elevenlabs"
+            lower.contains("api.deepgram.com") -> "deepgram"
             lower.contains("api.openai.com") ||
                 lower.contains("api.x.ai") ||
                 lower.contains("api.deepseek.com") ||
@@ -222,12 +239,17 @@ class AiProviderClient(
 
     internal fun normalizeBaseUrlForProtocol(raw: String, protocol: String): String {
         var clean = normalizeBaseUrl(raw)
+        val lower = clean.lowercase()
         if (protocol == "gemini" &&
-            clean.lowercase().contains("generativelanguage.googleapis.com") &&
-            !clean.lowercase().endsWith("/v1beta") &&
-            !clean.lowercase().endsWith("/v1")
+            lower.contains("generativelanguage.googleapis.com") &&
+            !lower.endsWith("/v1beta") &&
+            !lower.endsWith("/v1")
         ) {
             clean = "$clean/v1beta"
+        } else if (lower.contains("api.groq.com") && !lower.endsWith("/openai/v1")) {
+            clean = if (lower.endsWith("/openai")) "$clean/v1" else "${clean.substringBefore("/openai")}/openai/v1"
+        } else if ((protocol == "elevenlabs" || protocol == "deepgram") && !lower.endsWith("/v1")) {
+            clean = "$clean/v1"
         }
         return clean
     }
@@ -252,6 +274,7 @@ class AiProviderClient(
 
         runCatching {
             val collected = linkedSetOf<String>()
+            val freeMap = linkedMapOf<String, Boolean>()
             var pageToken: String? = null
             var pages = 0
 
@@ -279,6 +302,20 @@ class AiProviderClient(
                             .get()
                             .build()
                     }
+                    "elevenlabs" -> {
+                        Request.Builder()
+                            .url("$cleanBase/models")
+                            .apply { if (cleanKey.isNotBlank()) addHeader("xi-api-key", cleanKey) }
+                            .get()
+                            .build()
+                    }
+                    "deepgram" -> {
+                        Request.Builder()
+                            .url("$cleanBase/projects")
+                            .apply { if (cleanKey.isNotBlank()) addHeader("Authorization", "Token $cleanKey") }
+                            .get()
+                            .build()
+                    }
                     else -> {
                         val isOpenRouter = cleanBase.contains("openrouter.ai", ignoreCase = true)
                         Request.Builder()
@@ -303,9 +340,13 @@ class AiProviderClient(
                     if (!resp.isSuccessful) {
                         return@withContext ModelDiscoveryResult(false, emptyList(), formatHttpError(resp.code, body))
                     }
-                    val root = JSONObject(body)
+                    val embeddedErr = detectHttp200EmbeddedError(body)
+                    if (embeddedErr != null) {
+                        return@withContext ModelDiscoveryResult(false, emptyList(), embeddedErr)
+                    }
                     when (effectiveProtocol) {
                         "gemini" -> {
+                            val root = JSONObject(body)
                             val arr = root.optJSONArray("models") ?: JSONArray()
                             for (i in 0 until arr.length()) {
                                 val name = arr.getJSONObject(i).optString("name").removePrefix("models/")
@@ -314,19 +355,53 @@ class AiProviderClient(
                             pageToken = root.optString("nextPageToken").ifBlank { null }
                         }
                         "anthropic" -> {
+                            val root = JSONObject(body)
                             val arr = root.optJSONArray("data") ?: JSONArray()
                             for (i in 0 until arr.length()) {
                                 val id = arr.getJSONObject(i).optString("id")
-                                if (id.isNotBlank()) collected.add(id)
+                                if (id.isNotBlank()) {
+                                    collected.add(id)
+                                    freeMap[id] = false
+                                }
                             }
                             val hasMore = root.optBoolean("has_more", false)
                             pageToken = if (hasMore) root.optString("last_id").ifBlank { null } else null
                         }
+                        "elevenlabs" -> {
+                            val arr = runCatching { org.json.JSONArray(body) }.getOrNull()
+                                ?: runCatching { JSONObject(body).optJSONArray("models") }.getOrNull()
+                                ?: JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val id = arr.optJSONObject(i)?.optString("model_id").orEmpty()
+                                    .ifBlank { arr.optJSONObject(i)?.optString("id").orEmpty() }
+                                if (id.isNotBlank()) collected.add(id)
+                            }
+                            if (collected.isEmpty()) {
+                                collected.addAll(listOf("eleven_multilingual_v2", "eleven_flash_v2_5", "scribe_v1"))
+                            }
+                            pageToken = null
+                        }
+                        "deepgram" -> {
+                            collected.addAll(listOf("nova-2", "nova-3", "aura-asteria-en"))
+                            pageToken = null
+                        }
                         else -> {
+                            val root = JSONObject(body)
                             val arr = root.optJSONArray("data") ?: JSONArray()
                             for (i in 0 until arr.length()) {
-                                val id = arr.getJSONObject(i).optString("id")
-                                if (id.isNotBlank()) collected.add(id)
+                                val item = arr.optJSONObject(i) ?: continue
+                                val id = item.optString("id")
+                                if (id.isNotBlank()) {
+                                    collected.add(id)
+                                    val pricing = item.optJSONObject("pricing")
+                                    if (pricing != null) {
+                                        val promptCost = pricing.optString("prompt").toDoubleOrNull()
+                                        val compCost = pricing.optString("completion").toDoubleOrNull()
+                                        if (promptCost != null && compCost != null) {
+                                            freeMap[id] = (promptCost == 0.0 && compCost == 0.0)
+                                        }
+                                    }
+                                }
                             }
                             pageToken = null
                         }
@@ -341,13 +416,14 @@ class AiProviderClient(
             ModelDiscoveryResult(
                 ok = collected.isNotEmpty(),
                 models = collected.sorted().take(150),
-                message = if (collected.isNotEmpty()) "Discovered ${collected.size} models." else "Connected, no model list returned."
+                message = if (collected.isNotEmpty()) "Discovered ${collected.size} models." else "Connected, no model list returned.",
+                freeModelMap = freeMap
             )
         }.getOrElse { e ->
             if (e is CancellationException) {
                 ModelDiscoveryResult(false, emptyList(), "Model discovery cancelled.", cancelledAsStale = true)
             } else {
-                ModelDiscoveryResult(false, emptyList(), e.localizedMessage ?: "Network error during discovery.")
+                ModelDiscoveryResult(false, emptyList(), SecretRedactor.redactSecrets(e.localizedMessage ?: "Network error during discovery."))
             }
         }
     }
@@ -991,12 +1067,29 @@ class AiProviderClient(
             }
         }
         http.newCall(req).execute().use { resp ->
-            ProbeOutcome(
-                ok = resp.code == 200,
-                statusCode = resp.code,
-                isRateLimited = resp.code == 429,
-                isTransient = resp.code == 429 || resp.code >= 500
-            )
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code != 200) {
+                return@use ProbeOutcome(
+                    ok = false,
+                    statusCode = resp.code,
+                    isRateLimited = resp.code == 429,
+                    isTransient = resp.code == 429 || resp.code >= 500,
+                    detail = formatHttpError(resp.code, raw)
+                )
+            }
+            val embeddedErr = detectHttp200EmbeddedError(raw)
+            if (embeddedErr != null) {
+                return@use ProbeOutcome(ok = false, statusCode = 200, detail = embeddedErr)
+            }
+            val (parsed, _) = when (protocol) {
+                "gemini" -> parseGemini(raw)
+                "anthropic" -> parseAnthropic(raw)
+                else -> parseOpenAi(raw)
+            }
+            if (parsed.isBlank()) {
+                return@use ProbeOutcome(ok = false, statusCode = 200, detail = "Provider returned HTTP 200 with empty text payload.")
+            }
+            ProbeOutcome(ok = true, statusCode = 200)
         }
     }.getOrElse {
         ProbeOutcome(ok = false, isTransient = true)
@@ -1186,32 +1279,83 @@ class AiProviderClient(
                 "anthropic" -> buildAnthropicRequest(
                     cleanBase, cleanModel, cleanKey, "Connectivity test. Reply OK.", dummyMsg, 16, null, "image/jpeg"
                 )
+                "elevenlabs" -> Request.Builder()
+                    .url("$cleanBase/models")
+                    .apply { if (cleanKey.isNotBlank()) addHeader("xi-api-key", cleanKey) }
+                    .get()
+                    .build()
+                "deepgram" -> Request.Builder()
+                    .url("$cleanBase/projects")
+                    .apply { if (cleanKey.isNotBlank()) addHeader("Authorization", "Token $cleanKey") }
+                    .get()
+                    .build()
                 else -> buildOpenAiRequest(
                     cleanBase, cleanModel, cleanKey.ifBlank { null }, "Connectivity test. Reply OK.", dummyMsg, 0.1, 8, false, null, "image/jpeg"
                 )
             }
             testClient.newCall(request).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty()
+                    val retryAfter = resp.header("Retry-After")?.toIntOrNull()
                     ApiCallResult(
                         ok = false,
                         text = "",
                         modelUsed = cleanModel,
-                        error = formatHttpError(resp.code, errBody)
+                        error = formatHttpError(resp.code, rawBody),
+                        httpStatus = resp.code,
+                        retryAfterSeconds = retryAfter
                     )
                 } else {
-                    ApiCallResult(
-                        ok = true,
-                        text = "Connected",
-                        partialText = "Connected",
-                        modelUsed = cleanModel
-                    )
+                    val embeddedErr = detectHttp200EmbeddedError(rawBody)
+                    if (embeddedErr != null) {
+                        return@use ApiCallResult(
+                            ok = false,
+                            text = "",
+                            modelUsed = cleanModel,
+                            error = embeddedErr,
+                            httpStatus = 200
+                        )
+                    }
+                    when (effectiveProtocol) {
+                        "elevenlabs", "deepgram" -> ApiCallResult(
+                            ok = true,
+                            text = "Connected ($effectiveProtocol)",
+                            partialText = "Connected ($effectiveProtocol)",
+                            modelUsed = cleanModel,
+                            httpStatus = resp.code
+                        )
+                        else -> {
+                            val (parsed, finishReason) = when (effectiveProtocol) {
+                                "gemini" -> parseGemini(rawBody)
+                                "anthropic" -> parseAnthropic(rawBody)
+                                else -> parseOpenAi(rawBody)
+                            }
+                            if (parsed.isBlank()) {
+                                ApiCallResult(
+                                    ok = false,
+                                    text = "",
+                                    modelUsed = cleanModel,
+                                    error = "HTTP ${resp.code} returned an empty response body.",
+                                    httpStatus = resp.code
+                                )
+                            } else {
+                                ApiCallResult(
+                                    ok = true,
+                                    text = parsed.trim(),
+                                    partialText = parsed.trim(),
+                                    modelUsed = cleanModel,
+                                    finishReason = finishReason,
+                                    httpStatus = resp.code
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }.getOrElse { e ->
             val msg = when (e) {
                 is SocketTimeoutException -> "Connection timed out (${PROVIDER_TEST_CALL_TIMEOUT_SECONDS}s)"
-                else -> e.localizedMessage?.take(100) ?: "Connection failed"
+                else -> SecretRedactor.redactSecrets(e.localizedMessage?.take(100) ?: "Connection failed")
             }
             ApiCallResult(false, "", "", cleanModel, msg)
         }
@@ -1373,13 +1517,53 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             }
             val usedModel = cleanModel
             val attemptResp = client.newCall(request).execute()
-            val finalResp: okhttp3.Response? = if (attemptResp.isSuccessful) attemptResp else null
-            val lastCode = if (finalResp == null) attemptResp.code else 0
-            val lastErrBody = if (finalResp == null) {
-                val body = attemptResp.body?.string().orEmpty()
+            val finalResp: okhttp3.Response?
+            val lastCode: Int
+            val lastErrBody: String
+            val lastRetryAfter: Int?
+            if (attemptResp.isSuccessful) {
+                finalResp = attemptResp
+                lastCode = attemptResp.code
+                lastErrBody = ""
+                lastRetryAfter = null
+            } else {
+                lastCode = attemptResp.code
+                lastRetryAfter = attemptResp.header("Retry-After")?.toIntOrNull()
+                lastErrBody = attemptResp.body?.string().orEmpty()
                 attemptResp.close()
-                body
-            } else ""
+
+                // Auto-recovery inside the same call for HTTP 402 (credit token cap), 413 (trim history), and 422 (omit temp)
+                val recoveredResp = when {
+                    lastCode == 402 && effectiveProtocol == "openai_compat" -> {
+                        val cappedReq = buildOpenAiRequest(
+                            cleanBase, cleanModel, cleanKey, effectiveSystem, history.takeLast(6), temperature,
+                            maxTokens = minOf(maxTokens ?: 1024, 1024), stream = false, imageBase64 = imageBase64, imageMimeType = imageMimeType
+                        )
+                        client.newCall(cappedReq).execute()
+                    }
+                    lastCode == 413 -> {
+                        val trimmedReq = when (effectiveProtocol) {
+                            "gemini" -> buildGeminiRequest(cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history.takeLast(4), temperature, maxTokens, null, imageMimeType)
+                            "anthropic" -> buildAnthropicRequest(cleanBase, cleanModel, cleanKey.orEmpty(), effectiveSystem, history.takeLast(4), maxTokens, null, imageMimeType)
+                            else -> buildOpenAiRequest(cleanBase, cleanModel, cleanKey, effectiveSystem, history.takeLast(4), temperature, maxTokens, false, null, imageMimeType)
+                        }
+                        client.newCall(trimmedReq).execute()
+                    }
+                    lastCode == 422 && effectiveProtocol == "openai_compat" -> {
+                        val cleanReq = buildOpenAiRequest(
+                            cleanBase, cleanModel, cleanKey, effectiveSystem, history, null, maxTokens, stream = false, imageBase64 = imageBase64, imageMimeType = imageMimeType
+                        )
+                        client.newCall(cleanReq).execute()
+                    }
+                    else -> null
+                }
+                if (recoveredResp != null && recoveredResp.isSuccessful) {
+                    finalResp = recoveredResp
+                } else {
+                    recoveredResp?.close()
+                    finalResp = null
+                }
+            }
 
             val resp = finalResp
             if (resp == null) {
@@ -1388,24 +1572,46 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
                     text = "",
                     partialText = accumulated.toString(),
                     modelUsed = usedModel,
-                    error = formatHttpError(lastCode, lastErrBody)
+                    error = formatHttpError(lastCode, lastErrBody),
+                    httpStatus = lastCode,
+                    retryAfterSeconds = lastRetryAfter
                 )
             }
 
             resp.use { activeResp ->
 
-                if (useStream) {
+                if (useStream && activeResp.header("Content-Type")?.contains("event-stream", true) != false) {
                     val stream = activeResp.body?.byteStream()
-                        ?: return@withContext ApiCallResult(false, "", "", usedModel, "Empty stream body.")
+                        ?: return@withContext ApiCallResult(false, "", "", usedModel, "Empty stream body.", httpStatus = activeResp.code)
+                    var sseEmbeddedError: String? = null
                     BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
                             currentCoroutineContext().ensureActive()
                             val trimmed = line.orEmpty().trim()
-                            if (!trimmed.startsWith("data:")) continue
+                            if (trimmed.startsWith("<html", true) || trimmed.startsWith("<!doctype", true)) {
+                                sseEmbeddedError = "Unexpected HTML portal response (HTTP 200)."
+                                break
+                            }
+                            if (!trimmed.startsWith("data:")) {
+                                // Handle single non-SSE JSON error returned over HTTP 200
+                                if (trimmed.startsWith("{")) {
+                                    val err = detectHttp200EmbeddedError(trimmed)
+                                    if (err != null) {
+                                        sseEmbeddedError = err
+                                        break
+                                    }
+                                }
+                                continue
+                            }
                             val dataStr = trimmed.removePrefix("data:").trim()
                             if (dataStr == "[DONE]" || dataStr.isEmpty()) break
                             val chunk = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                            val chunkErr = detectHttp200EmbeddedError(dataStr)
+                            if (chunkErr != null) {
+                                sseEmbeddedError = chunkErr
+                                break
+                            }
                             val choice = chunk.optJSONArray("choices")?.optJSONObject(0)
                             val fr = choice?.optString("finish_reason").orEmpty()
                             if (fr.isNotBlank() && fr != "null") finishReason = fr
@@ -1431,13 +1637,23 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
                             }
                         }
                     }
+                    if (sseEmbeddedError != null && accumulated.isBlank()) {
+                        return@withContext ApiCallResult(
+                            ok = false,
+                            text = "",
+                            partialText = "",
+                            modelUsed = usedModel,
+                            error = sseEmbeddedError!!,
+                            httpStatus = activeResp.code
+                        )
+                    }
                     val calls = toolFragments.map { (id, args) ->
                         ToolCallFragment(id, toolNames[id].orEmpty(), args.toString())
                     }
                     val finalText = accumulated.toString().trim()
                     val truncated = isTruncatedFinishReason(finishReason)
                     if (finalText.isBlank() && calls.isEmpty()) {
-                        ApiCallResult(false, "", accumulated.toString(), modelId, "Provider returned an empty stream.")
+                        ApiCallResult(false, "", accumulated.toString(), modelId, "Provider returned an empty stream.", httpStatus = activeResp.code)
                     } else {
                         ApiCallResult(
                             ok = true,
@@ -1446,18 +1662,23 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
                             modelUsed = modelId,
                             toolCalls = calls,
                             finishReason = finishReason,
-                            wasTruncated = truncated
+                            wasTruncated = truncated,
+                            httpStatus = activeResp.code
                         )
                     }
                 } else {
                     val raw = activeResp.body?.string().orEmpty()
+                    val embeddedErr = detectHttp200EmbeddedError(raw)
+                    if (embeddedErr != null) {
+                        return@withContext ApiCallResult(false, "", "", usedModel, embeddedErr, httpStatus = activeResp.code)
+                    }
                     val (parsed, fr) = when (effectiveProtocol) {
                         "gemini" -> parseGemini(raw)
                         "anthropic" -> parseAnthropic(raw)
                         else -> parseOpenAi(raw)
                     }
                     if (parsed.isBlank()) {
-                        ApiCallResult(false, "", "", usedModel, "Provider returned an empty response.")
+                        ApiCallResult(false, "", "", usedModel, "Provider returned an empty response.", httpStatus = activeResp.code)
                     } else {
                         val cleaned = parsed.trim()
                         ApiCallResult(
@@ -1466,7 +1687,8 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
                             partialText = cleaned,
                             modelUsed = usedModel,
                             finishReason = fr,
-                            wasTruncated = isTruncatedFinishReason(fr)
+                            wasTruncated = isTruncatedFinishReason(fr),
+                            httpStatus = activeResp.code
                         )
                     }
                 }
@@ -1476,9 +1698,9 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             val errMsg = when (e) {
                 is SocketTimeoutException -> "Request timed out.${if (partial.isNotEmpty()) " Partial output preserved." else ""}"
                 is CancellationException -> "Generation cancelled.${if (partial.isNotEmpty()) " Partial output preserved." else ""}"
-                else -> "${e.localizedMessage ?: "Network disconnect"}${if (partial.isNotEmpty()) " (partial output preserved)" else ""}"
+                else -> "${SecretRedactor.redactSecrets(e.localizedMessage ?: "Network disconnect")}${if (partial.isNotEmpty()) " (partial output preserved)" else ""}"
             }
-            ApiCallResult(false, partial, partial, modelId, errMsg)
+            ApiCallResult(false, partial, partial, modelId, SecretRedactor.redactSecrets(errMsg))
         }
     }
 
@@ -1487,13 +1709,42 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         return norm == "MAX_TOKENS" || norm == "LENGTH"
     }
 
+    internal fun detectHttp200EmbeddedError(rawBody: String): String? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return "Provider returned an empty HTTP 200 body."
+        if (trimmed.startsWith("<!DOCTYPE", ignoreCase = true) || trimmed.startsWith("<html", ignoreCase = true)) {
+            return "Unexpected HTML portal response instead of API JSON."
+        }
+        if (trimmed.startsWith("{")) {
+            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+            val errObj = obj.optJSONObject("error")
+            if (errObj != null) {
+                val msg = errObj.optString("message").ifBlank { errObj.toString() }
+                return SecretRedactor.redactSecrets("API Error: ${msg.take(120)}")
+            }
+            val errStr = obj.optString("error")
+            if (errStr.isNotBlank() && errStr != "null" && errStr != "false") {
+                return SecretRedactor.redactSecrets("API Error: ${errStr.take(120)}")
+            }
+        }
+        return null
+    }
+
     internal fun formatHttpError(code: Int, body: String): String {
-        val cleanDetail = extractCleanErrorMessage(body)
+        val cleanDetail = SecretRedactor.redactSecrets(extractCleanErrorMessage(body))
         return when (code) {
+            400 -> if (cleanDetail.isNotBlank()) "Bad request (400): $cleanDetail" else "Bad request (400)"
             401 -> "Invalid API key (401)"
+            402 -> "Insufficient balance or token quota (402)${if (cleanDetail.isNotBlank()) ": $cleanDetail" else ""}"
             403 -> "Access denied (403)${if (cleanDetail.isNotBlank()) ": $cleanDetail" else ""}"
             404 -> "Model or endpoint not found (404)"
-            429 -> "Rate limit reached (429)"
+            405 -> "HTTP method not allowed on endpoint (405)"
+            408 -> "Server request timed out (408)"
+            413 -> "Request payload too large (413)"
+            415 -> "Unsupported media type (415)"
+            422 -> if (cleanDetail.isNotBlank()) "Unsupported parameter (422): $cleanDetail" else "Unprocessable parameters (422)"
+            429 -> "Rate limit reached (429)${if (cleanDetail.isNotBlank()) ": $cleanDetail" else ""}"
+            500, 502, 503, 504 -> "Provider server temporary error ($code)${if (cleanDetail.isNotBlank()) ": $cleanDetail" else ""}"
             else -> if (cleanDetail.isNotBlank()) "HTTP $code: $cleanDetail" else "HTTP $code error"
         }
     }
@@ -1507,6 +1758,7 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
             when {
                 errObj != null && errObj.optString("message").isNotBlank() -> errObj.optString("message")
                 obj.optString("message").isNotBlank() -> obj.optString("message")
+                obj.optString("detail").isNotBlank() -> obj.optString("detail")
                 obj.optString("error").isNotBlank() && !obj.optString("error").trim().startsWith("{") -> obj.optString("error")
                 else -> ""
             }
@@ -1514,10 +1766,12 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         val candidate = parsed.ifBlank {
             if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("<")) "" else trimmed
         }
-        return candidate
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(96)
+        return SecretRedactor.redactSecrets(
+            candidate
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(96)
+        )
     }
 
     internal fun buildGeminiRequest(
@@ -1573,7 +1827,7 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         apiKey: String?,
         systemPrompt: String,
         history: List<ChatMessageEntity>,
-        temperature: Double,
+        temperature: Double?,
         maxTokens: Int?,
         stream: Boolean,
         imageBase64: String?,
@@ -1600,8 +1854,10 @@ ${if (installedAppsSummary.isNotBlank()) "- installedApps=[$installedAppsSummary
         val bodyJson = JSONObject()
             .put("model", model)
             .put("messages", messages)
-            .put("temperature", temperature)
             .put("stream", stream)
+        if (temperature != null) {
+            bodyJson.put("temperature", temperature)
+        }
         if (maxTokens != null) {
             bodyJson.put("max_tokens", maxTokens)
         } else if (base.contains("openrouter.ai", ignoreCase = true)) {
