@@ -136,6 +136,13 @@ class AudioCapturePlaybackEngine(
     val playing: Boolean get() = isPlaying.get()
     val muted: Boolean get() = isMuted.get()
     val activeOutputRoute: AudioOutputRoute get() = currentRoute
+    val activeOutputSampleRateHz: Int get() = currentTrackSampleRate
+    val currentCaptureSessionId: Long get() = captureSessionSeq.get()
+    val currentPlaybackBurstId: Long get() = playbackBurstSeq.get()
+    val totalWrittenFrames: Long get() = totalFramesWritten.get()
+
+    fun isCaptureOwned(sessionId: Long): Boolean =
+        sessionId > 0L && isCapturing.get() && captureSessionSeq.get() == sessionId
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)

@@ -147,6 +147,25 @@ class VoiceActivityDetector(
         preRollBuffer.clear()
     }
 
+    /**
+     * Resets post-playback echo gate, active speech, pause, barge-in, and pre-roll state after an
+     * assistant turn finishes draining while preserving the calibrated ambient [noiseFloor].
+     * Ensures Turn 2, 3, 4+ begin cleanly with zero stale barge-in or speech-onset latches.
+     */
+    fun resetAfterAssistantTurn() {
+        isSpeechActive = false
+        smoothedRms = noiseFloor
+        speechStartedAtMs = 0L
+        lastSpeechAtMs = 0L
+        internalSilenceStartMs = 0L
+        internalPauseCount = 0
+        activeSpeechFramesMs = 0L
+        lastFrameAtMs = 0L
+        bargeInStartedAtMs = 0L
+        bargeInEmittedForCurrentBurst = false
+        preRollBuffer.clear()
+    }
+
     fun applyResponseSpeedTarget(targetSec: Int) {
         val profile = silenceProfileForTargetSec(targetSec)
         shortCommandSilenceMs = profile.shortMs

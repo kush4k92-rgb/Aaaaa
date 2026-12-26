@@ -42,17 +42,25 @@ class GeminiLiveWebSocketTransport(
 
     private val setupReady = AtomicBoolean(false)
     private val closedByCaller = AtomicBoolean(false)
+    @Volatile
+    private var serverVadEnabled: Boolean = true
+    @Volatile
+    var lastSentResumptionHandle: String? = null
+        private set
 
     private val userTranscriptBuf = StringBuilder()
     private val assistantTranscriptBuf = StringBuilder()
 
     internal fun isSetupReady(): Boolean = setupReady.get()
+    internal fun isServerVadEnabled(): Boolean = serverVadEnabled
 
     override suspend fun connect(config: TransportSessionConfig) {
         disconnect()
         closedByCaller.set(false)
         setupReady.set(false)
         currentConfig = config
+        serverVadEnabled = true
+        lastSentResumptionHandle = config.resumptionHandle?.takeIf { it.isNotBlank() }
         synchronized(userTranscriptBuf) { userTranscriptBuf.clear() }
         synchronized(assistantTranscriptBuf) { assistantTranscriptBuf.clear() }
 
@@ -319,6 +327,13 @@ class GeminiLiveWebSocketTransport(
     }
 
     override suspend fun signalEndOfUserTurn() {
+        // When server-side automaticActivityDetection (server VAD) is enabled, never emit a
+        // competing client-side audioStreamEnd / turn-commit event that conflicts with server VAD.
+        if (serverVadEnabled) return
+        sendAudioStreamEnd()
+    }
+
+    internal suspend fun sendAudioStreamEnd() {
         if (!setupReady.get()) return
         val ws = webSocket ?: return
         val msg = JSONObject().put(
@@ -382,8 +397,41 @@ class GeminiLiveWebSocketTransport(
     }
 
     companion object {
+        const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-latest"
         const val SETUP_TIMEOUT_MS = 12_000L
         const val PING_INTERVAL_SECONDS = 15L
+
+        val CORE_GEMINI_LIVE_VOICES: List<String> = listOf(
+            "Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"
+        )
+
+        /**
+         * Resolves a Gemini Live voice name safely to avoid WebSocket 1007 rejections.
+         * - Migrates legacy/OpenAI voice names (Onyx -> Charon, Echo -> Puck, Alloy/Nova/Shimmer -> Kore).
+         * - Prefers the broadly supported 8 core Gemini Live voices unless an extended voice is
+         *   explicitly confirmed supported by the active model.
+         */
+        fun resolveGeminiLiveVoice(
+            rawVoice: String?,
+            @Suppress("UNUSED_PARAMETER") modelId: String = "",
+            confirmedExtendedVoices: Set<String> = emptySet()
+        ): String {
+            val clean = rawVoice.orEmpty().removePrefix("api_").trim()
+            CORE_GEMINI_LIVE_VOICES.firstOrNull { it.equals(clean, ignoreCase = true) }?.let { return it }
+            if (confirmedExtendedVoices.any { it.equals(clean, ignoreCase = true) }) {
+                confirmedExtendedVoices.first { it.equals(clean, ignoreCase = true) }.let { return it }
+            }
+            return when (clean.lowercase()) {
+                "onyx", "algenib" -> "Charon"
+                "echo" -> "Puck"
+                "enceladus" -> "Orus"
+                "ash", "verse", "ballad", "fable" -> "Fenrir"
+                "autonoe" -> "Aoede"
+                "callirrhoe" -> "Leda"
+                "alloy", "nova", "shimmer", "coral", "sage", "marin", "cedar" -> "Kore"
+                else -> "Kore"
+            }
+        }
 
         fun defaultWebSocketClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -441,7 +489,10 @@ class GeminiLiveWebSocketTransport(
                                     "prebuiltVoiceConfig",
                                     JSONObject().put(
                                         "voiceName",
-                                        VoiceSanitizer.migrateVoiceForProtocol("gemini", config.voiceName, forRealtime = true)
+                                        resolveGeminiLiveVoice(
+                                            rawVoice = config.voiceName,
+                                            modelId = cleanModel
+                                        )
                                     )
                                 )
                             )

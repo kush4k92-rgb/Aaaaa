@@ -67,6 +67,9 @@ class VoiceSessionOrchestrator(
     private var currentMuteSetter: ((Boolean) -> Unit)? = null
     private var currentBargeInHandler: (suspend () -> Unit)? = null
 
+    val isReconnecting: Boolean get() = _state.value == VoiceSessionState.RECONNECTING
+    val lastReconnectAttempt: Int get() = reconnectAttempt.get()
+
     fun currentSessionId(): Long = sessionSeq.get()
 
     fun attachServiceScope(scope: CoroutineScope?) {
@@ -77,7 +80,8 @@ class VoiceSessionOrchestrator(
         starter: suspend (attempt: Int) -> Unit,
         stopper: suspend () -> Unit,
         onMuteChanged: (Boolean) -> Unit = {},
-        onBargeIn: suspend () -> Unit = {}
+        onBargeIn: suspend () -> Unit = {},
+        initialMuted: Boolean = false
     ) {
         val mySessionId = sessionSeq.incrementAndGet()
         activeSessionId = mySessionId
@@ -86,7 +90,7 @@ class VoiceSessionOrchestrator(
         cancelStageWatchdog()
         reconnectAttempt.set(0)
         _lastVoiceError.value = null
-        _isMuted.value = false
+        _isMuted.value = initialMuted
         _isUserVoiceSessionActive.value = true
         _state.value = VoiceSessionState.CONNECTING
         currentStarter = starter
@@ -98,6 +102,9 @@ class VoiceSessionOrchestrator(
         activeScope.launch {
             runCatching { stopper() }
             if (sessionSeq.get() != mySessionId || !_isUserVoiceSessionActive.value) return@launch
+            if (initialMuted) {
+                currentMuteSetter?.invoke(true)
+            }
             starter(0)
         }
     }
@@ -193,11 +200,12 @@ class VoiceSessionOrchestrator(
     }
 
     private fun scheduleSameModelReconnect(error: VoiceError, sessionId: Long) {
-        if (sessionId != sessionSeq.get()) return
+        if (sessionId != sessionSeq.get() || !_isUserVoiceSessionActive.value) return
         val starter = currentStarter ?: return
         if (reconnectJob?.isActive == true) return
         val attemptIdx = reconnectAttempt.getAndIncrement()
         val waitMs = reconnectBackoffMs.getOrElse(attemptIdx) { reconnectBackoffMs.last() }
+        val preservedMuted = _isMuted.value
         _lastVoiceError.value = error
         _state.value = VoiceSessionState.RECONNECTING
         _audioLevel.value = 0f
@@ -208,7 +216,17 @@ class VoiceSessionOrchestrator(
             if (sessionSeq.get() != sessionId || !_isUserVoiceSessionActive.value) return@launch
             _state.value = VoiceSessionState.CONNECTING
             scheduleStageWatchdog(VoiceSessionState.CONNECTING, connectingTimeoutMs, sessionId)
+            // Never auto-unmute across transient reconnects
+            val keepMuted = _isMuted.value || preservedMuted
+            if (keepMuted) {
+                _isMuted.value = true
+                currentMuteSetter?.invoke(true)
+            }
             starter(attemptIdx + 1)
+            if (keepMuted && sessionSeq.get() == sessionId && _isUserVoiceSessionActive.value) {
+                _isMuted.value = true
+                currentMuteSetter?.invoke(true)
+            }
         }
     }
 

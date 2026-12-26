@@ -51,6 +51,8 @@ class NativeSpeechToSpeechPipeline(
 
     @Volatile
     private var activeLatencyTurnId: Long = 0L
+    @Volatile
+    private var serverVadEnabled: Boolean = true
 
     @Volatile
     var latestResumptionHandle: String? = null
@@ -59,15 +61,19 @@ class NativeSpeechToSpeechPipeline(
     val isActive: Boolean get() = active.get()
     internal val currentSessionGeneration: Long get() = sessionGenerationId.get()
     internal val currentTurnGeneration: Long get() = turnGenerationId.get()
+    internal val isServerVadEnabled: Boolean get() = serverVadEnabled
 
     suspend fun start(
         config: TransportSessionConfig,
         scope: CoroutineScope,
-        skipAudioHardware: Boolean = false
+        skipAudioHardware: Boolean = false,
+        preserveMute: Boolean = false,
+        serverVadEnabled: Boolean = true
     ) {
         stop()
         val mySessionGen = sessionGenerationId.incrementAndGet()
         val myTurnGen = turnGenerationId.incrementAndGet()
+        this.serverVadEnabled = serverVadEnabled
         active.set(true)
         assistantSpeaking.set(false)
         activeLatencyTurnId = 0L
@@ -97,7 +103,7 @@ class NativeSpeechToSpeechPipeline(
                             val micErr = audioEngine.startCapture(
                                 scope = scope,
                                 sampleRateHz = config.inputSampleRateHz,
-                                resetMute = true,
+                                resetMute = !preserveMute,
                                 onCaptureError = { err ->
                                     if (active.get() && sessionGenerationId.get() == mySessionGen) {
                                         onError(err)
@@ -145,6 +151,15 @@ class NativeSpeechToSpeechPipeline(
                                 channel.trySend(if (length == chunk.size) chunk else chunk.copyOf(length))
 
                                 if (VadSignal.SpeechEnd in signals) {
+                                    // Local RMS is used strictly for barge-in, pre-roll, and latency telemetry
+                                    // when server-side VAD is active; only commit turn client-side if server VAD is disabled.
+                                    if (!this@NativeSpeechToSpeechPipeline.serverVadEnabled) {
+                                        scope.launch(Dispatchers.IO) {
+                                            if (active.get() && sessionGenerationId.get() == mySessionGen) {
+                                                transport.signalEndOfUserTurn()
+                                            }
+                                        }
+                                    }
                                     val turnId = latencyTracker.startTurn(
                                         pipelineMode = VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH.name,
                                         providerLabel = config.providerLabel,
@@ -202,6 +217,7 @@ class NativeSpeechToSpeechPipeline(
                                     assistantSpeaking.get()
                                 ) {
                                     assistantSpeaking.set(false)
+                                    vad.resetAfterAssistantTurn()
                                     onStateChanged(VoiceSessionState.LISTENING)
                                 }
                             }
@@ -257,6 +273,7 @@ class NativeSpeechToSpeechPipeline(
                         assistantSpeaking.set(false)
                         activeLatencyTurnId = 0L
                         audioEngine?.flushPlayback()
+                        vad.resetAfterAssistantTurn()
                         onStateChanged(VoiceSessionState.LISTENING)
                     }
                     TransportEvent.TurnComplete -> {
@@ -266,9 +283,10 @@ class NativeSpeechToSpeechPipeline(
                         val expectedGen = turnGenerationId.get()
                         if (audioEngine?.playing != true) {
                             assistantSpeaking.set(false)
+                            vad.resetAfterAssistantTurn()
                             onStateChanged(VoiceSessionState.LISTENING)
                         } else {
-                            // Ensure Turn 2 capture unlocks even if the final audio drain callback races TurnComplete
+                            // Ensure Turn 2 capture unlocks cleanly after AudioTrack drains even if callback races TurnComplete
                             scope.launch(Dispatchers.IO) {
                                 val start = System.currentTimeMillis()
                                 while (active.get() &&
@@ -284,6 +302,7 @@ class NativeSpeechToSpeechPipeline(
                                     turnGenerationId.get() == expectedGen &&
                                     assistantSpeaking.getAndSet(false)
                                 ) {
+                                    vad.resetAfterAssistantTurn()
                                     onStateChanged(VoiceSessionState.LISTENING)
                                 }
                             }
@@ -344,6 +363,7 @@ class NativeSpeechToSpeechPipeline(
         assistantSpeaking.set(false)
         activeLatencyTurnId = 0L
         audioEngine?.flushPlayback()
+        vad.resetAfterAssistantTurn()
         transport.cancelCurrentResponse()
         if (active.get()) {
             onStateChanged(VoiceSessionState.LISTENING)

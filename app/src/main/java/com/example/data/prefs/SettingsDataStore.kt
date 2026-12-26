@@ -626,5 +626,48 @@ class SettingsDataStore(private val context: Context) {
                 ttsSlot = newTts
             )
         }
+
+        /**
+         * Auto-migrates legacy saved voice IDs when Gemini is the active provider so Live WebSocket
+         * setup never fails with Error 1007:
+         * - Onyx -> Charon
+         * - Echo -> Puck
+         * - Alloy / Nova / Shimmer -> Kore
+         * Preserves valid core Gemini Live voices untouched.
+         */
+        fun migrateLegacyGeminiVoiceIfNeeded(
+            current: JarvisSettings,
+            activeProviderId: String,
+            activeProviderProtocol: String
+        ): JarvisSettings {
+            if (!activeProviderProtocol.equals("gemini", ignoreCase = true)) return current
+            var next = current
+            val rawSelected = current.selectedVoiceId.trim()
+            if (rawSelected.isNotEmpty()) {
+                val migratedSelected = com.example.core.voice.GeminiLiveWebSocketTransport.resolveGeminiLiveVoice(rawSelected)
+                if (!migratedSelected.equals(rawSelected, ignoreCase = false)) {
+                    next = next.copy(selectedVoiceId = migratedSelected)
+                }
+            }
+            if (activeProviderId.isNotBlank()) {
+                val perProv = runCatching {
+                    org.json.JSONObject(next.voiceIdByProviderJson).optString(activeProviderId, "")
+                }.getOrDefault("").trim()
+                if (perProv.isNotEmpty()) {
+                    val migratedPerProv = com.example.core.voice.GeminiLiveWebSocketTransport.resolveGeminiLiveVoice(perProv)
+                    if (!migratedPerProv.equals(perProv, ignoreCase = false)) {
+                        next = next.withVoiceIdForProvider(activeProviderId, migratedPerProv)
+                    }
+                }
+            }
+            val slotVoice = next.liveVoiceSlot.voiceId.trim()
+            if (slotVoice.isNotEmpty() && (activeProviderId.isBlank() || next.liveVoiceSlot.providerId == activeProviderId)) {
+                val migratedSlotVoice = com.example.core.voice.GeminiLiveWebSocketTransport.resolveGeminiLiveVoice(slotVoice)
+                if (!migratedSlotVoice.equals(slotVoice, ignoreCase = false)) {
+                    next = next.copy(liveVoiceSlot = next.liveVoiceSlot.copy(voiceId = migratedSlotVoice))
+                }
+            }
+            return next
+        }
     }
 }

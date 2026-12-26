@@ -115,8 +115,26 @@ class JarvisSessionService : Service() {
                         else -> "Listening... Tap Stop to release microphone."
                     }
                 }
+                val hasMicPermission = hasMicrophonePermission(this)
+                if (action == ACTION_START_VOICE && !hasMicPermission) {
+                    val notification = buildNotification(
+                        "JARVIS Voice Paused",
+                        "Microphone permission is required to start live voice."
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        runCatching {
+                            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                        }
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching { startForeground(NOTIFICATION_ID, notification) }
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                    stopActiveSessionAndSelf()
+                    return START_NOT_STICKY
+                }
                 acquireWakeLock()
-                if (action == ACTION_START_VOICE) {
+                if (action == ACTION_START_VOICE && hasMicPermission) {
                     isVoiceSessionRunning = true
                     requestServiceAudioFocus()
                     startVoiceServiceSync()
@@ -372,7 +390,14 @@ class JarvisSessionService : Service() {
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val EXTRA_STATUS = "extra_status"
 
+        fun hasMicrophonePermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
         fun startVoiceSession(context: Context, status: String = "Listening...") {
+            if (!hasMicrophonePermission(context)) return
             dispatchStart(context, ACTION_START_VOICE, status)
         }
 

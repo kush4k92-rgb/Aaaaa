@@ -157,6 +157,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
 
     private var activeGenerationJob: Job? = null
     private var activeAutomationJob: Job? = null
+    private val voiceMirrorLock = Any()
+    private var lastMirroredRole: String = ""
+    private var lastMirroredText: String = ""
+    private var lastMirroredAtMs: Long = 0L
 
     init {
         viewModelScope.launch(crashGuard) {
@@ -312,15 +316,27 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                                 return@launch
                             }
                             val perProviderVoice = s.voiceIdForProvider(chosenTarget.provider.id)
-                            val effectiveVoice = com.example.core.voice.VoiceSanitizer.sanitizeForProtocol(
-                                chosenTarget.provider.protocol,
-                                perProviderVoice
+                            val proto = chosenTarget.provider.protocol
+                            val effectiveVoice = if (proto.equals("gemini", ignoreCase = true) ||
+                                chosenTarget.provider.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+                            ) {
+                                com.example.core.voice.GeminiLiveWebSocketTransport.resolveGeminiLiveVoice(
+                                    rawVoice = perProviderVoice,
+                                    modelId = chosenTarget.modelId
+                                )
+                            } else {
+                                com.example.core.voice.VoiceSanitizer.sanitizeForProtocol(proto, perProviderVoice)
+                            }
+                            val liveInstruction = com.example.core.SpeechSessionController.buildLiveSystemInstruction(
+                                customInstructions = s.customInstructions,
+                                speechLanguageName = s.speechLanguage
                             )
                             // Strictly Native Live Speech-to-Speech — NO silent downgrade to Android TTS or SpeechRecognizer!
                             speechController.startLiveVoiceSession(
                                 provider = chosenTarget.provider.copy(modelId = chosenTarget.modelId),
                                 apiKey = chosenTarget.apiKey,
                                 voiceId = effectiveVoice,
+                                systemInstruction = liveInstruction,
                                 onUserTranscript = { spoken ->
                                     viewModelScope.launch(Dispatchers.IO + crashGuard) {
                                         mirrorVoiceMessageToChat("user", spoken, toolName = "Live Voice")
@@ -331,8 +347,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                                         mirrorVoiceMessageToChat("assistant", replyText, toolName = "Live Voice")
                                     }
                                 },
-                                onToolCall = { callId, toolName, args ->
-                                    executeLiveVoiceToolCall(toolName, args)
+                                onToolCall = { _, toolName, args ->
+                                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                        executeLiveVoiceToolCall(toolName, args)
+                                    }
                                 }
                             )
                         }
@@ -451,8 +469,9 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
     ): String? {
         val clean = content.trim()
         if (clean.isEmpty()) return null
-        val activeId = ensureActiveThread()
         val now = System.currentTimeMillis()
+        if (shouldSkipDuplicateMirror(role, clean, now)) return null
+        val activeId = ensureActiveThread()
         val msgId = UUID.randomUUID().toString()
         val existingThread = dao.getAllThreadsOnce().firstOrNull { it.id == activeId }
         val updatedTitle = if (role == "user") {
@@ -484,6 +503,23 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
         )
         speechController.appendConversationTurn(role, clean)
         return msgId
+    }
+
+    internal fun shouldSkipDuplicateMirror(role: String, cleanText: String, nowMs: Long): Boolean {
+        synchronized(voiceMirrorLock) {
+            val isDup = lastMirroredRole.equals(role, ignoreCase = true) &&
+                lastMirroredText == cleanText &&
+                (nowMs - lastMirroredAtMs) in 0L..DUPLICATE_VOICE_TRANSCRIPT_WINDOW_MS
+            if (isDup) return true
+            lastMirroredRole = role
+            lastMirroredText = cleanText
+            lastMirroredAtMs = nowMs
+            return false
+        }
+    }
+
+    companion object {
+        const val DUPLICATE_VOICE_TRANSCRIPT_WINDOW_MS = 2_500L
     }
 
     internal suspend fun executeLiveVoiceToolCall(

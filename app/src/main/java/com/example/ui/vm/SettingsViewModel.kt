@@ -170,24 +170,43 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     ?: active
                 speechController.setResponseTimeLimitSec(s.responseTimeLimitSec)
                 speechController.syncAvailableVoicesForProvider(activeVoiceProv)
-                if (activeVoiceProv != null && s.selectedVoiceId.isNotBlank()) {
-                    val migratedVoice = com.example.core.voice.VoiceSanitizer.migrateVoiceForProtocol(
-                        protocol = activeVoiceProv.protocol,
-                        rawVoice = s.selectedVoiceId,
-                        forRealtime = false,
-                        fallbackModel = s.ttsSlot.modelId.ifBlank { activeVoiceProv.modelId }
+                if (activeVoiceProv != null) {
+                    val migratedSettings = com.example.data.prefs.SettingsDataStore.migrateLegacyGeminiVoiceIfNeeded(
+                        current = s,
+                        activeProviderId = activeVoiceProv.id,
+                        activeProviderProtocol = activeVoiceProv.protocol
                     )
-                    if (!migratedVoice.equals(s.selectedVoiceId.removePrefix("api_").trim(), ignoreCase = false) ||
-                        s.selectedVoiceId.startsWith("api_")
-                    ) {
+                    if (migratedSettings != s) {
                         val migratedGender = speechController.availableVoices.value
-                            .firstOrNull { it.id.equals(migratedVoice, ignoreCase = true) }
+                            .firstOrNull { it.id.equals(migratedSettings.selectedVoiceId, ignoreCase = true) }
                             ?.gender ?: s.voiceGender
                         settingsStore.update { cur ->
-                            cur.copy(
-                                selectedVoiceId = migratedVoice,
-                                voiceGender = migratedGender
-                            ).withVoiceIdForProvider(activeVoiceProv.id, migratedVoice)
+                            val updated = com.example.data.prefs.SettingsDataStore.migrateLegacyGeminiVoiceIfNeeded(
+                                current = cur,
+                                activeProviderId = activeVoiceProv.id,
+                                activeProviderProtocol = activeVoiceProv.protocol
+                            )
+                            updated.copy(voiceGender = migratedGender)
+                        }
+                    } else if (s.selectedVoiceId.isNotBlank()) {
+                        val migratedVoice = com.example.core.voice.VoiceSanitizer.migrateVoiceForProtocol(
+                            protocol = activeVoiceProv.protocol,
+                            rawVoice = s.selectedVoiceId,
+                            forRealtime = false,
+                            fallbackModel = s.ttsSlot.modelId.ifBlank { activeVoiceProv.modelId }
+                        )
+                        if (!migratedVoice.equals(s.selectedVoiceId.removePrefix("api_").trim(), ignoreCase = false) ||
+                            s.selectedVoiceId.startsWith("api_")
+                        ) {
+                            val migratedGender = speechController.availableVoices.value
+                                .firstOrNull { it.id.equals(migratedVoice, ignoreCase = true) }
+                                ?.gender ?: s.voiceGender
+                            settingsStore.update { cur ->
+                                cur.copy(
+                                    selectedVoiceId = migratedVoice,
+                                    voiceGender = migratedGender
+                                ).withVoiceIdForProvider(activeVoiceProv.id, migratedVoice)
+                            }
                         }
                     }
                 }
@@ -1429,7 +1448,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 "gemini" -> if (com.example.core.SpeechSessionController.isLiveVoiceModel(clean)) {
                     com.example.core.AiProviderClient.normalizeModelIdStatic(clean, "gemini")
                 } else {
-                    com.example.core.GeminiLiveVoiceClient.DEFAULT_GEMINI_LIVE_MODEL
+                    com.example.core.voice.GeminiLiveWebSocketTransport.DEFAULT_GEMINI_LIVE_MODEL
                 }
                 "openai_compat" -> if (com.example.core.SpeechSessionController.isLiveVoiceModel(clean)) {
                     clean

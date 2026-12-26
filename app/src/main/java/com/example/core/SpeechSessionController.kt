@@ -190,6 +190,10 @@ class SpeechSessionController(private val context: Context) {
     private var activeVad: VoiceActivityDetector? = null
     @Volatile
     private var lastLiveSessionRequest: LastLiveSessionRequest? = null
+    @Volatile
+    private var activeLiveVoiceName: String? = null
+    @Volatile
+    private var wasMutedBeforeFocusLoss: Boolean = false
 
     private fun buildVoiceOptionsForProtocol(protocol: String, vendor: String = "", baseUrl: String = ""): List<VoiceOption> {
         val adapter = com.example.core.voice.adapters.VoiceProviderAdapterRegistry.resolve(
@@ -263,14 +267,23 @@ class SpeechSessionController(private val context: Context) {
     init {
         audioEngine.setOnFocusChange { pausedByFocusLoss ->
             if (pausedByFocusLoss && orchestrator.isUserVoiceSessionActive.value) {
+                wasMutedBeforeFocusLoss = _isMuted.value || orchestrator.isMuted.value
                 orchestrator.pause()
                 _isMuted.value = true
                 showTransientStatus("Paused during call")
             } else if (!pausedByFocusLoss && orchestrator.isUserVoiceSessionActive.value &&
                 orchestrator.state.value == VoiceSessionState.PAUSED
             ) {
-                orchestrator.resume()
-                _isMuted.value = false
+                val restoreMuted = wasMutedBeforeFocusLoss
+                wasMutedBeforeFocusLoss = false
+                if (restoreMuted) {
+                    orchestrator.setMuted(true)
+                    _isMuted.value = true
+                    orchestrator.onStateUpdate(VoiceSessionState.LISTENING)
+                } else {
+                    orchestrator.resume()
+                    _isMuted.value = false
+                }
             }
         }
         orchestratorSyncJob = scope.launch {
@@ -365,14 +378,23 @@ class SpeechSessionController(private val context: Context) {
         if (clean.isEmpty()) return
         val activeReq = lastLiveSessionRequest ?: return
         if (!orchestrator.isUserVoiceSessionActive.value || nativePipeline?.isActive != true) return
+        val proto = activeReq.provider.protocol.lowercase(Locale.ROOT)
+        val resolvedVoice = if (proto == "gemini" || activeReq.provider.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)) {
+            GeminiLiveWebSocketTransport.resolveGeminiLiveVoice(clean, activeReq.provider.modelId)
+        } else {
+            VoiceSanitizer.migrateVoiceForProtocol(proto, clean, forRealtime = true, fallbackModel = activeReq.provider.modelId)
+        }
+        if (resolvedVoice.equals(activeLiveVoiceName, ignoreCase = false)) return
+        val keepMuted = _isMuted.value || orchestrator.isMuted.value
         startLiveVoiceSession(
             provider = activeReq.provider,
             apiKey = activeReq.apiKey,
-            voiceId = clean,
+            voiceId = resolvedVoice,
             systemInstruction = activeReq.systemInstruction,
             onUserTranscript = activeReq.onUserTranscript,
             onAssistantReply = activeReq.onAssistantReply,
-            onToolCall = activeReq.onToolCall
+            onToolCall = activeReq.onToolCall,
+            preserveMute = keepMuted
         )
     }
 
@@ -436,7 +458,8 @@ class SpeechSessionController(private val context: Context) {
         @Suppress("UNUSED_PARAMETER") fallbackChatModelId: String = "",
         onUserTranscript: ((String) -> Unit)? = null,
         onAssistantReply: ((String) -> Unit)? = null,
-        onToolCall: VoiceToolCallHandler? = null
+        onToolCall: VoiceToolCallHandler? = null,
+        preserveMute: Boolean = false
     ): Boolean {
         val (effectiveProv, effectiveKey) = resolveEffectiveVoiceTarget(provider, apiKey)
         if (effectiveProv == null || effectiveProv.modelId.isBlank()) {
@@ -450,9 +473,9 @@ class SpeechSessionController(private val context: Context) {
 
         val proto = effectiveProv.protocol.lowercase(Locale.ROOT)
         val cleanModel = effectiveProv.modelId.trim()
+        val isGemini = proto == "gemini" || effectiveProv.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
         val transport: AudioTransport = when {
-            proto == "gemini" || effectiveProv.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) ->
-                GeminiLiveWebSocketTransport()
+            isGemini -> GeminiLiveWebSocketTransport()
             proto == "openai_compat" -> OpenAiRealtimeWebSocketTransport()
             else -> {
                 latchVoiceError(
@@ -466,12 +489,17 @@ class SpeechSessionController(private val context: Context) {
             }
         }
 
-        val cleanVoice = VoiceSanitizer.migrateVoiceForProtocol(
-            protocol = proto,
-            rawVoice = voiceId,
-            forRealtime = true,
-            fallbackModel = cleanModel
-        )
+        val cleanVoice = if (isGemini) {
+            GeminiLiveWebSocketTransport.resolveGeminiLiveVoice(voiceId, cleanModel)
+        } else {
+            VoiceSanitizer.migrateVoiceForProtocol(
+                protocol = proto,
+                rawVoice = voiceId,
+                forRealtime = true,
+                fallbackModel = cleanModel
+            )
+        }
+        activeLiveVoiceName = cleanVoice
         val memoryBlock = buildConversationMemoryPromptBlock()
         val enrichedInstruction = if (memoryBlock.isNotBlank()) systemInstruction + memoryBlock else systemInstruction
 
@@ -559,13 +587,19 @@ class SpeechSessionController(private val context: Context) {
         JarvisSessionService.startVoiceSession(context, "Connecting...")
 
         orchestrator.startSession(
-            starter = {
+            starter = { attempt ->
                 previousNative?.stop()
                 if (nativeSessionGen.get() != myGen) return@startSession
                 val cfgWithResume = if (!latestResumption.isNullOrBlank()) {
                     config.copy(resumptionHandle = latestResumption)
                 } else config
-                pipeline.start(config = cfgWithResume, scope = effectiveScope)
+                val keepMuted = preserveMute || attempt > 0 && (_isMuted.value || orchestrator.isMuted.value)
+                pipeline.start(
+                    config = cfgWithResume,
+                    scope = effectiveScope,
+                    preserveMute = keepMuted,
+                    serverVadEnabled = isGemini || proto == "openai_compat"
+                )
             },
             stopper = {
                 pipeline.stop()
@@ -577,7 +611,8 @@ class SpeechSessionController(private val context: Context) {
             },
             onBargeIn = {
                 pipeline.bargeInInterrupt()
-            }
+            },
+            initialMuted = preserveMute
         )
         return true
     }
@@ -1021,6 +1056,8 @@ class SpeechSessionController(private val context: Context) {
         fastStreamingToolHandler = null
         val prevNative = nativePipeline
         nativePipeline = null
+        activeLiveVoiceName = null
+        wasMutedBeforeFocusLoss = false
         orchestrator.stop()
         if (prevNative != null) {
             scope.launch(Dispatchers.IO) { runCatching { prevNative.stop() } }
@@ -1196,10 +1233,27 @@ class SpeechSessionController(private val context: Context) {
         const val NO_SPEECH_MESSAGE = "Didn't hear anything"
         const val DEFAULT_SYSTEM_INSTRUCTION =
             "You are JARVIS 2.0, a fast, calm multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech. " +
+                "LANGUAGE CONTINUITY: Automatically detect the user's spoken language each turn (Hindi, English, or Hinglish) and reply naturally in the same language with full context awareness across follow-up commands. " +
                 "SPOKEN RESPONSE POLICY: After a verified device/app tool action, confirm in 2 to 5 natural words only (e.g., \"YouTube khol diya.\", \"Settings khol di.\", \"Volume 50% kar diya.\", \"Video pause kar diya.\"). " +
                 "For async multi-step automation started now, reply briefly like \"Khol raha hoon.\" or \"Kar raha hoon.\" and never invent fake completion steps. " +
                 "For normal spoken chat or questions, answer in 1 to 2 concise sentences. Give long detailed explanations ONLY for study, coding, or explicit detail requests. " +
                 "On errors, speak 1 calm short line. Always invoke the matching tool function immediately for app, phone, search, automation, call, or task requests."
+
+        fun buildLiveSystemInstruction(
+            customInstructions: String = "",
+            speechLanguageName: String = "AUTO"
+        ): String {
+            val base = customInstructions.trim().ifBlank { DEFAULT_SYSTEM_INSTRUCTION }
+            val cleanLang = speechLanguageName.trim().uppercase(Locale.ROOT)
+            val langDirective = when (cleanLang) {
+                "", "AUTO" -> "\nLanguage mode: Auto-detect Hindi, English, and Hinglish naturally on every turn; keep context across follow-up commands."
+                "HINDI" -> "\nLanguage mode: Prefer natural Hindi (Devanagari/Hinglish as spoken) while understanding English app/tech terms."
+                "HINGLISH" -> "\nLanguage mode: Reply in natural conversational Hinglish (Roman Hindi + English)."
+                "ENGLISH" -> "\nLanguage mode: Reply in clear, natural English while understanding Hindi/Hinglish follow-ups."
+                else -> "\nLanguage mode: Respond in $cleanLang while understanding mixed Hindi/English follow-ups."
+            }
+            return if (customInstructions.isBlank()) base + langDirective else "$DEFAULT_SYSTEM_INSTRUCTION\nUser instructions: $base$langDirective"
+        }
 
         fun isLiveVoiceModel(modelId: String): Boolean {
             val l = modelId.lowercase(Locale.ROOT)
