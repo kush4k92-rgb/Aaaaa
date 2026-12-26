@@ -107,6 +107,63 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             kotlinx.coroutines.flow.combine(settingsStore.settingsFlow, dao.observeProviders()) { s, list ->
                 s to list
             }.collect { (s, list) ->
+                val persistedHealth = s.slotHealthMap()
+                if (persistedHealth.isNotEmpty()) {
+                    _slotHealth.value = persistedHealth + _slotHealth.value.filterKeys { k ->
+                        val live = _slotHealth.value[k]
+                        live != null && live.lastCheckedAtMs > (persistedHealth[k]?.lastCheckedAtMs ?: 0L)
+                    }
+                }
+                if (list.any { it.isEnabled }) {
+                    val resolution = com.example.core.voice.VoiceSlotAutoResolver.resolveForProviderSave(
+                        newlySavedProvider = null,
+                        allProviders = list,
+                        currentLiveSlot = s.liveVoiceSlot,
+                        currentSttSlot = s.sttSlot,
+                        currentBrainSlot = s.aiBrainSlot,
+                        currentTtsSlot = s.ttsSlot,
+                        preferredVoiceId = s.selectedVoiceId,
+                        discoveredModelsLookup = { p -> getProviderModelsFromCache(s.providerModelsCacheJson, p.id) },
+                        defaultBrainChatModel = s.chatModelId
+                    )
+                    val changed = resolution.liveVoiceSlot != s.liveVoiceSlot ||
+                        resolution.sttSlot != s.sttSlot ||
+                        resolution.aiBrainSlot != s.aiBrainSlot ||
+                        resolution.ttsSlot != s.ttsSlot
+                    if (changed) {
+                        settingsStore.update { cur ->
+                            var updated = cur.copy(
+                                liveVoiceSlot = resolution.liveVoiceSlot,
+                                sttSlot = resolution.sttSlot,
+                                aiBrainSlot = resolution.aiBrainSlot,
+                                ttsSlot = resolution.ttsSlot,
+                                liveVoiceModelId = resolution.liveVoiceSlot.modelId.ifBlank { cur.liveVoiceModelId },
+                                voiceLiveModelId = resolution.liveVoiceSlot.modelId.ifBlank { cur.voiceLiveModelId },
+                                liveVoiceModelLocked = resolution.liveVoiceSlot.isConfigured,
+                                chatModelId = resolution.aiBrainSlot.modelId.ifBlank { cur.chatModelId }
+                            )
+                            resolution.autoLockedSlots.forEach { slotType ->
+                                val slot = updated.slotFor(slotType)
+                                if (slot.isConfigured) {
+                                    val prov = list.firstOrNull { it.id == slot.providerId }
+                                    val detail = if (slotType == com.example.core.voice.VoiceSlotType.LIVE_VOICE) {
+                                        "Auto-locked (${prov?.vendor ?: "Live"} • ${slot.audioFormat}/${slot.sampleRate}Hz)"
+                                    } else {
+                                        "Auto-locked (${prov?.vendor ?: "Provider"} • ${slot.modelId})"
+                                    }
+                                    val autoHealth = com.example.core.voice.SlotHealthState(
+                                        status = com.example.core.voice.SlotVerificationStatus.CONFIGURED,
+                                        detail = detail,
+                                        lastCheckedAtMs = System.currentTimeMillis()
+                                    )
+                                    updated = updated.withSlotHealth(slotType, autoHealth)
+                                    _slotHealth.value = _slotHealth.value + (slotType to autoHealth)
+                                }
+                            }
+                            updated
+                        }
+                    }
+                }
                 val active = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
                 val key = active?.let { if (it.keyAlias.isNotBlank()) vault.readSecret(it.keyAlias) else null }
                 val directVoiceModel = active?.let {
@@ -327,7 +384,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 dao.promoteProviderToPrimary(id)
             }
             app.cascadeRouter.invalidateProvider(id)
-            // Preserve any already-locked slot — NEVER overwrite or clear user-locked slots on save/edit!
+            val refreshedList = dao.getAllProvidersOnce()
+            var autoLockedResult: com.example.core.voice.VoiceSlotAutoResolver.AutoLockResolution? = null
+            // Zero-touch auto-provision & auto-lock ALL 4 slots without erasing any existing valid locked slot.
             settingsStore.update { cur ->
                 val baseCur = cur.copy(
                     chatModelId = cur.chatModelId.ifBlank { normalizedModel },
@@ -335,21 +394,57 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     chatModelVerified = if (endpointOrModelChanged && cur.chatModelId == normalizedModel) false else cur.chatModelVerified,
                     lastModelVerifyAt = if (isBrandNewKey) System.currentTimeMillis() else cur.lastModelVerifyAt
                 )
-                com.example.data.prefs.SettingsDataStore.migrateLegacySlotsIfBlank(
-                    current = baseCur,
-                    defaultProviderId = if (assignedDefault) savedEntity.id else "",
-                    defaultProviderProtocol = savedEntity.protocol,
-                    defaultProviderModelId = savedEntity.modelId
+                val resolution = com.example.core.voice.VoiceSlotAutoResolver.resolveForProviderSave(
+                    newlySavedProvider = savedEntity,
+                    allProviders = refreshedList,
+                    currentLiveSlot = baseCur.liveVoiceSlot,
+                    currentSttSlot = baseCur.sttSlot,
+                    currentBrainSlot = baseCur.aiBrainSlot,
+                    currentTtsSlot = baseCur.ttsSlot,
+                    preferredVoiceId = baseCur.selectedVoiceId,
+                    discoveredModelsLookup = { p -> getProviderModelsFromCache(baseCur.providerModelsCacheJson, p.id) },
+                    defaultBrainChatModel = baseCur.chatModelId
                 )
+                autoLockedResult = resolution
+                var updated = baseCur.copy(
+                    liveVoiceSlot = resolution.liveVoiceSlot,
+                    sttSlot = resolution.sttSlot,
+                    aiBrainSlot = resolution.aiBrainSlot,
+                    ttsSlot = resolution.ttsSlot,
+                    liveVoiceModelId = resolution.liveVoiceSlot.modelId.ifBlank { baseCur.liveVoiceModelId },
+                    voiceLiveModelId = resolution.liveVoiceSlot.modelId.ifBlank { baseCur.voiceLiveModelId },
+                    liveVoiceModelLocked = resolution.liveVoiceSlot.isConfigured,
+                    chatModelId = resolution.aiBrainSlot.modelId.ifBlank { baseCur.chatModelId }
+                )
+                val existingHealth = updated.slotHealthMap()
+                com.example.core.voice.VoiceSlotType.entries.forEach { slotType ->
+                    val slot = updated.slotFor(slotType)
+                    if (slot.isConfigured) {
+                        val prevHealth = existingHealth[slotType]
+                        val sameHashVerified = prevHealth?.status == com.example.core.voice.SlotVerificationStatus.VERIFIED &&
+                            prevHealth.verifiedConfigHash == slot.configHash &&
+                            !isBrandNewKey
+                        if (!sameHashVerified && (slotType in resolution.autoLockedSlots || prevHealth == null)) {
+                            val prov = refreshedList.firstOrNull { it.id == slot.providerId }
+                            val health = com.example.core.voice.SlotHealthState(
+                                status = com.example.core.voice.SlotVerificationStatus.CONFIGURED,
+                                detail = "Auto-locked (${prov?.vendor ?: "Provider"} • ${slot.modelId})",
+                                lastCheckedAtMs = System.currentTimeMillis()
+                            )
+                            updated = updated.withSlotHealth(slotType, health)
+                            _slotHealth.value = _slotHealth.value + (slotType to health)
+                        }
+                    }
+                }
+                updated
             }
-            val refreshedList = dao.getAllProvidersOnce()
             val refreshedActive = refreshedList.firstOrNull { it.isDefault } ?: savedEntity
             val refreshedActiveKey = if (refreshedActive.id == savedEntity.id) {
                 cleanTypedKey.ifBlank { previousKey }.ifBlank { null }
             } else {
                 if (refreshedActive.keyAlias.isNotBlank()) vault.readSecret(refreshedActive.keyAlias) else null
             }
-            val liveSlot = settings.value.liveVoiceSlot
+            val liveSlot = autoLockedResult?.liveVoiceSlot ?: settings.value.liveVoiceSlot
             val liveModelForActive = if (liveSlot.isConfigured) liveSlot.modelId else ""
             speechController.updateActiveVoiceConfig(
                 provider = refreshedActive,
@@ -358,10 +453,27 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 verified = liveSlot.isConfigured
             )
             syncVoiceBridgeNow()
+            // Quiet single-pass TTS verification on newly auto-locked or unverified configHash (no blocking popups)
+            val resolvedTts = autoLockedResult?.ttsSlot
+            if (resolvedTts != null && resolvedTts.isConfigured) {
+                val ttsHealth = settings.value.slotHealthMap()[com.example.core.voice.VoiceSlotType.TTS]
+                if (ttsHealth?.status != com.example.core.voice.SlotVerificationStatus.VERIFIED ||
+                    ttsHealth.verifiedConfigHash != resolvedTts.configHash ||
+                    isBrandNewKey
+                ) {
+                    viewModelScope.launch(Dispatchers.IO + crashGuard) {
+                        verifyLockedSlot(
+                            slotType = com.example.core.voice.VoiceSlotType.TTS,
+                            force = false,
+                            showToast = false
+                        )
+                    }
+                }
+            }
             _settingsToast.value = if (matchedExisting != null) {
-                "Updated \"${savedEntity.vendor}\"."
+                "Updated \"${savedEntity.vendor}\" (4 slots locked)."
             } else {
-                "Saved \"${savedEntity.vendor}\"."
+                "Saved \"${savedEntity.vendor}\" (4 slots auto-locked)."
             }
         }
     }
@@ -397,22 +509,31 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val adapter = prov?.let { com.example.core.voice.adapters.VoiceProviderAdapterRegistry.resolve(it) }
             val streamingCapable = adapter?.capabilities?.supportsStreamingStt == true &&
                 slotType == com.example.core.voice.VoiceSlotType.STT
-            val locked = com.example.core.voice.LockedModelSlot(
+            val baseLocked = com.example.core.voice.LockedModelSlot(
                 providerId = cleanPid,
                 modelId = normalizedModel,
                 voiceId = voiceId.trim(),
                 isStreamingCapable = streamingCapable
             )
-            settingsStore.update { cur -> cur.withLockedSlot(slotType, locked) }
-            _slotHealth.value = _slotHealth.value + (
-                slotType to com.example.core.voice.SlotHealthState(
-                    status = com.example.core.voice.SlotVerificationStatus.CONFIGURED,
-                    detail = if (slotType == com.example.core.voice.VoiceSlotType.STT) {
-                        if (streamingCapable) "Streaming STT ready" else "Batch WAV STT"
-                    } else "Locked — tap Verify to test",
-                    lastCheckedAtMs = System.currentTimeMillis()
+            val locked = if (prov != null) {
+                com.example.core.voice.VoiceSlotAutoResolver.enrichSlotMetadata(
+                    slotType = slotType,
+                    slot = baseLocked,
+                    provider = prov,
+                    preferredVoiceId = settings.value.selectedVoiceId
                 )
+            } else baseLocked
+            val health = com.example.core.voice.SlotHealthState(
+                status = com.example.core.voice.SlotVerificationStatus.CONFIGURED,
+                detail = if (slotType == com.example.core.voice.VoiceSlotType.STT) {
+                    if (streamingCapable) "Streaming STT ready" else "Batch WAV STT"
+                } else "Locked (${locked.audioFormat.ifBlank { "ready" }})",
+                lastCheckedAtMs = System.currentTimeMillis()
             )
+            settingsStore.update { cur ->
+                cur.withLockedSlot(slotType, locked).withSlotHealth(slotType, health)
+            }
+            _slotHealth.value = _slotHealth.value + (slotType to health)
             if (slotType == com.example.core.voice.VoiceSlotType.LIVE_VOICE && prov != null) {
                 val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias) else null
                 speechController.updateActiveVoiceConfig(prov, key, normalizedModel, verified = true)
@@ -421,8 +542,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    suspend fun verifyLockedSlot(slotType: com.example.core.voice.VoiceSlotType): com.example.core.voice.SlotHealthState {
-        val slot = settings.value.slotFor(slotType)
+    suspend fun verifyLockedSlot(
+        slotType: com.example.core.voice.VoiceSlotType,
+        force: Boolean = true,
+        showToast: Boolean = force
+    ): com.example.core.voice.SlotHealthState {
+        val currentSettings = settings.value
+        val slot = currentSettings.slotFor(slotType)
         if (!slot.isConfigured) {
             val uncfg = com.example.core.voice.SlotHealthState(
                 status = com.example.core.voice.SlotVerificationStatus.UNCONFIGURED,
@@ -440,18 +566,36 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             _slotHealth.value = _slotHealth.value + (slotType to missing)
             return missing
         }
+        val expectedHash = slot.configHash.ifBlank { slot.computeConfigHash(prov.protocol) }
+        val persisted = currentSettings.slotHealthMap()[slotType]
+        if (!force &&
+            persisted != null &&
+            persisted.status == com.example.core.voice.SlotVerificationStatus.VERIFIED &&
+            persisted.verifiedConfigHash == expectedHash
+        ) {
+            _slotHealth.value = _slotHealth.value + (slotType to persisted)
+            return persisted
+        }
         val key = if (prov.keyAlias.isNotBlank()) vault.readSecret(prov.keyAlias).orEmpty() else ""
         val adapter = com.example.core.voice.adapters.VoiceProviderAdapterRegistry.resolve(prov)
-        val result = adapter.verifySlot(
+        val rawResult = adapter.verifySlot(
             slotType = slotType,
             provider = prov,
             modelId = slot.modelId,
             apiKey = key,
-            voiceId = slot.voiceId.ifBlank { settings.value.selectedVoiceId },
+            voiceId = slot.voiceId.ifBlank { currentSettings.selectedVoiceId },
             httpClient = com.example.core.voice.StreamingVoicePipeline.defaultHttpClient()
         )
+        val result = if (rawResult.status == com.example.core.voice.SlotVerificationStatus.VERIFIED) {
+            rawResult.copy(verifiedConfigHash = expectedHash)
+        } else {
+            rawResult.copy(verifiedConfigHash = "")
+        }
         _slotHealth.value = _slotHealth.value + (slotType to result)
-        _settingsToast.value = "${slotType.displayTitle}: ${result.status.label} — ${result.detail}"
+        settingsStore.update { cur -> cur.withSlotHealth(slotType, result) }
+        if (showToast) {
+            _settingsToast.value = "${slotType.displayTitle}: ${result.status.label} — ${result.detail}"
+        }
         return result
     }
 
@@ -881,7 +1025,22 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun previewVoice(voice: VoiceOption) {
         val s = settings.value
-        val ttsSlot = s.ttsSlot
+        val enabledProviders = providers.value.filter { it.isEnabled }
+        var ttsSlot = s.ttsSlot
+        if (!ttsSlot.isConfigured && enabledProviders.isNotEmpty()) {
+            val resolved = com.example.core.voice.VoiceSlotAutoResolver.pickBestSlotFromProviders(
+                slotType = com.example.core.voice.VoiceSlotType.TTS,
+                candidates = enabledProviders,
+                preferredVoiceId = voice.id.ifBlank { s.selectedVoiceId },
+                discoveredModelsLookup = { p -> getProviderModelsFromCache(s.providerModelsCacheJson, p.id) }
+            )
+            if (resolved != null) {
+                ttsSlot = resolved
+                viewModelScope.launch(crashGuard) {
+                    settingsStore.update { cur -> cur.withLockedSlot(com.example.core.voice.VoiceSlotType.TTS, resolved) }
+                }
+            }
+        }
         if (!ttsSlot.isConfigured) {
             speechController.latchVoiceError(
                 com.example.core.voice.VoiceError.SlotNotConfigured(

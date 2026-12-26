@@ -166,12 +166,13 @@ class AiProviderClient(
     fun validateRoutingPolicy(
         provider: ProviderProfileEntity,
         freeModelsOnly: Boolean,
-        localOnly: Boolean
+        localOnly: Boolean,
+        settings: com.example.data.prefs.JarvisSettings? = null
     ): String? {
         if (localOnly && !isLoopbackBaseUrl(provider.baseUrl)) {
             return "Blocked by Local Only mode: external endpoint \"${provider.baseUrl}\" is disallowed. Only local loopback or offline tools may run."
         }
-        if (freeModelsOnly && !isKnownFreeModel(provider)) {
+        if (freeModelsOnly && !isModelFreeForPolicy(provider, settings)) {
             return "Blocked by Free Models Only policy: \"${provider.modelId}\" is paid or unknown-cost. No silent paid fallback is permitted."
         }
         return null
@@ -212,6 +213,7 @@ class AiProviderClient(
             !id.contains("veo")
         return provider.isFreeModel ||
             id.contains(":free") ||
+            id.endsWith("-free") ||
             isGeminiFreeTier ||
             isLoopbackBaseUrl(provider.baseUrl)
     }
@@ -428,14 +430,19 @@ class AiProviderClient(
         }
     }
 
-    internal fun isFreeCandidate(modelId: String, baseUrl: String = ""): Boolean {
+    internal fun isFreeCandidate(
+        modelId: String,
+        baseUrl: String = "",
+        cachedPricing: Boolean? = null
+    ): Boolean {
+        if (cachedPricing != null) return cachedPricing
         val id = modelId.lowercase()
         return id.contains(":free") ||
+            id.endsWith("-free") ||
             id.contains("gemini-2.5-flash") ||
             id.contains("gemini-2.0-flash") ||
             id.contains("gemini-1.5-flash") ||
             id.contains("flash-lite") ||
-            id.contains("free") ||
             isLoopbackBaseUrl(baseUrl)
     }
 

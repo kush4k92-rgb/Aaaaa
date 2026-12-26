@@ -15,7 +15,13 @@ sealed class NluIntent {
     data class AiCallRequest(val contactName: String, val instruction: String, val rawCommand: String) : NluIntent()
     data class ToggleTorch(val enable: Boolean) : NluIntent()
     data class AdjustVolume(val direction: VolumeDirection) : NluIntent()
+    data class SetVolumePercent(val percent: Int) : NluIntent()
     data class OpenSystemSetting(val target: String) : NluIntent()
+    data class MediaControl(val action: MediaAction) : NluIntent()
+    data class GlobalNav(val action: GlobalNavAction) : NluIntent()
+    data class InAppSearch(val query: String) : NluIntent()
+    data class InAppOpenSection(val section: String) : NluIntent()
+    data class InAppSelectItem(val index: Int, val rawText: String) : NluIntent()
     data class CreateTask(val title: String) : NluIntent()
     data class MathQuery(val expression: String) : NluIntent()
     data class WebSearch(val query: String) : NluIntent()
@@ -23,6 +29,8 @@ sealed class NluIntent {
 }
 
 enum class VolumeDirection { UP, DOWN, MUTE }
+enum class MediaAction { PLAY, PAUSE, NEXT, PREVIOUS }
+enum class GlobalNavAction { BACK, HOME, RECENTS, NOTIFICATIONS, SCROLL_UP, SCROLL_DOWN, SWIPE_LEFT, SWIPE_RIGHT }
 
 /**
  * Hardened multilingual NLU pre-parser supporting Hindi, Hinglish, Roman Hindi, Bhojpuri, and English.
@@ -42,9 +50,9 @@ object MultilingualNlu {
         Regex("\\bmat\\b", RegexOption.IGNORE_CASE),
         Regex("\\bna\\s+(kholo|kholi|kholna|chalao|bajao|karo|bhejo)\\b", RegexOption.IGNORE_CASE),
         Regex("\\bnahi\\s+(kholna|kholo|chahiye|karna|chala)\\b", RegexOption.IGNORE_CASE),
-        Regex("\\bdon'?t\\s+(open|launch|start|turn|play|send|call)\\b", RegexOption.IGNORE_CASE),
-        Regex("\\bdo not\\s+(open|launch|start|turn|play|send|call)\\b", RegexOption.IGNORE_CASE),
-        Regex("\\bnever\\s+(open|launch|start)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\bdon'?t\\s+(open|launch|start|turn|play|pause|stop|close|go|search|mute|skip|scroll|send|call)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\bdo not\\s+(open|launch|start|turn|play|pause|stop|close|go|search|mute|skip|scroll|send|call)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\bnever\\s+(open|launch|start|play|pause|go|send|call)\\b", RegexOption.IGNORE_CASE),
         Regex("मत\\s*(खोलो|खोलना|चलाओ|करो|बजाओ)"),
         Regex("नहीं\\s*(खोलना|चाहिए|करना)"),
         Regex("ना\\s*(खोली|खोलो)")
@@ -376,8 +384,12 @@ object MultilingualNlu {
         val lower = text.lowercase(Locale.ROOT)
         val cleanInterrupt = lower.trimEnd('.', '!', '?', ',', '।', ';', ':').trim()
 
-        // 1. Interruption check (highest priority)
-        if (interruptTokens.any {
+        // 1. Interruption check (highest priority; allow explicit "pause video/music/karo" -> MediaControl)
+        val isMediaPauseCommand = Regex(
+            "^pause\\s+(?:video|music|song|gaana|playback|track|karo|chalao|kar\\s+do)$",
+            RegexOption.IGNORE_CASE
+        ).matches(cleanInterrupt)
+        if (!isMediaPauseCommand && interruptTokens.any {
                 cleanInterrupt == it ||
                     cleanInterrupt == "$it jarvis" ||
                     cleanInterrupt == "jarvis $it" ||
@@ -414,7 +426,8 @@ object MultilingualNlu {
             return NluIntent.QuestionOnly(text, detectLanguage(text))
         }
 
-        // 5. Referent selection ("dusra wala", "second one") — ONLY when valid non-stale list exists
+        // 5. Referent selection ("dusra wala", "second one") — ONLY when valid non-stale list exists;
+        //    otherwise parse explicit ordinal/in-app selection ("dusra wala chalao", "pehla kholo")
         val refs = currentReferents(nowMs)
         val ordinalMatch = ordinalMap.entries.firstOrNull { (k, _) ->
             lower == k || lower == "$k wala" || lower == "$k open karo" || lower == "open $k"
@@ -423,6 +436,19 @@ object MultilingualNlu {
             val chosen = refs[ordinalMatch.value]
             clearReferents()
             return NluIntent.SelectReferent(ordinalMatch.value, chosen)
+        }
+        parseInAppOrdinal(lower)?.let { idx ->
+            return NluIntent.InAppSelectItem(idx, text)
+        }
+
+        // 5b. Fast Media Controls (<300ms local)
+        parseMediaControl(lower)?.let { action ->
+            return NluIntent.MediaControl(action)
+        }
+
+        // 5c. Fast Global Navigation & Scroll/Swipe (<300ms local)
+        parseGlobalNav(lower)?.let { nav ->
+            return NluIntent.GlobalNav(nav)
         }
 
         // 6. Flashlight / Torch
@@ -433,7 +459,11 @@ object MultilingualNlu {
             return NluIntent.ToggleTorch(false)
         }
 
-        // 7. Volume controls
+        // 7. Volume controls (explicit percent first, then relative adjustments)
+        Regex("(?:volume|awaz|sound)\\s*(?:to|ko|at)?\\s*(\\d{1,3})\\s*(?:%|percent|प्रतिशत)", RegexOption.IGNORE_CASE)
+            .find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
+                return NluIntent.SetVolumePercent(pct.coerceIn(0, 100))
+            }
         if (lower.contains("volume up") || lower.contains("awaz badhao") || lower.contains("sound badhao") || lower.contains("increase volume")) {
             return NluIntent.AdjustVolume(VolumeDirection.UP)
         }
@@ -451,6 +481,13 @@ object MultilingualNlu {
             lower.contains("dnd setting") || lower.contains("do not disturb") -> return NluIntent.OpenSystemSetting("dnd")
             lower.contains("display setting") || lower.contains("brightness setting") -> return NluIntent.OpenSystemSetting("display")
             lower.contains("sound setting") -> return NluIntent.OpenSystemSetting("sound")
+            lower.contains("phone setting") || lower.contains("system setting") || lower.contains("android setting") ->
+                return NluIntent.OpenSystemSetting("general")
+        }
+
+        // 8b. In-App Fast Sections (<300ms local accessibility control without relaunching foreground app)
+        parseInAppSection(lower)?.let { section ->
+            return NluIntent.InAppOpenSection(section)
         }
 
         // 9. Create Task
@@ -467,13 +504,18 @@ object MultilingualNlu {
             return NluIntent.MathQuery(text)
         }
 
-        // 11. Web Search
+        // 11. Web Search (explicit browser/Google/web search)
         for (regex in webSearchRegex) {
             val match = regex.find(text)
             if (match != null) {
                 val q = match.groupValues[1].trim()
                 if (q.isNotEmpty()) return NluIntent.WebSearch(q)
             }
+        }
+
+        // 11a. Fast In-App Search (when user says "search lofi" or "music search karo" without naming another app/browser)
+        parseInAppSearch(text, lower)?.let { query ->
+            return NluIntent.InAppSearch(query)
         }
 
         // 11b. Compound Messaging Intent (Latin + Devanagari + Hinglish + typos)
@@ -651,6 +693,107 @@ object MultilingualNlu {
             }
         }
         return cleaned to null
+    }
+
+    private fun parseMediaControl(lower: String): MediaAction? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        return when {
+            clean in setOf("pause karo", "pause video", "video pause", "pause music", "pause song", "gaana pause", "playback pause", "video roko", "pause kar do") ->
+                MediaAction.PAUSE
+            clean in setOf("play", "play karo", "play kar do", "play video", "resume", "resume karo", "wapas chalao", "fir se chalao", "chalao video", "music play") ->
+                MediaAction.PLAY
+            clean in setOf("next", "next video", "next song", "next track", "agla", "agla chalao", "agla video", "agla gana", "skip", "skip karo") ->
+                MediaAction.NEXT
+            clean in setOf("previous", "previous video", "previous song", "pichhla", "pichla", "pichhla chalao", "pichla video", "piche wala chalao") ->
+                MediaAction.PREVIOUS
+            else -> null
+        }
+    }
+
+    private fun parseGlobalNav(lower: String): GlobalNavAction? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        return when {
+            clean in setOf("back", "go back", "back jao", "back karo", "piche jao", "peeche jao", "wapas jao", "वापस जाओ", "पीछे जाओ", "बैक जाओ") ->
+                GlobalNavAction.BACK
+            clean in setOf("home jao", "go home", "home screen", "home par jao", "होम जाओ") ->
+                GlobalNavAction.HOME
+            clean in setOf("recent apps", "recents", "recent kholo", "open recents") ->
+                GlobalNavAction.RECENTS
+            clean in setOf("notification panel kholo", "open notification panel", "open notifications", "notifications panel", "notification bar kholo") ->
+                GlobalNavAction.NOTIFICATIONS
+            clean in setOf("scroll down", "niche scroll karo", "neeche scroll karo", "niche jao", "neeche karo", "स्क्रॉल डाउन", "नीचे स्क्रॉल करो") ->
+                GlobalNavAction.SCROLL_DOWN
+            clean in setOf("scroll up", "upar scroll karo", "upar jao", "upar karo", "ऊपर स्क्रॉल", "ऊपर स्क्रॉल करो") ->
+                GlobalNavAction.SCROLL_UP
+            clean in setOf("swipe left", "left swipe", "left swipe karo") ->
+                GlobalNavAction.SWIPE_LEFT
+            clean in setOf("swipe right", "right swipe", "right swipe karo") ->
+                GlobalNavAction.SWIPE_RIGHT
+            else -> null
+        }
+    }
+
+    private fun parseInAppOrdinal(lower: String): Int? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        val direct = ordinalMap[clean]
+        if (direct != null) return direct
+        val itemPattern = Regex(
+            "^(?:open|play|tap|click|select|chalao|kholo)?\\s*(first|1st|pehla|second|2nd|dusra|doosra|third|3rd|tisra|teesra|fourth|4th|chautha)\\s*(?:wala|wali|one|video|song|result|item|option)?\\s*(?:chalao|kholo|open|play|click|tap|karo)?$",
+            RegexOption.IGNORE_CASE
+        ).find(clean) ?: return null
+        val ord = itemPattern.groupValues[1].lowercase(Locale.ROOT)
+        return ordinalMap[ord]
+    }
+
+    private fun parseInAppSection(lower: String): String? {
+        val clean = lower.trimEnd('.', '!', '?', ',', '।').trim()
+        val hasAppPrefix = knownAppPrefixes.any { prefix ->
+            prefix != "settings" && prefix != "setings" && prefix != "सेटिंग्स" &&
+                (clean.startsWith("$prefix ") || clean.contains(" $prefix "))
+        }
+        if (hasAppPrefix) return null
+        val sectionMap = mapOf(
+            "settings" to "settings", "setting" to "settings", "app settings" to "settings",
+            "app setting" to "settings", "setings" to "settings", "सेटिंग्स" to "settings",
+            "profile" to "profile", "account" to "profile", "my channel" to "profile",
+            "you" to "profile", "प्रोफाइल" to "profile",
+            "shorts" to "shorts", "short" to "shorts",
+            "library" to "library", "subscriptions" to "subscriptions", "subscription" to "subscriptions",
+            "downloads" to "downloads", "download" to "downloads", "history" to "history"
+        )
+        for ((key, normalized) in sectionMap) {
+            if (clean == key ||
+                clean == "$key kholo" ||
+                clean == "$key open" ||
+                clean == "$key open karo" ||
+                clean == "open $key" ||
+                clean == "go to $key" ||
+                clean == "$key par jao" ||
+                clean == "$key pe jao" ||
+                clean == "$key mein jao"
+            ) {
+                return normalized
+            }
+        }
+        return null
+    }
+
+    private fun parseInAppSearch(rawText: String, lower: String): String? {
+        val hasKnownApp = knownAppPrefixes.any { lower.contains(it) }
+        if (hasKnownApp) return null
+        val leading = Regex("^(?:search|dhundho|dhundo)\\s+(.+)$", RegexOption.IGNORE_CASE).find(rawText)
+        if (leading != null) {
+            val q = leading.groupValues[1].trim()
+                .replace(Regex("\\s+(?:karo|kar|kar do)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (q.isNotBlank() && !q.startsWith("for ", ignoreCase = true)) return q
+        }
+        val trailing = Regex("^(.+?)\\s+(?:search karo|search kar do|dhundho|dhundo|सर्च करो)$", RegexOption.IGNORE_CASE).find(rawText)
+        if (trailing != null) {
+            val q = trailing.groupValues[1].trim()
+            if (q.isNotBlank()) return q
+        }
+        return null
     }
 
     private fun looksLikePureMath(text: String): Boolean {

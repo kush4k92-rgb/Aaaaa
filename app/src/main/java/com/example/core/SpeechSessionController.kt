@@ -418,7 +418,7 @@ class SpeechSessionController(private val context: Context) {
         val pipeline = NativeSpeechToSpeechPipeline(
             transport = transport,
             audioEngine = audioEngine,
-            vad = VoiceActivityDetector(maxUtteranceMs = 30_000L, bargeInHoldMs = 180L),
+            vad = VoiceActivityDetector(maxUtteranceMs = 30_000L, bargeInHoldMs = 165L),
             latencyTracker = latencyTracker,
             onStateChanged = { st ->
                 if (nativeSessionGen.get() == myGen) onVoiceStateTransition(st)
@@ -1038,8 +1038,11 @@ class SpeechSessionController(private val context: Context) {
         const val MAX_MEMORY_TURNS = 16
         const val NO_SPEECH_MESSAGE = "Didn't hear anything"
         const val DEFAULT_SYSTEM_INSTRUCTION =
-            "You are JARVIS 2.0, a fast, calm, deeply experienced multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech. " +
-                "Respond concisely and naturally in the user's language. Whenever the user asks to open an app, control phone settings, search the web, navigate inside an app, make a call, generate an image, or create a note/task, ALWAYS invoke the matching tool function immediately and speak the real result."
+            "You are JARVIS 2.0, a fast, calm multilingual human-like voice assistant fluent in Hindi, English, Hinglish, and mixed speech. " +
+                "SPOKEN RESPONSE POLICY: After a verified device/app tool action, confirm in 2 to 5 natural words only (e.g., \"YouTube khol diya.\", \"Settings khol di.\", \"Volume 50% kar diya.\", \"Video pause kar diya.\"). " +
+                "For async multi-step automation started now, reply briefly like \"Khol raha hoon.\" or \"Kar raha hoon.\" and never invent fake completion steps. " +
+                "For normal spoken chat or questions, answer in 1 to 2 concise sentences. Give long detailed explanations ONLY for study, coding, or explicit detail requests. " +
+                "On errors, speak 1 calm short line. Always invoke the matching tool function immediately for app, phone, search, automation, call, or task requests."
 
         fun isLiveVoiceModel(modelId: String): Boolean {
             val l = modelId.lowercase(Locale.ROOT)

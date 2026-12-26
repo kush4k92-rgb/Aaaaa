@@ -125,7 +125,7 @@ internal suspend fun runHttpVerifyProbe(
             baseUrl = provider.baseUrl,
             modelId = modelId,
             apiKey = apiKey,
-            text = "OK",
+            text = "Hello",
             voiceId = voiceId
         )
         VoiceSlotType.STT -> {
@@ -169,7 +169,13 @@ internal suspend fun runHttpVerifyProbe(
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
                 val ct = resp.header("Content-Type").orEmpty()
                 return@withContext when (val parsed = adapter.parseTtsResponse(bytes, ct, modelId)) {
-                    is SlotResult.Success -> verifiedHealth("TTS audio returned (${parsed.value.pcm16.size} bytes @ ${parsed.value.sampleRateHz}Hz)")
+                    is SlotResult.Success -> {
+                        if (parsed.value.pcm16.isNotEmpty()) {
+                            verifiedHealth("TTS audio returned (${parsed.value.pcm16.size} bytes @ ${parsed.value.sampleRateHz}Hz)")
+                        } else {
+                            failHealth("TTS endpoint returned empty audio bytes.")
+                        }
+                    }
                     is SlotResult.Failure -> failHealth(parsed.error.actionableReason)
                 }
             }

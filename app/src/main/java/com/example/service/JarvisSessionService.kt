@@ -46,6 +46,8 @@ class JarvisSessionService : Service() {
     private var currentFgsType: Int = 0
     private var serviceScope: CoroutineScope? = null
     private var statusSyncJob: Job? = null
+    @Volatile
+    private var isVoiceSessionRunning: Boolean = false
     private val serviceFocusListener = AudioManager.OnAudioFocusChangeListener { _ ->
         // Focus transitions are coordinated actively by SpeechSessionController
     }
@@ -80,12 +82,30 @@ class JarvisSessionService : Service() {
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, status, isMuted = muted))
             }
+            ACTION_RESTORE_VOICE_STATUS -> {
+                val app = application as? JarvisApp
+                val voiceActive = isVoiceSessionRunning || (app?.speechController?.isUserVoiceSessionActive?.value == true)
+                if (voiceActive) {
+                    currentTitle = "JARVIS Voice Session"
+                    startVoiceServiceSync()
+                    val muted = app?.speechController?.isMuted?.value == true
+                    val label = if (muted) "Muted" else app?.speechController?.voiceState?.value?.notificationLabel() ?: "Listening..."
+                    runCatching {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, label, isMuted = muted))
+                    }
+                }
+            }
             ACTION_START_VOICE, ACTION_START_AUTOMATION, ACTION_START_PROJECTION -> {
                 val action = intent.action
                 val statusText = intent.getStringExtra(EXTRA_STATUS).orEmpty()
-                currentTitle = when (action) {
-                    ACTION_START_PROJECTION -> "JARVIS Screen Session"
-                    ACTION_START_AUTOMATION -> "JARVIS Automating Apps"
+                val app = application as? JarvisApp
+                val keepMicFgs = action == ACTION_START_AUTOMATION &&
+                    (isVoiceSessionRunning || app?.speechController?.isUserVoiceSessionActive?.value == true)
+                currentTitle = when {
+                    action == ACTION_START_PROJECTION -> "JARVIS Screen Session"
+                    action == ACTION_START_AUTOMATION && keepMicFgs -> "JARVIS Voice • Automating"
+                    action == ACTION_START_AUTOMATION -> "JARVIS Automating Apps"
                     else -> "JARVIS Voice Session"
                 }
                 val body = statusText.ifBlank {
@@ -97,12 +117,14 @@ class JarvisSessionService : Service() {
                 }
                 acquireWakeLock()
                 if (action == ACTION_START_VOICE) {
+                    isVoiceSessionRunning = true
                     requestServiceAudioFocus()
                     startVoiceServiceSync()
                 }
                 val notification = buildNotification(currentTitle, body)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val fgsType = resolveSafeForegroundServiceType(action)
+                    val effectiveAction = if (keepMicFgs) ACTION_START_VOICE else action
+                    val fgsType = resolveSafeForegroundServiceType(effectiveAction)
                     currentFgsType = fgsType
                     runCatching {
                         startForeground(NOTIFICATION_ID, notification, fgsType)
@@ -260,6 +282,7 @@ class JarvisSessionService : Service() {
     }
 
     private fun stopActiveSessionAndSelf() {
+        isVoiceSessionRunning = false
         runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIFICATION_ID, buildNotification(currentTitle, "Stopped"))
@@ -344,6 +367,7 @@ class JarvisSessionService : Service() {
         const val ACTION_START_AUTOMATION = "com.example.service.ACTION_START_AUTOMATION"
         const val ACTION_START_PROJECTION = "com.example.service.ACTION_START_PROJECTION"
         const val ACTION_UPDATE_STATUS = "com.example.service.ACTION_UPDATE_STATUS"
+        const val ACTION_RESTORE_VOICE_STATUS = "com.example.service.ACTION_RESTORE_VOICE_STATUS"
         const val ACTION_TOGGLE_MUTE = "com.example.service.ACTION_TOGGLE_MUTE"
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val EXTRA_STATUS = "extra_status"
@@ -364,6 +388,13 @@ class JarvisSessionService : Service() {
             val intent = Intent(context, JarvisSessionService::class.java).apply {
                 action = ACTION_UPDATE_STATUS
                 putExtra(EXTRA_STATUS, status)
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun restoreVoiceSessionStatus(context: Context) {
+            val intent = Intent(context, JarvisSessionService::class.java).apply {
+                action = ACTION_RESTORE_VOICE_STATUS
             }
             runCatching { context.startService(intent) }
         }

@@ -117,6 +117,7 @@ data class JarvisSettings(
     val sttSlot: LockedModelSlot = LockedModelSlot(),
     val aiBrainSlot: LockedModelSlot = LockedModelSlot(),
     val ttsSlot: LockedModelSlot = LockedModelSlot(),
+    val slotHealthJson: String = "{}",
 
     // 4. Intelligence & Mind
     val customInstructions: String = "",
@@ -221,6 +222,44 @@ data class JarvisSettings(
         val key = "$providerId::${modelId.trim()}"
         return if (obj.has(key)) obj.optBoolean(key) else null
     }
+
+    fun slotHealthMap(): Map<VoiceSlotType, com.example.core.voice.SlotHealthState> {
+        if (slotHealthJson.isBlank() || slotHealthJson == "{}") return emptyMap()
+        return runCatching {
+            val root = org.json.JSONObject(slotHealthJson)
+            buildMap {
+                VoiceSlotType.entries.forEach { type ->
+                    val obj = root.optJSONObject(type.name) ?: return@forEach
+                    val status = com.example.core.voice.SlotVerificationStatus.fromName(obj.optString("status"))
+                    put(
+                        type,
+                        com.example.core.voice.SlotHealthState(
+                            status = status,
+                            detail = obj.optString("detail", ""),
+                            lastCheckedAtMs = obj.optLong("checkedAt", 0L),
+                            verifiedConfigHash = obj.optString("verifiedHash", "")
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun withSlotHealth(
+        slotType: VoiceSlotType,
+        health: com.example.core.voice.SlotHealthState
+    ): JarvisSettings {
+        val root = runCatching { org.json.JSONObject(slotHealthJson) }.getOrElse { org.json.JSONObject() }
+        root.put(
+            slotType.name,
+            org.json.JSONObject()
+                .put("status", health.status.name)
+                .put("detail", health.detail)
+                .put("checkedAt", health.lastCheckedAtMs)
+                .put("verifiedHash", health.verifiedConfigHash)
+        )
+        return copy(slotHealthJson = root.toString())
+    }
 }
 
 class SettingsDataStore(private val context: Context) {
@@ -280,6 +319,17 @@ class SettingsDataStore(private val context: Context) {
         val SLOT_LIVE_VOICE_VOICE_ID = stringPreferencesKey("slot_live_voice_voice_id")
         val SLOT_TTS_VOICE_ID = stringPreferencesKey("slot_tts_voice_id")
         val SLOT_STT_STREAMING_CAPABLE = booleanPreferencesKey("slot_stt_streaming_capable")
+        val SLOT_LIVE_VOICE_FORMAT = stringPreferencesKey("slot_live_voice_format")
+        val SLOT_LIVE_VOICE_RATE = intPreferencesKey("slot_live_voice_rate")
+        val SLOT_LIVE_VOICE_HASH = stringPreferencesKey("slot_live_voice_hash")
+        val SLOT_STT_FORMAT = stringPreferencesKey("slot_stt_format")
+        val SLOT_STT_RATE = intPreferencesKey("slot_stt_rate")
+        val SLOT_STT_HASH = stringPreferencesKey("slot_stt_hash")
+        val SLOT_AI_BRAIN_HASH = stringPreferencesKey("slot_ai_brain_hash")
+        val SLOT_TTS_FORMAT = stringPreferencesKey("slot_tts_format")
+        val SLOT_TTS_RATE = intPreferencesKey("slot_tts_rate")
+        val SLOT_TTS_HASH = stringPreferencesKey("slot_tts_hash")
+        val SLOT_HEALTH_JSON = stringPreferencesKey("slot_health_json")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
 
         val OCR_ENABLED = booleanPreferencesKey("ocr_enabled")
@@ -346,22 +396,33 @@ class SettingsDataStore(private val context: Context) {
         liveVoiceSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] ?: "",
             modelId = p[Keys.SLOT_LIVE_VOICE_MODEL_ID] ?: p[Keys.LIVE_VOICE_MODEL_ID] ?: "",
-            voiceId = p[Keys.SLOT_LIVE_VOICE_VOICE_ID] ?: ""
+            voiceId = p[Keys.SLOT_LIVE_VOICE_VOICE_ID] ?: "",
+            audioFormat = p[Keys.SLOT_LIVE_VOICE_FORMAT] ?: "",
+            sampleRate = p[Keys.SLOT_LIVE_VOICE_RATE] ?: 0,
+            configHash = p[Keys.SLOT_LIVE_VOICE_HASH] ?: ""
         ),
         sttSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_STT_PROVIDER_ID] ?: "",
             modelId = p[Keys.SLOT_STT_MODEL_ID] ?: "",
-            isStreamingCapable = p[Keys.SLOT_STT_STREAMING_CAPABLE] ?: false
+            isStreamingCapable = p[Keys.SLOT_STT_STREAMING_CAPABLE] ?: false,
+            audioFormat = p[Keys.SLOT_STT_FORMAT] ?: "",
+            sampleRate = p[Keys.SLOT_STT_RATE] ?: 0,
+            configHash = p[Keys.SLOT_STT_HASH] ?: ""
         ),
         aiBrainSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_AI_BRAIN_PROVIDER_ID] ?: "",
-            modelId = p[Keys.SLOT_AI_BRAIN_MODEL_ID] ?: p[Keys.CHAT_MODEL_ID] ?: ""
+            modelId = p[Keys.SLOT_AI_BRAIN_MODEL_ID] ?: p[Keys.CHAT_MODEL_ID] ?: "",
+            configHash = p[Keys.SLOT_AI_BRAIN_HASH] ?: ""
         ),
         ttsSlot = LockedModelSlot(
             providerId = p[Keys.SLOT_TTS_PROVIDER_ID] ?: "",
             modelId = p[Keys.SLOT_TTS_MODEL_ID] ?: "",
-            voiceId = p[Keys.SLOT_TTS_VOICE_ID] ?: ""
+            voiceId = p[Keys.SLOT_TTS_VOICE_ID] ?: "",
+            audioFormat = p[Keys.SLOT_TTS_FORMAT] ?: "",
+            sampleRate = p[Keys.SLOT_TTS_RATE] ?: 0,
+            configHash = p[Keys.SLOT_TTS_HASH] ?: ""
         ),
+        slotHealthJson = p[Keys.SLOT_HEALTH_JSON] ?: "{}",
         customInstructions = p[Keys.CUSTOM_INSTRUCTIONS] ?: "",
         ocrEnabled = p[Keys.OCR_ENABLED] ?: true,
         stableObjectChips = p[Keys.STABLE_OBJECT_CHIPS] ?: true,
@@ -428,14 +489,25 @@ class SettingsDataStore(private val context: Context) {
             p[Keys.SLOT_LIVE_VOICE_PROVIDER_ID] = updated.liveVoiceSlot.providerId
             p[Keys.SLOT_LIVE_VOICE_MODEL_ID] = updated.liveVoiceSlot.modelId
             p[Keys.SLOT_LIVE_VOICE_VOICE_ID] = updated.liveVoiceSlot.voiceId
+            p[Keys.SLOT_LIVE_VOICE_FORMAT] = updated.liveVoiceSlot.audioFormat
+            p[Keys.SLOT_LIVE_VOICE_RATE] = updated.liveVoiceSlot.sampleRate
+            p[Keys.SLOT_LIVE_VOICE_HASH] = updated.liveVoiceSlot.configHash
             p[Keys.SLOT_STT_PROVIDER_ID] = updated.sttSlot.providerId
             p[Keys.SLOT_STT_MODEL_ID] = updated.sttSlot.modelId
             p[Keys.SLOT_STT_STREAMING_CAPABLE] = updated.sttSlot.isStreamingCapable
+            p[Keys.SLOT_STT_FORMAT] = updated.sttSlot.audioFormat
+            p[Keys.SLOT_STT_RATE] = updated.sttSlot.sampleRate
+            p[Keys.SLOT_STT_HASH] = updated.sttSlot.configHash
             p[Keys.SLOT_AI_BRAIN_PROVIDER_ID] = updated.aiBrainSlot.providerId
             p[Keys.SLOT_AI_BRAIN_MODEL_ID] = updated.aiBrainSlot.modelId
+            p[Keys.SLOT_AI_BRAIN_HASH] = updated.aiBrainSlot.configHash
             p[Keys.SLOT_TTS_PROVIDER_ID] = updated.ttsSlot.providerId
             p[Keys.SLOT_TTS_MODEL_ID] = updated.ttsSlot.modelId
             p[Keys.SLOT_TTS_VOICE_ID] = updated.ttsSlot.voiceId
+            p[Keys.SLOT_TTS_FORMAT] = updated.ttsSlot.audioFormat
+            p[Keys.SLOT_TTS_RATE] = updated.ttsSlot.sampleRate
+            p[Keys.SLOT_TTS_HASH] = updated.ttsSlot.configHash
+            p[Keys.SLOT_HEALTH_JSON] = updated.slotHealthJson
             p[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
             p[Keys.OCR_ENABLED] = updated.ocrEnabled
             p[Keys.STABLE_OBJECT_CHIPS] = updated.stableObjectChips

@@ -29,14 +29,24 @@ data class AutomationResult(
     val externalToolSuggestion: String? = null
 )
 
+data class TaskContextSnapshot(
+    val currentApp: String = "",
+    val currentPackage: String = "",
+    val lastSearchQuery: String = "",
+    val lastVisibleItems: List<String> = emptyList(),
+    val lastAction: String = "",
+    val updatedAtMs: Long = 0L
+)
+
 /**
  * Universal multi-step UI automation orchestrator backed by JarvisAccessibilityService.
- * Runs Observe -> Plan -> Act -> Verify loops across ALL installed apps and browsers (up to 50 steps),
- * plus a fast deterministic message-send path when no LLM planner is needed or available.
+ * Runs Observe -> Plan -> Act -> Verify loops across ALL installed apps and browsers (up to 40 steps),
+ * plus sub-300ms deterministic local fast paths for in-app/media/navigation controls (0 LLM calls).
  */
 class AppAutomationOrchestrator(
     private val context: Context,
-    private val deviceController: NativeDeviceController
+    private val deviceController: NativeDeviceController,
+    private val isVoiceSessionActive: () -> Boolean = { false }
 ) {
     private val cancelled = AtomicBoolean(false)
     private val runToken = AtomicLong(0L)
@@ -46,6 +56,9 @@ class AppAutomationOrchestrator(
 
     private val _stepStatus = MutableStateFlow<String?>(null)
     val stepStatus: StateFlow<String?> = _stepStatus.asStateFlow()
+
+    private val _taskContext = MutableStateFlow(TaskContextSnapshot())
+    val taskContext: StateFlow<TaskContextSnapshot> = _taskContext.asStateFlow()
 
     @Volatile
     private var pendingConfirmIndex: Int? = null
@@ -58,7 +71,11 @@ class AppAutomationOrchestrator(
         _stepStatus.value = "Automation stopped."
         JarvisOverlayService.stop(context)
         if (stopService) {
-            JarvisSessionService.stopSession(context)
+            if (isVoiceSessionActive()) {
+                JarvisSessionService.restoreVoiceSessionStatus(context)
+            } else {
+                JarvisSessionService.stopSession(context)
+            }
         }
     }
 
@@ -146,26 +163,32 @@ class AppAutomationOrchestrator(
             }
         }
 
-        // Step 0: Launch target app or URL
-        report("Opening $cleanApp...")
-        val launch = if (cleanApp.startsWith("http://") || cleanApp.startsWith("https://")) {
-            deviceController.openUrlInBrowser(cleanApp)
-        } else {
-            deviceController.findAndLaunchApp(cleanApp)
-        }
-        if (launch.status == "Error") {
-            return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Error", launch.message))
-        }
-        if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Replaced by new command."))
-
         val a11y = JarvisAccessibilityService.instance
+        val alreadyForeground = a11y != null && isTargetPackageForeground(a11y.currentWindowPackage(), cleanApp)
+
+        // Step 0: Launch target app or URL (skip relaunch if target app is already foreground!)
+        if (!alreadyForeground) {
+            report("Opening $cleanApp...")
+            val launch = if (cleanApp.startsWith("http://") || cleanApp.startsWith("https://")) {
+                deviceController.openUrlInBrowser(cleanApp)
+            } else {
+                deviceController.findAndLaunchApp(cleanApp)
+            }
+            if (launch.status == "Error") {
+                return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Error", launch.message))
+            }
+            if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Replaced by new command."))
+        } else {
+            report("Using active $cleanApp screen...")
+        }
+
         if (a11y == null) {
             return finishOverlayAndReturn(
                 canOverlay,
                 AutomationResult(
                     ok = true,
                     status = "HandedOff",
-                    summary = "Opened $cleanApp. To run multi-step automation (\"$cleanGoal\"), enable JARVIS Accessibility Service in Permission Control Center."
+                    summary = "Opened $cleanApp. Enable JARVIS Accessibility Service for automated steps."
                 )
             )
         }
@@ -179,15 +202,16 @@ class AppAutomationOrchestrator(
             if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
 
             report("Step $step/$maxSteps: Observing screen...")
-            val screenJson = a11y.waitForScreenStable(
-                timeoutMs = if (executionMode == ExecutionMode.FAST) 2600L else 4000L,
-                pollMs = if (executionMode == ExecutionMode.FAST) 250L else 350L
+            val screenJson = a11y.waitForScreenSettle(
+                timeoutMs = if (executionMode == ExecutionMode.FAST) 1500L else 2600L,
+                settleWindowMs = 140L,
+                pollMs = if (executionMode == ExecutionMode.FAST) 120L else 180L
             )
             if (isAborted()) return finishOverlayAndReturn(canOverlay, AutomationResult(false, "Cancelled", "Stopped by user."))
 
             // Respect FLAG_SECURE / banking / PIN / OTP screens
             if (a11y.isSecureScreenDetected()) {
-                val reason = "Sensitive or protected banking/PIN screen detected. Automation paused for safety."
+                val reason = "Sensitive screen detected. Paused for safety."
                 _pendingSend.value = PendingSendConfirmation(cleanApp, cleanApp, cleanGoal, reason = reason, confirmClickText = "Continue")
                 report(reason, showConfirm = true)
                 return AutomationResult(ok = true, status = "PendingConfirm", summary = reason)
@@ -202,12 +226,12 @@ class AppAutomationOrchestrator(
                 if (dismissed != null) {
                     history.add("Step $step: auto_dismiss_popup(\"$dismissed\") -> ok")
                     report("Step $step/$maxSteps: Dismissed popup \"$dismissed\"")
-                    delay(650)
+                    delay(200)
                     continue
                 } else {
                     history.add("Step $step: LOOP_WARNING - screen repeated identically; try scrolling, pressing back, or a different element index.")
                     a11y.scroll("down")
-                    delay(500)
+                    delay(200)
                 }
             }
 
@@ -300,38 +324,38 @@ class AppAutomationOrchestrator(
                 "press_back" -> {
                     val ok = a11y.performGlobal("back")
                     history.add("Step $step: press_back -> $ok")
-                    delay(600)
+                    delay(180)
                 }
                 "press_home" -> {
                     val ok = a11y.performGlobal("home")
                     history.add("Step $step: press_home -> $ok")
-                    delay(600)
+                    delay(180)
                 }
                 "press_recents" -> {
                     val ok = a11y.performGlobal("recents")
                     history.add("Step $step: press_recents -> $ok")
-                    delay(600)
+                    delay(180)
                 }
                 "open_notifications" -> {
                     val ok = a11y.performGlobal("notifications")
                     history.add("Step $step: open_notifications -> $ok")
-                    delay(600)
+                    delay(180)
                 }
                 "press_enter" -> {
                     val ok = a11y.pressEnter()
                     history.add("Step $step: press_enter -> $ok")
-                    delay(800)
+                    delay(200)
                 }
                 "copy_text" -> {
                     val copied = a11y.copyFocusedText().orEmpty()
                     lastCopiedText = copied
                     history.add("Step $step: copy_text -> \"${copied.take(40)}\"")
-                    delay(300)
+                    delay(140)
                 }
                 "paste_text" -> {
                     val ok = a11y.pasteIntoFocused()
                     history.add("Step $step: paste_text (\"${lastCopiedText.take(20)}\") -> $ok")
-                    delay(350)
+                    delay(160)
                 }
                 "wait" -> {
                     val ms = plan.optLong("ms", 900L).coerceIn(250L, 4000L)
@@ -369,9 +393,156 @@ class AppAutomationOrchestrator(
 
     private fun finishOverlayAndReturn(canOverlay: Boolean, result: AutomationResult): AutomationResult {
         if (canOverlay) JarvisOverlayService.stop(context)
-        JarvisSessionService.stopSession(context)
+        if (isVoiceSessionActive()) {
+            JarvisSessionService.restoreVoiceSessionStatus(context)
+        } else {
+            JarvisSessionService.stopSession(context)
+        }
         _stepStatus.value = result.summary
         return result
+    }
+
+    internal fun isTargetPackageForeground(foregroundPkg: String, targetAppQuery: String): Boolean {
+        val fg = foregroundPkg.trim().lowercase()
+        val q = MultilingualNlu.normalizeAppQuery(targetAppQuery).lowercase()
+        if (fg.isBlank() || q.isBlank()) return false
+        return when (q) {
+            "youtube", "yt" -> fg.contains("youtube")
+            "whatsapp", "wa" -> fg.contains("whatsapp")
+            "play store" -> fg.contains("vending")
+            "chrome" -> fg.contains("chrome")
+            "gmail" -> fg.contains("google.android.gm")
+            "maps" -> fg.contains("apps.maps")
+            "instagram" -> fg.contains("instagram")
+            "telegram" -> fg.contains("telegram")
+            "spotify" -> fg.contains("spotify")
+            else -> fg.contains(q.replace(" ", ""))
+        }
+    }
+
+    /**
+     * Sub-300ms zero-quota local execution path for Media controls, Global nav/scroll/swipe,
+     * percent volume, in-app search, in-app section tabs (Settings/Profile/Shorts), and ordinal item taps.
+     */
+    suspend fun executeLocalInAppFastPath(intent: NluIntent): ActionOutcome? {
+        val a11y = JarvisAccessibilityService.instance
+        val pkg = a11y?.currentWindowPackage().orEmpty()
+        val externalFg = a11y?.isExternalAppForeground(context.packageName) == true
+
+        fun updateSnapshot(actionLabel: String, searchQ: String? = null) {
+            val visible = a11y?.captureVisibleItemTitles(8).orEmpty()
+            if (visible.isNotEmpty()) {
+                MultilingualNlu.setReferentList(visible)
+            }
+            val prev = _taskContext.value
+            _taskContext.value = TaskContextSnapshot(
+                currentApp = prev.currentApp,
+                currentPackage = pkg.ifBlank { prev.currentPackage },
+                lastSearchQuery = searchQ ?: prev.lastSearchQuery,
+                lastVisibleItems = if (visible.isNotEmpty()) visible else prev.lastVisibleItems,
+                lastAction = actionLabel,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        }
+
+        return when (intent) {
+            is NluIntent.MediaControl -> {
+                val res = deviceController.dispatchMediaAction(intent.action)
+                updateSnapshot("media_${intent.action.name.lowercase()}")
+                res
+            }
+            is NluIntent.SetVolumePercent -> {
+                val res = deviceController.setMediaVolumePercent(intent.percent)
+                updateSnapshot("volume_${intent.percent}")
+                res
+            }
+            is NluIntent.GlobalNav -> {
+                if (a11y == null) {
+                    if (intent.action == GlobalNavAction.HOME) {
+                        return deviceController.goToAndroidHome()
+                    }
+                    return ActionOutcome("Error", "Enable Accessibility Service first.")
+                }
+                val ok = when (intent.action) {
+                    GlobalNavAction.BACK -> a11y.performGlobal("back")
+                    GlobalNavAction.HOME -> a11y.performGlobal("home")
+                    GlobalNavAction.RECENTS -> a11y.performGlobal("recents")
+                    GlobalNavAction.NOTIFICATIONS -> a11y.performGlobal("notifications")
+                    GlobalNavAction.SCROLL_DOWN -> a11y.scroll("down")
+                    GlobalNavAction.SCROLL_UP -> a11y.scroll("up")
+                    GlobalNavAction.SWIPE_LEFT -> a11y.swipeDirection("left")
+                    GlobalNavAction.SWIPE_RIGHT -> a11y.swipeDirection("right")
+                }
+                val msg = when {
+                    !ok -> "Couldn't perform ${intent.action.name.lowercase()}."
+                    intent.action == GlobalNavAction.BACK -> "Gone back."
+                    intent.action == GlobalNavAction.HOME -> "On Home screen."
+                    intent.action == GlobalNavAction.RECENTS -> "Opened Recents."
+                    intent.action == GlobalNavAction.NOTIFICATIONS -> "Notifications opened."
+                    intent.action == GlobalNavAction.SCROLL_DOWN -> "Scrolled down."
+                    intent.action == GlobalNavAction.SCROLL_UP -> "Scrolled up."
+                    intent.action == GlobalNavAction.SWIPE_LEFT -> "Swiped left."
+                    intent.action == GlobalNavAction.SWIPE_RIGHT -> "Swiped right."
+                    else -> "Done."
+                }
+                updateSnapshot("nav_${intent.action.name.lowercase()}")
+                ActionOutcome(if (ok) "Completed" else "Error", msg)
+            }
+            is NluIntent.InAppSearch -> {
+                if (externalFg && a11y != null) {
+                    if (a11y.isSecureScreenDetected()) {
+                        return ActionOutcome("Blocked", "Protected screen detected.")
+                    }
+                    val ok = a11y.performInAppSearch(intent.query)
+                    if (ok) {
+                        updateSnapshot("in_app_search", searchQ = intent.query)
+                        ActionOutcome("Completed", "Searching ${intent.query}.")
+                    } else {
+                        ActionOutcome("Error", "Search bar not found on screen.")
+                    }
+                } else {
+                    deviceController.openWebSearch(intent.query)
+                }
+            }
+            is NluIntent.InAppOpenSection -> {
+                if (externalFg && a11y != null) {
+                    if (a11y.isSecureScreenDetected()) {
+                        return ActionOutcome("Blocked", "Protected screen detected.")
+                    }
+                    val ok = a11y.openInAppSection(intent.section)
+                    if (ok) {
+                        updateSnapshot("open_section_${intent.section}")
+                        val label = intent.section.replaceFirstChar { it.uppercase() }
+                        ActionOutcome("Completed", "$label opened.")
+                    } else if (intent.section == "settings") {
+                        deviceController.openSystemSettings("general")
+                    } else {
+                        ActionOutcome("Error", "${intent.section} not found on screen.")
+                    }
+                } else if (intent.section == "settings") {
+                    deviceController.openSystemSettings("general")
+                } else {
+                    ActionOutcome("Error", "Open the app first to open ${intent.section}.")
+                }
+            }
+            is NluIntent.InAppSelectItem -> {
+                if (a11y != null && externalFg) {
+                    if (a11y.isSecureScreenDetected()) {
+                        return ActionOutcome("Blocked", "Protected screen detected.")
+                    }
+                    val ok = a11y.clickVisibleItemByOrdinal(intent.index)
+                    if (ok) {
+                        updateSnapshot("select_item_${intent.index}")
+                        ActionOutcome("Completed", "Opened item ${intent.index + 1}.")
+                    } else {
+                        ActionOutcome("Error", "Item ${intent.index + 1} not found.")
+                    }
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
     }
 
     suspend fun runSendMessageFlow(

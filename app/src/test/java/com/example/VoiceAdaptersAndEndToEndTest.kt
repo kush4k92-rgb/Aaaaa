@@ -534,27 +534,27 @@ class VoiceAdaptersAndEndToEndTest {
 
     @Test
     fun `vad adapts silence tail across short commands normal sentences hesitations and preserves 350ms preroll`() {
-        // 1) Short complete command ("haan") commits fast (~520ms)
+        // 1) Short complete command ("haan") commits ultra-fast (~400ms)
         val fastVad = VoiceActivityDetector()
         assertTrue(fastVad.processFrame(0.09f, 0L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isNotEmpty())
         assertTrue(fastVad.processFrame(0.09f, 200L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isEmpty())
-        assertTrue(fastVad.processFrame(0.005f, 650L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isEmpty())
+        assertTrue(fastVad.processFrame(0.005f, 500L, isAssistantSpeaking = false, partialTranscriptHint = "haan").isEmpty())
         assertEquals(
             listOf(VadSignal.SpeechEnd),
-            fastVad.processFrame(0.005f, 740L, isAssistantSpeaking = false, partialTranscriptHint = "haan")
+            fastVad.processFrame(0.005f, 620L, isAssistantSpeaking = false, partialTranscriptHint = "haan")
         )
 
-        // 2) Normal sentence commits ~800ms after last speech
+        // 2) Normal sentence commits ~680ms after last speech
         val normalVad = VoiceActivityDetector()
         assertEquals(listOf(VadSignal.SpeechStart), normalVad.processFrame(0.22f, 0L, isAssistantSpeaking = false))
         assertTrue(normalVad.processFrame(0.22f, 400L, isAssistantSpeaking = false).isEmpty())
-        assertTrue(normalVad.processFrame(0.005f, 1100L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now").isEmpty())
+        assertTrue(normalVad.processFrame(0.005f, 980L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now").isEmpty())
         assertEquals(
             listOf(VadSignal.SpeechEnd),
-            normalVad.processFrame(0.005f, 1220L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now")
+            normalVad.processFrame(0.005f, 1100L, isAssistantSpeaking = false, partialTranscriptHint = "what is the time now")
         )
 
-        // 3) Hesitation / trailing conjunction ("haan toh aur") extends tail to 1600ms
+        // 3) Hesitation / trailing conjunction ("haan toh aur") extends tail to 1450ms
         val hesitantVad = VoiceActivityDetector()
         hesitantVad.processFrame(0.22f, 0L, isAssistantSpeaking = false)
         hesitantVad.processFrame(0.22f, 400L, isAssistantSpeaking = false)
@@ -563,7 +563,7 @@ class VoiceAdaptersAndEndToEndTest {
         )
         assertEquals(
             listOf(VadSignal.SpeechEnd),
-            hesitantVad.processFrame(0.005f, 2050L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur")
+            hesitantVad.processFrame(0.005f, 1900L, isAssistantSpeaking = false, partialTranscriptHint = "haan toh aur")
         )
 
         // 4) Circular 350ms PreRollPcmBuffer retains exact newest 11,200 bytes in chronological order

@@ -262,10 +262,10 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 val langTag = SpeechLanguage.fromName(s.speechLanguage).localeTag
                 viewModelScope.launch(crashGuard) {
                     val tid = ensureActiveThread()
-                    val recentTurns = dao.getAllMessagesOnce()
-                        .filter { it.threadId == tid }
-                        .takeLast(com.example.core.SpeechSessionController.MAX_MEMORY_TURNS)
-                        .map { it.role to it.content }
+                    val recentTurns = dao.getRecentMessagesForThread(
+                        tid,
+                        com.example.core.SpeechSessionController.MAX_MEMORY_TURNS
+                    ).asReversed().map { it.role to it.content }
                     speechController.updateConversationMemory(recentTurns)
                     val allProviders = dao.getAllProvidersOnce()
                     val pipelineMode = com.example.core.voice.VoicePipelineMode.fromName(s.voicePipelineMode)
@@ -725,12 +725,18 @@ class ChatSessionViewModel(application: Application) : AndroidViewModel(applicat
                 }
                 toolRegistry.execute(PlanStep("sv_vol", "device.volume", mapOf("action" to action))).summary
             }
+            is NluIntent.SetVolumePercent,
+            is NluIntent.MediaControl,
+            is NluIntent.GlobalNav,
+            is NluIntent.InAppSearch,
+            is NluIntent.InAppOpenSection,
+            is NluIntent.InAppSelectItem -> automationOrchestrator.executeLocalInAppFastPath(intent)?.message
             is NluIntent.OpenSystemSetting -> toolRegistry.execute(
                 PlanStep("sv_set", "device.settings_panel", mapOf("target" to intent.target))
             ).summary
             is NluIntent.CreateTask -> {
                 dao.upsertTask(TaskEntity(id = UUID.randomUUID().toString(), title = intent.title))
-                "Added task: ${intent.title}."
+                "Task add kar diya."
             }
             is NluIntent.WebSearch -> deviceController.openWebSearch(intent.query).message
             is NluIntent.MathQuery -> {
@@ -1030,6 +1036,30 @@ $transcriptBlock
                         val res = toolRegistry.execute(PlanStep("s1", "device.volume", mapOf("action" to action)))
                         emitAssistantMessage(activeId, res.summary, sourceMode, "device.volume", res.status.label)
                     }
+                    is NluIntent.SetVolumePercent,
+                    is NluIntent.MediaControl,
+                    is NluIntent.GlobalNav,
+                    is NluIntent.InAppSearch,
+                    is NluIntent.InAppOpenSection -> {
+                        speechController.setState(SessionVisualState.EXECUTING)
+                        val outcome = automationOrchestrator.executeLocalInAppFastPath(intent)
+                        emitAssistantMessage(
+                            activeId,
+                            outcome?.message ?: "Done.",
+                            sourceMode,
+                            "local.fast_path",
+                            outcome?.status ?: "Completed"
+                        )
+                    }
+                    is NluIntent.InAppSelectItem -> {
+                        val outcome = automationOrchestrator.executeLocalInAppFastPath(intent)
+                        if (outcome != null) {
+                            speechController.setState(SessionVisualState.EXECUTING)
+                            emitAssistantMessage(activeId, outcome.message, sourceMode, "local.select_item", outcome.status)
+                        } else {
+                            routeToAiProvider(activeId, userContent, sourceMode)
+                        }
+                    }
                     is NluIntent.OpenSystemSetting -> {
                         speechController.setState(SessionVisualState.EXECUTING)
                         val res = toolRegistry.execute(PlanStep("s1", "device.settings_panel", mapOf("target" to intent.target)))
@@ -1129,7 +1159,11 @@ $transcriptBlock
         val systemPrompt = buildString {
             append("You are JARVIS 2.0 — speak and reason like a calm, deeply knowledgeable human expert with 25+ years of real-world experience.\n")
             append("You are effortlessly fluent in Hindi, English, Hinglish, Bhojpuri, Devanagari, and mixed everyday speech. Understand typos, pronouns (\"uski\", \"wahan\", \"ye wala\"), and casual phrasing naturally.\n")
-            append("Always give complete, thorough, well-structured answers — never cut off mid-thought.\n")
+            if (sourceMode.equals("VOICE", ignoreCase = true)) {
+                append("SPOKEN-MODE RESPONSE POLICY: Keep spoken confirmations to 2-5 words after verified device actions, reply in 1-2 short natural sentences for casual chat/questions, and give detailed multi-paragraph answers ONLY when asked for study, coding, or detailed explanation.\n")
+            } else {
+                append("Always give complete, thorough, well-structured answers — never cut off mid-thought.\n")
+            }
             append("Live device capability state:\n")
             append("- accessibilityEnabled=$accessibilityEnabled\n")
             append("- installedAppsCount=$installedAppsCount\n")
@@ -1154,7 +1188,7 @@ $transcriptBlock
         }
         _isGenerating.value = true
         _streamingPreview.value = ""
-        val history = dao.getAllMessagesOnce().filter { it.threadId == threadId }
+        val history = dao.getRecentMessagesForThread(threadId, 24).asReversed()
         val cascadeResult = try {
             app.cascadeRouter.executeSequential(
                 capability = com.example.core.CapabilityType.CHAT_BRAIN,
@@ -1661,14 +1695,34 @@ Rules:
         )
 
         val s = settings.value
-        val skipRestTts = speechController.isLiveVoiceActive
+        val isNativeLiveSelected = com.example.core.voice.VoicePipelineMode.fromName(s.voicePipelineMode) ==
+            com.example.core.voice.VoicePipelineMode.NATIVE_SPEECH_TO_SPEECH
+        val skipRestTts = speechController.isLiveVoiceActive ||
+            (speechController.isUserVoiceSessionActive.value && isNativeLiveSelected)
         if (speakReply && !skipRestTts && s.voiceAssistantEnabled && (s.autoSpeak || sourceMode == "VOICE")) {
             val allProviders = dao.getAllProvidersOnce()
-            val ttsResolved = resolveLockedSlot(
+            var ttsResolved = resolveLockedSlot(
                 s.ttsSlot,
                 com.example.core.voice.VoiceSlotType.TTS,
                 allProviders
             )
+            if (ttsResolved == null && !s.ttsSlot.isConfigured) {
+                val eligible = allProviders.filter {
+                    it.isEnabled && it.keyAlias.isNotBlank() && !vault.readSecret(it.keyAlias).isNullOrBlank()
+                }
+                val resolvedSlot = com.example.core.voice.VoiceSlotAutoResolver.pickBestSlotFromProviders(
+                    slotType = com.example.core.voice.VoiceSlotType.TTS,
+                    candidates = eligible,
+                    preferredVoiceId = s.selectedVoiceId,
+                    discoveredModelsLookup = { p ->
+                        SettingsViewModel.getProviderModelsFromCache(s.providerModelsCacheJson, p.id)
+                    }
+                )
+                if (resolvedSlot != null) {
+                    settingsStore.update { curr -> curr.copy(ttsSlot = resolvedSlot) }
+                    ttsResolved = resolveLockedSlot(resolvedSlot, com.example.core.voice.VoiceSlotType.TTS, allProviders)
+                }
+            }
             if (ttsResolved != null) {
                 speechController.speak(
                     text = content,

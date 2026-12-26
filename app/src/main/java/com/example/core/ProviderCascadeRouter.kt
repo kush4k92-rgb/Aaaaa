@@ -557,10 +557,11 @@ class ProviderCascadeRouter(
             402 -> targetCooldownUntilMs[key] = now + 120_000L
             404 -> targetCooldownUntilMs[key] = now + 600_000L
             429 -> {
-                val retrySec = (outcome.retryAfterSeconds ?: 30).coerceIn(5, 300)
+                val retrySec = (outcome.retryAfterSeconds ?: 60).coerceIn(5, 300)
                 targetCooldownUntilMs[key] = now + (retrySec * 1000L)
             }
-            408, 500, 502, 503, 504 -> targetCooldownUntilMs[key] = now + 20_000L
+            503 -> targetCooldownUntilMs[key] = now + 30_000L
+            408, 500, 502, 504 -> targetCooldownUntilMs[key] = now + 20_000L
             else -> if (outcome.errorCategory == "TIMEOUT" || outcome.errorCategory == "NETWORK") {
                 targetCooldownUntilMs[key] = now + 15_000L
             }

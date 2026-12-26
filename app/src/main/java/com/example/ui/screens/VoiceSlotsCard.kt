@@ -153,6 +153,10 @@ fun VoiceAndIntelligenceSlotsCard(
                     binding.isConfigured -> com.example.core.voice.SlotVerificationStatus.CONFIGURED.label
                     else -> com.example.core.voice.SlotVerificationStatus.UNCONFIGURED.label
                 }
+                val displayStatusLabel = if (
+                    statusLabel == com.example.core.voice.SlotVerificationStatus.CONFIGURED.label &&
+                    health?.detail?.startsWith("Auto-locked") == true
+                ) "Auto-locked" else statusLabel
                 val summary = when {
                     binding.isConfigured && provName.isNotBlank() -> buildString {
                         append("$provName • ${binding.modelId}")
@@ -183,7 +187,7 @@ fun VoiceAndIntelligenceSlotsCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${slotType.slotNumber}. ${slotType.displayTitle} · $statusLabel",
+                            text = "${slotType.slotNumber}. ${slotType.displayTitle} · $displayStatusLabel",
                             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
                             color = if (health?.status == com.example.core.voice.SlotVerificationStatus.FAILED) colors.error else colors.textPrimary,
                             fontWeight = FontWeight.Medium,

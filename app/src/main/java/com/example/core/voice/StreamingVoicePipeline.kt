@@ -33,15 +33,15 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Buffers streamed AI Brain text tokens and flushes speech-ready phrases cleanly:
- * - `append(delta)` flushes on strong sentence terminators (`.`, `?`, `!`, `।`, `\n`) while preserving decimals (`3.14`).
+ * - `append(delta)` flushes on strong sentence terminators (`.`, `?`, `!`, `।`, `\n`) while preserving decimals (`3.14`), versions (`v1.2`), and URLs (`google.com`).
  * - `appendStreaming(delta, nowMs)` & `pollTimeFlush(nowMs)` also flush the FIRST phrase within
- *   35–60 characters at a word boundary OR 500ms after the first buffered token, cutting TTS startup latency drastically.
+ *   25–50 characters at a word boundary OR 300ms after the first buffered token, cutting TTS startup latency drastically.
  */
 class SentenceChunker(
     private val minClauseChars: Int = 12,
-    private val firstPhraseMinChars: Int = 35,
-    private val firstPhraseMaxChars: Int = 60,
-    private val firstFlushTimeoutMs: Long = 500L
+    private val firstPhraseMinChars: Int = 25,
+    private val firstPhraseMaxChars: Int = 50,
+    private val firstFlushTimeoutMs: Long = 300L
 ) {
     private val buffer = StringBuilder()
     private var firstTokenAtMs: Long = 0L
@@ -169,8 +169,9 @@ class SentenceChunker(
             if (!isStrong && !isSoft) continue
             if (c == '.') {
                 val prevIsDigit = i > 0 && text[i - 1].isDigit()
-                val nextIsDigit = i + 1 < text.length && text[i + 1].isDigit()
-                if (prevIsDigit && nextIsDigit) continue
+                val nextChar = if (i + 1 < text.length) text[i + 1] else null
+                if (prevIsDigit && nextChar?.isDigit() == true) continue
+                if (nextChar != null && (nextChar.isLetterOrDigit() || nextChar == '/' || nextChar == '_')) continue
             }
             val candidateLen = i + 1
             if (c == '\n' || candidateLen >= minClauseChars) {
@@ -605,6 +606,12 @@ class StreamingVoicePipeline(
         is NluIntent.AppAutomation,
         is NluIntent.ToggleTorch,
         is NluIntent.AdjustVolume,
+        is NluIntent.SetVolumePercent,
+        is NluIntent.MediaControl,
+        is NluIntent.GlobalNav,
+        is NluIntent.InAppSearch,
+        is NluIntent.InAppOpenSection,
+        is NluIntent.InAppSelectItem,
         is NluIntent.OpenSystemSetting,
         is NluIntent.CreateTask,
         is NluIntent.CallContact,

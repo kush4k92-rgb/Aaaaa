@@ -42,6 +42,14 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     private val indexedNodes = LinkedHashMap<Int, AccessibilityNodeInfo>()
 
+    @Volatile
+    var lastWindowEventAtMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastContentEventAtMs: Long = 0L
+        private set
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -50,6 +58,13 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val now = System.currentTimeMillis()
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> lastWindowEventAtMs = now
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> lastContentEventAtMs = now
+        }
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isNotBlank()) {
             _currentPackage.value = pkg
@@ -73,11 +88,47 @@ class JarvisAccessibilityService : AccessibilityService() {
         return rootInActiveWindow?.packageName?.toString() ?: _currentPackage.value
     }
 
+    fun isExternalAppForeground(jarvisPackageName: String): Boolean {
+        val pkg = currentWindowPackage().trim()
+        if (pkg.isBlank()) return false
+        if (pkg.equals(jarvisPackageName, ignoreCase = true)) return false
+        if (pkg.startsWith("com.android.systemui", ignoreCase = true) ||
+            pkg.contains("launcher", ignoreCase = true)
+        ) return false
+        return true
+    }
+
+    /**
+     * Event-driven + light-poll UI settle helper that returns as soon as the foreground window has
+     * stabilized for >= [settleWindowMs] (replacing brittle multi-second fixed sleeps).
+     */
+    suspend fun waitForScreenSettle(
+        timeoutMs: Long = 1500L,
+        settleWindowMs: Long = 140L,
+        pollMs: Long = 120L
+    ): String {
+        val start = System.currentTimeMillis()
+        var lastSignature = ""
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            val nodes = captureScreenNodes(maxNodes = 45)
+            val pkg = currentWindowPackage()
+            val sig = "$pkg:${nodes.size}:${nodes.take(12).joinToString("|") { it.text.ifBlank { it.contentDescription }.take(18) }}"
+            val lastEvt = maxOf(lastWindowEventAtMs, lastContentEventAtMs)
+            val eventQuiet = (System.currentTimeMillis() - lastEvt) >= settleWindowMs
+            if (nodes.isNotEmpty() && sig == lastSignature && (eventQuiet || System.currentTimeMillis() - start >= pollMs)) {
+                break
+            }
+            lastSignature = sig
+            delay(pollMs)
+        }
+        return captureIndexedScreenJson()
+    }
+
     /**
      * Polls until the foreground window has interactive nodes and its structure stops changing
      * (or until [timeoutMs] elapses), replacing brittle fixed short delays.
      */
-    suspend fun waitForScreenStable(timeoutMs: Long = 4000L, pollMs: Long = 350L): String {
+    suspend fun waitForScreenStable(timeoutMs: Long = 2400L, pollMs: Long = 150L): String {
         val start = System.currentTimeMillis()
         var lastSignature = ""
         var stableHits = 0
@@ -85,9 +136,11 @@ class JarvisAccessibilityService : AccessibilityService() {
             val nodes = captureScreenNodes(maxNodes = 45)
             val pkg = currentWindowPackage()
             val sig = "$pkg:${nodes.size}:${nodes.take(12).joinToString("|") { it.text.ifBlank { it.contentDescription }.take(18) }}"
+            val lastEvt = maxOf(lastWindowEventAtMs, lastContentEventAtMs)
+            val eventQuiet = (System.currentTimeMillis() - lastEvt) >= 150L
             if (nodes.isNotEmpty() && sig == lastSignature) {
                 stableHits++
-                if (stableHits >= 2) break
+                if (stableHits >= 2 || eventQuiet) break
             } else {
                 lastSignature = sig
                 stableHits = 0
@@ -182,6 +235,78 @@ class JarvisAccessibilityService : AccessibilityService() {
             t.contains(needle) || d.contains(needle) || id.endsWith(needle)
         } ?: return false
         return performClickWithFallback(target)
+    }
+
+    fun captureVisibleItemTitles(maxItems: Int = 10): List<String> {
+        val nodes = captureScreenNodes(maxNodes = 80)
+        return nodes.asSequence()
+            .filter { (it.clickable || it.parentClickableBounds != null) && !it.editable }
+            .map { it.text.ifBlank { it.contentDescription }.trim() }
+            .filter { it.length in 3..90 }
+            .distinct()
+            .take(maxItems)
+            .toList()
+    }
+
+    fun clickVisibleItemByOrdinal(index: Int): Boolean {
+        if (isSecureScreenDetected() || index < 0) return false
+        val nodes = captureScreenNodes(maxNodes = 80)
+        val candidates = nodes.filter { n ->
+            val label = n.text.ifBlank { n.contentDescription }.trim()
+            (n.clickable || n.parentClickableBounds != null) &&
+                !n.editable &&
+                label.length >= 4 &&
+                n.bounds.top > 180
+        }
+        val hit = candidates.getOrNull(index) ?: return false
+        return clickByIndex(hit.index)
+    }
+
+    suspend fun openInAppSection(section: String): Boolean {
+        if (isSecureScreenDetected()) return false
+        val candidates = when (section.trim().lowercase()) {
+            "settings" -> listOf("Settings", "App settings", "Setting")
+            "profile" -> listOf("You", "Profile", "Account", "My channel", "Switch account")
+            "shorts" -> listOf("Shorts")
+            "library" -> listOf("Library", "You")
+            "subscriptions" -> listOf("Subscriptions")
+            "notifications" -> listOf("Notifications")
+            "downloads" -> listOf("Downloads")
+            "history" -> listOf("History")
+            "search" -> listOf("Search", "Ask Meta AI or Search")
+            else -> listOf(section.trim())
+        }
+        for (label in candidates) {
+            if (clickByText(label)) return true
+        }
+        // 1-hop YouTube pattern: if "Settings" wasn't on Home, tap "You"/"Account" then "Settings"
+        if (section.equals("settings", ignoreCase = true)) {
+            if (clickByText("You") || clickByText("Account") || clickByText("Profile")) {
+                delay(180L)
+                if (clickByText("Settings")) return true
+            }
+        }
+        return false
+    }
+
+    suspend fun performInAppSearch(query: String): Boolean {
+        if (isSecureScreenDetected() || query.isBlank()) return false
+        val clean = query.trim()
+        // Try typing directly if search input is already visible; otherwise open search button first
+        val alreadyTyped = typeText(clean, targetHint = "search")
+        if (!alreadyTyped) {
+            val clickedSearch = clickByText("Search") ||
+                clickByText("Ask Meta AI or Search") ||
+                clickByText("Search YouTube") ||
+                clickByText("खोजें")
+            if (!clickedSearch) return false
+            delay(160L)
+            if (!(typeText(clean, targetHint = "search") || typeText(clean))) {
+                return false
+            }
+        }
+        delay(120L)
+        return pressEnter() || true
     }
 
     fun typeByIndex(index: Int, text: String): Boolean {
@@ -306,7 +431,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (attempt < maxSwipes) {
                 val scrolled = scroll(direction)
                 if (!scrolled) swipeDirection(direction)
-                delay(550L)
+                delay(220L)
             }
         }
         return false

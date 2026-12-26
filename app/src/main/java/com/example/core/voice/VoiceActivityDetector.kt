@@ -98,11 +98,11 @@ class PreRollPcmBuffer(
 class VoiceActivityDetector(
     val minSpeechMs: Long = 160L,
     val endOfSpeechSilenceMs: Long? = null,
-    val shortCommandSilenceMs: Long = 520L,
-    val normalSentenceSilenceMs: Long = 800L,
-    val hesitationSilenceMs: Long = 1600L,
+    val shortCommandSilenceMs: Long = 400L,
+    val normalSentenceSilenceMs: Long = 680L,
+    val hesitationSilenceMs: Long = 1450L,
     val maxUtteranceMs: Long = 30_000L,
-    val bargeInHoldMs: Long = 180L,
+    val bargeInHoldMs: Long = 165L,
     val baseSpeechThreshold: Float = 0.052f,
     val baseBargeInThreshold: Float = 0.145f,
     val noiseFloorMultiplier: Float = 2.3f,
@@ -300,7 +300,9 @@ class VoiceActivityDetector(
     companion object {
         private val SHORT_COMMAND_WORDS = setOf(
             "haan", "han", "ji", "nahi", "na", "ruko", "stop", "bas", "chalo",
-            "hello", "hi", "hey", "ok", "okay", "yes", "no", "theek", "thik", "done", "cancel"
+            "hello", "hi", "hey", "ok", "okay", "yes", "no", "theek", "thik", "done", "cancel",
+            "back", "home", "play", "pause", "next", "previous", "open", "kholo", "band",
+            "chalao", "suno", "jao", "nikalo", "dikhao", "mute", "unmute", "search", "scroll"
         )
 
         private val HESITATION_WORDS = setOf(

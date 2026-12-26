@@ -361,6 +361,29 @@ class NativeDeviceController(private val context: Context) {
         }
     }
 
+    fun dispatchMediaAction(action: MediaAction): ActionOutcome {
+        val keyCode = when (action) {
+            MediaAction.PLAY -> android.view.KeyEvent.KEYCODE_MEDIA_PLAY
+            MediaAction.PAUSE -> android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+            MediaAction.NEXT -> android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+            MediaAction.PREVIOUS -> android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+        }
+        val label = when (action) {
+            MediaAction.PLAY -> "Resumed playback."
+            MediaAction.PAUSE -> "Playback paused."
+            MediaAction.NEXT -> "Next track."
+            MediaAction.PREVIOUS -> "Previous track."
+        }
+        return runCatching {
+            val now = android.os.SystemClock.uptimeMillis()
+            audioManager.dispatchMediaKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, keyCode, 0))
+            audioManager.dispatchMediaKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, keyCode, 0))
+            ActionOutcome("Completed", label)
+        }.getOrElse { e ->
+            ActionOutcome("Error", "Media key dispatch failed: ${e.localizedMessage}")
+        }
+    }
+
     fun openSystemSettings(target: String): ActionOutcome {
         val action = when (target.lowercase(Locale.ROOT)) {
             "wifi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS

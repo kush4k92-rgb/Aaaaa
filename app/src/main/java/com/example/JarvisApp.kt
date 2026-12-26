@@ -21,7 +21,13 @@ class JarvisApp : Application() {
     val vault by lazy { KeystoreVault(this) }
     val settingsStore by lazy { SettingsDataStore(this) }
     val deviceController by lazy { NativeDeviceController(this) }
-    val automationOrchestrator by lazy { AppAutomationOrchestrator(this, deviceController) }
+    val automationOrchestrator by lazy {
+        AppAutomationOrchestrator(
+            context = this,
+            deviceController = deviceController,
+            isVoiceSessionActive = { speechController.isUserVoiceSessionActive.value }
+        )
+    }
     val speechController by lazy { SpeechSessionController(this) }
     val callAssistantManager by lazy { AiCallAssistantManager(this, deviceController, speechController) }
     val aiClient by lazy { AiProviderClient() }

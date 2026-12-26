@@ -40,6 +40,9 @@ interface JarvisDao {
     @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
     suspend fun getAllMessagesOnce(): List<ChatMessageEntity>
 
+    @Query("SELECT * FROM chat_messages WHERE threadId = :threadId ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentMessagesForThread(threadId: String, limit: Int): List<ChatMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: ChatMessageEntity)
 

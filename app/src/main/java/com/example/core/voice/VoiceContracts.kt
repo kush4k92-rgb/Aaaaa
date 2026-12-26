@@ -55,12 +55,20 @@ data class LockedModelSlot(
     val providerId: String = "",
     val modelId: String = "",
     val voiceId: String = "",
-    val isStreamingCapable: Boolean = false
+    val isStreamingCapable: Boolean = false,
+    val audioFormat: String = "",
+    val sampleRate: Int = 0,
+    val configHash: String = ""
 ) {
     val isConfigured: Boolean
         get() = providerId.isNotBlank() && modelId.isNotBlank()
 
     fun normalizedModel(): String = modelId.trim()
+
+    fun computeConfigHash(protocol: String = ""): String {
+        val raw = "${providerId.trim()}|${protocol.trim().lowercase()}|${modelId.trim()}|${voiceId.trim()}|${audioFormat.trim().lowercase()}|$sampleRate"
+        return raw.hashCode().toUInt().toString(16)
+    }
 }
 
 /**
@@ -69,7 +77,8 @@ data class LockedModelSlot(
 data class SlotHealthState(
     val status: SlotVerificationStatus = SlotVerificationStatus.UNCONFIGURED,
     val detail: String = "",
-    val lastCheckedAtMs: Long = 0L
+    val lastCheckedAtMs: Long = 0L,
+    val verifiedConfigHash: String = ""
 )
 
 /**
@@ -511,3 +520,241 @@ object VoiceErrorParser {
         }
     }
 }
+
+/**
+ * Zero-touch resolver that automatically discovers and permanently locks all 4 Route-A slots
+ * (LIVE_VOICE, STT, AI_BRAIN, TTS) with protocol-valid defaults, cross-provider fallback,
+ * audio format/sample rate metadata, and deterministic config hashes.
+ */
+object VoiceSlotAutoResolver {
+
+    data class AutoLockResolution(
+        val liveVoiceSlot: LockedModelSlot,
+        val sttSlot: LockedModelSlot,
+        val aiBrainSlot: LockedModelSlot,
+        val ttsSlot: LockedModelSlot,
+        val autoLockedSlots: Set<VoiceSlotType>
+    )
+
+    fun resolveForProviderSave(
+        newlySavedProvider: ProviderProfileEntity?,
+        allProviders: List<ProviderProfileEntity>,
+        currentLiveSlot: LockedModelSlot,
+        currentSttSlot: LockedModelSlot,
+        currentBrainSlot: LockedModelSlot,
+        currentTtsSlot: LockedModelSlot,
+        preferredVoiceId: String = "",
+        discoveredModelsLookup: (ProviderProfileEntity) -> List<String> = { emptyList() },
+        defaultBrainChatModel: String = ""
+    ): AutoLockResolution {
+        val enabled = allProviders.filter { it.isEnabled }.sortedWith(
+            compareBy<ProviderProfileEntity> {
+                if (newlySavedProvider != null && it.id == newlySavedProvider.id && newlySavedProvider.isEnabled) 0 else 1
+            }.thenBy { it.pinOrder ?: Int.MAX_VALUE }
+                .thenByDescending { it.isDefault }
+                .thenByDescending { it.updatedAt }
+        )
+        val changedSlots = linkedSetOf<VoiceSlotType>()
+
+        fun normalizeOrFillSlot(
+            slotType: VoiceSlotType,
+            existing: LockedModelSlot
+        ): LockedModelSlot {
+            val validExistingProv = enabled.firstOrNull { it.id == existing.providerId }
+            if (existing.isConfigured && validExistingProv != null) {
+                val enriched = enrichSlotMetadata(
+                    slotType = slotType,
+                    slot = existing,
+                    provider = validExistingProv,
+                    preferredVoiceId = preferredVoiceId
+                )
+                return enriched
+            }
+            val picked = pickBestSlotFromProviders(
+                slotType = slotType,
+                candidates = enabled,
+                preferredVoiceId = preferredVoiceId,
+                discoveredModelsLookup = discoveredModelsLookup,
+                defaultBrainChatModel = defaultBrainChatModel
+            ) ?: return existing
+            changedSlots.add(slotType)
+            return picked
+        }
+
+        return AutoLockResolution(
+            liveVoiceSlot = normalizeOrFillSlot(VoiceSlotType.LIVE_VOICE, currentLiveSlot),
+            sttSlot = normalizeOrFillSlot(VoiceSlotType.STT, currentSttSlot),
+            aiBrainSlot = normalizeOrFillSlot(VoiceSlotType.AI_BRAIN, currentBrainSlot),
+            ttsSlot = normalizeOrFillSlot(VoiceSlotType.TTS, currentTtsSlot),
+            autoLockedSlots = changedSlots
+        )
+    }
+
+    fun enrichSlotMetadata(
+        slotType: VoiceSlotType,
+        slot: LockedModelSlot,
+        provider: ProviderProfileEntity,
+        preferredVoiceId: String = ""
+    ): LockedModelSlot {
+        val proto = provider.protocol.trim().lowercase()
+        val (fmt, rate) = defaultAudioFormatAndRate(slotType, proto)
+        val effVoice = when (slotType) {
+            VoiceSlotType.LIVE_VOICE -> VoiceSanitizer.sanitizeForProtocol(
+                proto,
+                slot.voiceId.ifBlank { preferredVoiceId },
+                forRealtime = true,
+                fallbackModel = slot.modelId
+            )
+            VoiceSlotType.TTS -> VoiceSanitizer.sanitizeForProtocol(
+                proto,
+                slot.voiceId.ifBlank { preferredVoiceId },
+                forRealtime = false,
+                fallbackModel = slot.modelId
+            )
+            else -> slot.voiceId.trim()
+        }
+        val effStreaming = if (slotType == VoiceSlotType.STT) {
+            slot.isStreamingCapable || proto == "deepgram"
+        } else {
+            slot.isStreamingCapable
+        }
+        val updated = slot.copy(
+            voiceId = effVoice,
+            isStreamingCapable = effStreaming,
+            audioFormat = slot.audioFormat.ifBlank { fmt },
+            sampleRate = if (slot.sampleRate > 0) slot.sampleRate else rate
+        )
+        return updated.copy(configHash = updated.computeConfigHash(proto))
+    }
+
+    fun pickBestSlotFromProviders(
+        slotType: VoiceSlotType,
+        candidates: List<ProviderProfileEntity>,
+        preferredVoiceId: String = "",
+        discoveredModelsLookup: (ProviderProfileEntity) -> List<String> = { emptyList() },
+        defaultBrainChatModel: String = ""
+    ): LockedModelSlot? {
+        for (provider in candidates) {
+            val discovered = discoveredModelsLookup(provider)
+            val model = resolveDefaultModel(
+                slotType = slotType,
+                provider = provider,
+                discoveredModels = discovered,
+                defaultBrainChatModel = defaultBrainChatModel
+            )
+            if (model.isNotBlank()) {
+                val base = LockedModelSlot(
+                    providerId = provider.id,
+                    modelId = model,
+                    voiceId = preferredVoiceId,
+                    isStreamingCapable = slotType == VoiceSlotType.STT && provider.protocol.equals("deepgram", true)
+                )
+                return enrichSlotMetadata(slotType, base, provider, preferredVoiceId)
+            }
+        }
+        return null
+    }
+
+    fun defaultAudioFormatAndRate(slotType: VoiceSlotType, protocol: String): Pair<String, Int> =
+        when (slotType) {
+            VoiceSlotType.LIVE_VOICE -> "pcm16" to 24000
+            VoiceSlotType.STT -> when (protocol.lowercase()) {
+                "deepgram" -> "linear16" to 16000
+                else -> "wav" to 16000
+            }
+            VoiceSlotType.TTS -> when (protocol.lowercase()) {
+                "elevenlabs" -> "pcm_24000" to 24000
+                "deepgram" -> "linear16" to 24000
+                "gemini" -> "pcm16" to 24000
+                else -> "pcm" to 24000
+            }
+            VoiceSlotType.AI_BRAIN -> "text" to 0
+        }
+
+    fun resolveDefaultModel(
+        slotType: VoiceSlotType,
+        provider: ProviderProfileEntity,
+        discoveredModels: List<String> = emptyList(),
+        defaultBrainChatModel: String = ""
+    ): String {
+        val proto = provider.protocol.trim().lowercase()
+        val vendor = provider.vendor.trim().lowercase()
+        val cleanModels = discoveredModels
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.isNotBlank() }
+
+        return when (slotType) {
+            VoiceSlotType.LIVE_VOICE -> when {
+                proto == "gemini" -> cleanModels.firstOrNull {
+                    it.contains("native-audio", true) || it.contains("live", true)
+                } ?: "gemini-2.5-flash-native-audio-latest"
+                proto == "openai_compat" && (vendor.contains("openai") || provider.baseUrl.contains("api.openai.com", true)) ->
+                    cleanModels.firstOrNull { it.contains("realtime", true) } ?: "gpt-4o-realtime-preview"
+                else -> ""
+            }
+
+            VoiceSlotType.STT -> when {
+                proto == "gemini" -> cleanModels.firstOrNull {
+                    it.contains("gemini-2.5-flash", true) &&
+                        !it.contains("tts", true) &&
+                        !it.contains("image", true) &&
+                        !it.contains("native-audio", true)
+                } ?: "gemini-2.5-flash"
+                proto == "deepgram" -> cleanModels.firstOrNull { it.contains("nova", true) } ?: "nova-2"
+                proto == "elevenlabs" -> cleanModels.firstOrNull { it.contains("scribe", true) } ?: "scribe_v1"
+                proto == "openai_compat" && vendor.contains("groq") ->
+                    cleanModels.firstOrNull { it.contains("whisper", true) } ?: "whisper-large-v3-turbo"
+                proto == "openai_compat" && (
+                    vendor.contains("openai") ||
+                        provider.baseUrl.contains("api.openai.com", true) ||
+                        cleanModels.any { it.contains("whisper", true) || it.contains("transcribe", true) }
+                    ) -> cleanModels.firstOrNull {
+                    it.contains("gpt-4o-mini-transcribe", true) || it.contains("whisper", true)
+                } ?: "whisper-1"
+                else -> ""
+            }
+
+            VoiceSlotType.TTS -> when {
+                proto == "gemini" -> cleanModels.firstOrNull {
+                    it.contains("tts", true)
+                } ?: "gemini-2.5-flash-preview-tts"
+                proto == "elevenlabs" -> cleanModels.firstOrNull {
+                    it.contains("multilingual", true) || it.contains("flash", true)
+                } ?: "eleven_multilingual_v2"
+                proto == "deepgram" -> cleanModels.firstOrNull {
+                    it.startsWith("aura-", true)
+                } ?: "aura-asteria-en"
+                proto == "openai_compat" && (
+                    vendor.contains("openai") ||
+                        provider.baseUrl.contains("api.openai.com", true) ||
+                        cleanModels.any { it.contains("tts", true) }
+                    ) -> cleanModels.firstOrNull {
+                    it.contains("gpt-4o-mini-tts", true) || it.contains("tts", true)
+                } ?: "gpt-4o-mini-tts"
+                else -> ""
+            }
+
+            VoiceSlotType.AI_BRAIN -> {
+                val explicit = provider.modelId.trim().removePrefix("models/")
+                val candidate = explicit.ifBlank { defaultBrainChatModel.trim().removePrefix("models/") }
+                when {
+                    candidate.isNotBlank() &&
+                        !candidate.contains("tts", true) &&
+                        !candidate.contains("whisper", true) &&
+                        !candidate.contains("imagen", true) &&
+                        !candidate.contains("veo", true) -> candidate
+                    proto == "gemini" -> cleanModels.firstOrNull {
+                        it.contains("flash", true) && !it.contains("tts", true) && !it.contains("native-audio", true)
+                    } ?: "gemini-2.5-flash"
+                    proto == "anthropic" -> cleanModels.firstOrNull { it.contains("claude", true) } ?: "claude-3-5-sonnet-latest"
+                    vendor.contains("groq") -> cleanModels.firstOrNull() ?: "llama-3.3-70b-versatile"
+                    vendor.contains("deepseek") -> cleanModels.firstOrNull() ?: "deepseek-chat"
+                    vendor.contains("grok") -> cleanModels.firstOrNull() ?: "grok-2-latest"
+                    vendor.contains("openrouter") -> cleanModels.firstOrNull { it.contains(":free") } ?: "meta-llama/llama-3.3-70b-instruct:free"
+                    else -> cleanModels.firstOrNull { !it.contains("tts", true) && !it.contains("whisper", true) } ?: "gpt-4o-mini"
+                }
+            }
+        }
+    }
+}
+

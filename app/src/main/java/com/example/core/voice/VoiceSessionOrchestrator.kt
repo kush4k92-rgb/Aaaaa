@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full 11-state finite state machine orchestrating Route A Voice-to-Voice sessions:
@@ -54,6 +55,10 @@ class VoiceSessionOrchestrator(
     private var serviceScope: CoroutineScope? = null
     private val activeScope: CoroutineScope get() = serviceScope ?: ownScope
 
+    private val sessionSeq = AtomicLong(0L)
+    @Volatile
+    private var activeSessionId: Long = 0L
+
     private val reconnectAttempt = AtomicInteger(0)
     private var reconnectJob: Job? = null
     private var stageWatchdogJob: Job? = null
@@ -61,6 +66,8 @@ class VoiceSessionOrchestrator(
     private var currentStopper: (suspend () -> Unit)? = null
     private var currentMuteSetter: ((Boolean) -> Unit)? = null
     private var currentBargeInHandler: (suspend () -> Unit)? = null
+
+    fun currentSessionId(): Long = sessionSeq.get()
 
     fun attachServiceScope(scope: CoroutineScope?) {
         serviceScope = scope
@@ -72,6 +79,8 @@ class VoiceSessionOrchestrator(
         onMuteChanged: (Boolean) -> Unit = {},
         onBargeIn: suspend () -> Unit = {}
     ) {
+        val mySessionId = sessionSeq.incrementAndGet()
+        activeSessionId = mySessionId
         reconnectJob?.cancel()
         reconnectJob = null
         cancelStageWatchdog()
@@ -84,16 +93,17 @@ class VoiceSessionOrchestrator(
         currentStopper = stopper
         currentMuteSetter = onMuteChanged
         currentBargeInHandler = onBargeIn
-        scheduleStageWatchdog(VoiceSessionState.CONNECTING, connectingTimeoutMs)
+        scheduleStageWatchdog(VoiceSessionState.CONNECTING, connectingTimeoutMs, mySessionId)
 
         activeScope.launch {
             runCatching { stopper() }
-            if (!_isUserVoiceSessionActive.value) return@launch
+            if (sessionSeq.get() != mySessionId || !_isUserVoiceSessionActive.value) return@launch
             starter(0)
         }
     }
 
-    fun onStateUpdate(newState: VoiceSessionState) {
+    fun onStateUpdate(newState: VoiceSessionState, sessionId: Long = activeSessionId) {
+        if (sessionId != sessionSeq.get()) return
         if (!_isUserVoiceSessionActive.value &&
             newState != VoiceSessionState.IDLE &&
             newState != VoiceSessionState.STOPPED &&
@@ -110,9 +120,9 @@ class VoiceSessionOrchestrator(
         }
         _state.value = newState
         when (newState) {
-            VoiceSessionState.CONNECTING -> scheduleStageWatchdog(newState, connectingTimeoutMs)
-            VoiceSessionState.TRANSCRIBING -> scheduleStageWatchdog(newState, transcribingTimeoutMs)
-            VoiceSessionState.THINKING -> scheduleStageWatchdog(newState, thinkingTimeoutMs)
+            VoiceSessionState.CONNECTING -> scheduleStageWatchdog(newState, connectingTimeoutMs, sessionId)
+            VoiceSessionState.TRANSCRIBING -> scheduleStageWatchdog(newState, transcribingTimeoutMs, sessionId)
+            VoiceSessionState.THINKING -> scheduleStageWatchdog(newState, thinkingTimeoutMs, sessionId)
             else -> cancelStageWatchdog()
         }
     }
@@ -143,11 +153,12 @@ class VoiceSessionOrchestrator(
      *   SlotNotConfigured, MicPermissionDenied, AudioHardwareFailure, ProtocolError):
      *   halts retries immediately and exposes the structured error without changing any slot.
      */
-    fun onError(error: VoiceError) {
+    fun onError(error: VoiceError, sessionId: Long = activeSessionId) {
+        if (sessionId != sessionSeq.get()) return
         cancelStageWatchdog()
         _lastVoiceError.value = error
         if (!_isUserVoiceSessionActive.value || !error.isRecoverable) {
-            haltWithError(error)
+            haltWithError(error, sessionId)
             return
         }
 
@@ -158,15 +169,17 @@ class VoiceSessionOrchestrator(
                     detail = "Reconnect exhausted after $maxReconnectAttempts attempts: ${error.actionableReason}",
                     failedStage = error.failedStage,
                     lockedModelId = error.lockedModelId
-                )
+                ),
+                sessionId
             )
             return
         }
 
-        scheduleSameModelReconnect(error)
+        scheduleSameModelReconnect(error, sessionId)
     }
 
-    private fun haltWithError(error: VoiceError) {
+    private fun haltWithError(error: VoiceError, sessionId: Long) {
+        if (sessionId != sessionSeq.get()) return
         reconnectJob?.cancel()
         reconnectJob = null
         _lastVoiceError.value = error
@@ -179,7 +192,8 @@ class VoiceSessionOrchestrator(
         }
     }
 
-    private fun scheduleSameModelReconnect(error: VoiceError) {
+    private fun scheduleSameModelReconnect(error: VoiceError, sessionId: Long) {
+        if (sessionId != sessionSeq.get()) return
         val starter = currentStarter ?: return
         if (reconnectJob?.isActive == true) return
         val attemptIdx = reconnectAttempt.getAndIncrement()
@@ -191,26 +205,31 @@ class VoiceSessionOrchestrator(
         reconnectJob = activeScope.launch {
             delayFn(waitMs)
             reconnectJob = null
-            if (!_isUserVoiceSessionActive.value) return@launch
+            if (sessionSeq.get() != sessionId || !_isUserVoiceSessionActive.value) return@launch
             _state.value = VoiceSessionState.CONNECTING
-            scheduleStageWatchdog(VoiceSessionState.CONNECTING, connectingTimeoutMs)
+            scheduleStageWatchdog(VoiceSessionState.CONNECTING, connectingTimeoutMs, sessionId)
             starter(attemptIdx + 1)
         }
     }
 
-    private fun scheduleStageWatchdog(expectedState: VoiceSessionState, timeoutMs: Long) {
+    private fun scheduleStageWatchdog(
+        expectedState: VoiceSessionState,
+        timeoutMs: Long,
+        sessionId: Long = activeSessionId
+    ) {
         cancelStageWatchdog()
         if (timeoutMs <= 0L) return
         stageWatchdogJob = activeScope.launch {
             delayFn(timeoutMs)
-            if (_isUserVoiceSessionActive.value && _state.value == expectedState) {
+            if (sessionSeq.get() == sessionId && _isUserVoiceSessionActive.value && _state.value == expectedState) {
                 onError(
                     VoiceError.RequestTimeout(
                         provider = "Active Provider",
                         failedStage = expectedState.notificationLabel(),
                         lockedModelId = "",
                         detail = "${expectedState.notificationLabel()} exceeded ${timeoutMs / 1000}s without a response"
-                    )
+                    ),
+                    sessionId = sessionId
                 )
             }
         }
@@ -240,6 +259,7 @@ class VoiceSessionOrchestrator(
     }
 
     fun stop() {
+        activeSessionId = sessionSeq.incrementAndGet()
         _isUserVoiceSessionActive.value = false
         reconnectJob?.cancel()
         reconnectJob = null
